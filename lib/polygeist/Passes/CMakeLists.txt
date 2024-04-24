@@ -23,7 +23,6 @@ add_mlir_dialect_library(MLIRPolygeistTransforms
   LowerAlternatives.cpp
   CollectKernelStatistics.cpp
   ConvertPolygeistToNPU.cpp
-  ConvertNPUToLLVM.cpp
   VectorToNPU.cpp
   GPUNPULowering.cpp
 

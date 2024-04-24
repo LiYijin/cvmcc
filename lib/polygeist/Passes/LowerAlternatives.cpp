@@ -6,7 +6,7 @@
 #include "mlir/Transforms/RegionUtils.h"
 #include "polygeist/Passes/Passes.h"
 
-#include <filesystem>
+#include <experimental/filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -164,7 +164,7 @@ struct LowerAlternativesPass
         return stream.str();
       }();
       locStr += id;
-      static std::string cwd = std::filesystem::current_path().string();
+      static std::string cwd = std::experimental::filesystem::current_path().string();
       locStr = cwd + locStr;
       for (char &c : locStr)
         if (c == '/')
