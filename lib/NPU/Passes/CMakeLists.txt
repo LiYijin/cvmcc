@@ -1,0 +1,52 @@
+add_mlir_dialect_library(MLIRNPUTransforms
+  TranslateNPUToLLVM.cpp
+
+  ADDITIONAL_HEADER_DIRS
+  ${MLIR_MAIN_INCLUDE_DIR}/mlir/Dialect/Affine
+
+  DEPENDS
+  MLIRNPUPassIncGen
+
+  LINK_LIBS PUBLIC
+  MLIRAffineDialect
+  MLIRArithDialect
+  MLIRAsyncDialect
+  MLIRAffineUtils
+  MLIRFuncDialect
+  MLIRFuncTransforms
+  MLIRGPUToGPURuntimeTransforms
+  MLIRGPUTransforms
+  MLIRGPUToNVVMTransforms
+  MLIRIR
+  MLIRLLVMDialect
+  MLIRMathDialect
+  MLIRMathToLLVM
+  MLIRMemRefDialect
+  MLIRNVVMDialect
+  MLIRPass
+  MLIRPolygeist
+  MLIRSideEffectInterfaces
+  MLIRSCFToControlFlow
+  MLIRTargetLLVMIRImport
+  MLIRTransformUtils
+  MLIRGPUToROCDLTransforms
+  MLIRControlFlowToLLVM
+  MLIRMemRefToLLVM
+  MLIRFuncToLLVM
+  MLIRArithToLLVM
+  MLIROpenMPToLLVM
+  MLIRNPU
+  MLIRLLVMCommonConversion
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU")
+  if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+    target_link_libraries(MLIRPolygeistTransforms PUBLIC stdc++fs)
+  endif()
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 7)
+    target_link_libraries(MLIRPolygeistTransforms PUBLIC c++experimental)
+  elseif(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+    target_link_libraries(MLIRPolygeistTransforms PUBLIC c++fs)
+  endif()
+endif()
