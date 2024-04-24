@@ -75,6 +75,10 @@
 #include "polygeist/Dialect.h"
 #include "polygeist/Passes/Passes.h"
 
+#include "NPU/NPUDialect.h"
+#include "NPU/NPUToLLVMIRTranslation.h"
+#include "NPU/Passes/Passes.h"
+
 #include <fstream>
 
 #include "ArgumentList.h"
@@ -93,6 +97,15 @@ static cl::opt<bool> EmitCUDA("emit-cuda", cl::init(false),
 
 static cl::opt<bool> EmitROCM("emit-rocm", cl::init(false),
                               cl::desc("Emit ROCM code"));
+
+static cl::opt<std::string> EmitNPU("emit-npu", cl::init(""),
+                                  cl::desc("Emit NPU code, target NPU backend"));
+
+static cl::opt<bool> UseMyPass("use-my-pass", cl::init(false),
+                               cl::desc("Use my pass"));
+
+static cl::opt<std::string> NPUIRDumpFile("npu-ir-dump-file", cl::init(""),
+                                          cl::desc("NPU IR dump file"));
 
 static cl::opt<bool>
     OutputIntermediateGPU("output-intermediate-gpu", cl::init(false),
@@ -528,6 +541,7 @@ int main(int argc, char **argv) {
   mlir::func::registerInlinerExtension(registry);
   polygeist::registerGpuSerializeToCubinPass();
   polygeist::registerGpuSerializeToHsacoPass();
+  mlir::registerNPUDialectTranslation(registry);
   mlir::registerAllDialects(registry);
   mlir::registerAllExtensions(registry);
   mlir::registerAllFromLLVMIRTranslations(registry);
@@ -550,6 +564,7 @@ int main(int argc, char **argv) {
   context.getOrLoadDialect<mlir::linalg::LinalgDialect>();
   context.getOrLoadDialect<mlir::polygeist::PolygeistDialect>();
   context.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
+  context.getOrLoadDialect<mlir::npu::NPUDialect>();
 
   LLVM::LLVMFunctionType::attachInterface<MemRefInsider>(context);
   LLVM::LLVMPointerType::attachInterface<MemRefInsider>(context);
@@ -697,6 +712,7 @@ int main(int argc, char **argv) {
 #define optPM optPM2
 #define pm pm2
     {
+      // inline
       mlir::PassManager pm(&context);
       enablePrinting(pm);
       mlir::OpPassManager &optPM = pm.nest<mlir::func::FuncOp>();
@@ -850,6 +866,13 @@ int main(int argc, char **argv) {
       } else if (ToCPU.size() != 0) {
         optPM.addPass(polygeist::createCPUifyPass(ToCPU));
       }
+      // If we are emitting to NPU, we also need to eliminate GPU barriers
+      if (EmitNPU == "distribute.mincut") {
+        optPM.addPass(polygeist::createCPUifyPass("distribute.mincut"));
+      } else if (EmitNPU == "continuation") {
+        optPM.addPass(polygeist::createBarrierRemovalContinuation());
+      }
+
       optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
       optPM.addPass(mlir::createCSEPass());
@@ -908,12 +931,44 @@ int main(int argc, char **argv) {
       }
     }
 
+    /** Add my pass here.**/
+    if(UseMyPass) {
+      mlir::PassManager mypm(&context);
+      enablePrinting(mypm);
+      // add convertParallelToGPU1Pass
+      mypm.addPass(polygeist::createConvertParallelToGPUPass1(CUDAGPUArch));
+      mypm.addPass(mlir::createGpuKernelOutliningPass());
+      mypm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+          canonicalizerConfig, {}, {}));
+      mypm.addPass(mlir::polygeist::createConvertPolygeistToNPUPass());
+
+      mypm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+          canonicalizerConfig, {}, {}));
+      mypm.addPass(mlir::createSymbolDCEPass());
+      mypm.addPass(mlir::createCSEPass());
+      
+      mypm.addPass(mlir::npu::createTranslateNPUToLLVMPass(NPUIRDumpFile));
+      mypm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+          canonicalizerConfig, {}, {}));
+      mypm.addPass(mlir::createSymbolDCEPass());
+      mypm.addPass(mlir::createCSEPass());
+
+      if (mlir::failed(mypm.run(module.get()))) {
+        module->dump();
+        return 13;
+      }
+      // TODO: Now, after generate Ascend intrinsic IR, simply exit the program.
+      exit(0);
+    }
+
 #if POLYGEIST_ENABLE_GPU
     if (EmitGPU) {
       mlir::PassManager pm(&context);
       enablePrinting(pm);
       pm.addPass(mlir::createCSEPass());
       if (CudaLower)
+        // after convertParallelToGPUPass1, func is still inline, and no
+        // `gpu.func` op
         pm.addPass(polygeist::createConvertParallelToGPUPass1(
             EmitCUDA ? CUDAGPUArch : AMDGPUArch));
       // We cannot canonicalize here because we have sunk some operations in the
