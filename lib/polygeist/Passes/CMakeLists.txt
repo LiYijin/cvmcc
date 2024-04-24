@@ -22,13 +22,21 @@ add_mlir_dialect_library(MLIRPolygeistTransforms
   ParallelLoopUnroll.cpp
   LowerAlternatives.cpp
   CollectKernelStatistics.cpp
+  ConvertPolygeistToNPU.cpp
+  ConvertNPUToLLVM.cpp
+  VectorToNPU.cpp
+  GPUNPULowering.cpp
 
   ADDITIONAL_HEADER_DIRS
   ${MLIR_MAIN_INCLUDE_DIR}/mlir/Dialect/Affine
+  ${PROJECT_BINARY_DIR}/include
+  ${PROJECT_SOURCE_DIR}/include
+
 
   DEPENDS
   MLIRPolygeistOpsIncGen
   MLIRPolygeistPassIncGen
+  MLIRNPUIncGen
 
   LINK_LIBS PUBLIC
   MLIRAffineDialect
@@ -58,6 +66,8 @@ add_mlir_dialect_library(MLIRPolygeistTransforms
   MLIRFuncToLLVM
   MLIRArithToLLVM
   MLIROpenMPToLLVM
+  MLIRNPU
+  MLIRLLVMCommonConversion
   )
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU")

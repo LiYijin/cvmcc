@@ -1843,6 +1843,22 @@ struct ConvertParallelToGPU1Pass
 
           SmallVector<uint64_t, 3> threadUnrollFactors = convertToFactors(
               coarsenThreads, blockDims, getThreadUnrollFactors);
+          
+          threadUnrollFactors =  SmallVector<uint64_t, 1>({threadUnrollFactors[0]});
+          // print block unroll factors and thread unroll factors
+          llvm::errs() << "block unroll factors: ";
+          for (unsigned i = 0; i < blockUnrollFactors.size(); i++)
+            llvm::errs() << blockUnrollFactors[i] << " ";
+          llvm::errs() << "\n";
+          llvm::errs() << "thread unroll factors: ";
+          for (unsigned i = 0; i < threadUnrollFactors.size(); i++)
+            llvm::errs() << threadUnrollFactors[i] << " ";
+          llvm::errs() << "\n";
+
+          llvm::errs() << "dims: " << blockPop.getUpperBound().size() << "\n";
+          llvm::errs() << "ArrayRef.size(): "
+                       << ArrayRef<uint64_t>(threadUnrollFactors).size()
+                       << "\n";
 
           if (threadUnrollFactors != noCoarsening &&
               isValid(threadUnrollFactors)) {

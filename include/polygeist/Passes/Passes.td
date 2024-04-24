@@ -136,6 +136,22 @@ def Serialization : Pass<"serialize"> {
       ["memref::MemRefDialect", "func::FuncDialect", "LLVM::LLVMDialect"];
 }
 
+def ConvertPolygeistToNPU : Pass<"convert-polygeist-to-npu", "mlir::ModuleOp"> {
+  let summary = "Convert polygeist to npu dialect";
+  let constructor = "mlir::polygeist::createConvertPolygeistToNPUPass()";
+  let dependentDialects = [
+    "memref::MemRefDialect",
+    "func::FuncDialect",
+    "LLVM::LLVMDialect",
+    "scf::SCFDialect",
+    "arith::ArithDialect",
+    "polygeist::PolygeistDialect",
+    "npu::NPUDialect",
+    "gpu::GPUDialect",
+    "cf::ControlFlowDialect"
+  ];
+}
+
 def SCFBarrierRemovalContinuation : InterfacePass<"barrier-removal-continuation", "FunctionOpInterface"> {
   let summary = "Remove scf.barrier using continuations";
   let constructor = "mlir::polygeist::createBarrierRemovalContinuation()";
