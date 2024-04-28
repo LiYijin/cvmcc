@@ -11,16 +11,23 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/IR/IntegerSet.h"
+#include "mlir/IR/Location.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Types.h"
+#include "mlir/IR/Value.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/MathExtras.h"
@@ -33,8 +40,11 @@
 #include "polygeist/Passes/Utils.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <llvm/ADT/StringRef.h>
+#include <memory>
 #include <optional>
 
 #include "ParallelLoopUnroll.h"
@@ -2305,6 +2315,64 @@ struct MergeGPUModulesPass
   }
 };
 
+
+func::FuncOp createLaunchFunc(func::FuncOp func) {
+    OpBuilder builder(func->getContext());
+    Location loc = func->getLoc();
+    SmallVector<Type, 4> kernelOperandTypes;
+    for (auto opType: func.getArgumentTypes()) {
+        kernelOperandTypes.push_back(opType);
+    }
+    mlir::FunctionType type = 
+        mlir::FunctionType::get(func->getContext(), kernelOperandTypes, {});
+    auto launchFunc = builder.create<func::FuncOp>(loc, "launch_test", type);
+    mlir::Attribute linkageAttr = mlir::LLVM::LinkageAttr::get(func->getContext(), LLVM::Linkage::External);
+    launchFunc->setAttr("llvm.linkage",
+                        linkageAttr);
+    Block *entryBlock = launchFunc.addEntryBlock();
+    Region *funcBody = entryBlock->getParent();
+    builder.setInsertionPointToEnd(entryBlock);
+    auto const1 = builder.create<arith::ConstantIndexOp>(loc, 1);
+    // builder.create<arith::ConstantIndexOp>(loc, 2);
+    
+    auto launchOp = builder.create<gpu::LaunchOp>(
+        loc, const1, const1, const1, const1,
+        const1, const1);
+    builder.create<func::ReturnOp>(loc);
+    auto launchBlock = &launchOp.getRegion().front();
+    
+    builder.setInsertionPointToStart(launchBlock);
+    SmallVector<Value, 4> ops;
+    for (auto arg: launchFunc.getArguments()) {
+      ops.push_back(arg);
+    } 
+    // launchFunc.getNumArguments();
+    builder.create<func::CallOp>(loc, func, ops);
+    builder.create<gpu::TerminatorOp>(loc);
+    // builder.create<gpu::ReturnOp>(loc);
+    // builder.create<arith::ConstantIndexOp>(loc, 1);
+    // launchFunc->dump();
+    return launchFunc;      
+}
+
+struct GetGPUModulesPass
+    : public GetGPUModulesPassBase<GetGPUModulesPass> {
+  
+  // bool runEarly;
+  // GetGPUModulesPass() : runEarly(runEarly) {}
+  void runOnOperation() override {
+    auto m = getOperation();
+    OpBuilder builder(m->getContext());
+    SymbolTable symbolTable(m);
+    m->walk([&](func::FuncOp func) {
+        Block::iterator insertPt(func->getNextNode());
+        auto launchFunc = createLaunchFunc(func);
+        symbolTable.insert(launchFunc, insertPt);
+    });
+    // m->dump();
+  }
+};
+
 } // namespace
 
 std::unique_ptr<Pass> mlir::polygeist::createMergeGPUModulesPass() {
@@ -2317,4 +2385,7 @@ mlir::polygeist::createConvertParallelToGPUPass1(std::string arch) {
 std::unique_ptr<Pass> mlir::polygeist::createConvertParallelToGPUPass2(
     bool emitGPUKernelLaunchBounds) {
   return std::make_unique<ConvertParallelToGPU2Pass>(emitGPUKernelLaunchBounds);
+}
+std::unique_ptr<Pass> mlir::polygeist::createGetGPUModulesPass() {
+  return std::make_unique<GetGPUModulesPass>();
 }

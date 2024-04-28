@@ -757,6 +757,17 @@ int main(int argc, char **argv) {
       }
     }
 
+    bool emitLaunch = true;
+    if(emitLaunch) {
+      mlir::PassManager pm_t(&context);
+      enablePrinting(pm_t);
+      pm_t.addPass(polygeist::createGetGPUModulesPass());
+      if (mlir::failed(pm_t.run(module.get()))) {
+        module->dump();
+        return 12;
+      }
+    }
+
     if (CudaLower || EmitROCM) {
       mlir::PassManager pm(&context);
       enablePrinting(pm);
