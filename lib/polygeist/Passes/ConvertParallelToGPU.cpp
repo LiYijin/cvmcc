@@ -2320,32 +2320,54 @@ func::FuncOp createLaunchFunc(func::FuncOp func) {
     OpBuilder builder(func->getContext());
     Location loc = func->getLoc();
     SmallVector<Type, 4> kernelOperandTypes;
+    // for Grid_size and Block_size, must emit param for them
+    // if use magic number like 1, polygeist can't emit kernel correctly
+    // this create a func like this in cuda: 
+    // dim3 Gdim(param0, param1, param2); 
+    // dim3 Bdim(param3, param4, param5); 
+    // kernel<<<Gdim, Bdim>>>(params...);
+    for (int i = 0; i < 6; i++) {
+      kernelOperandTypes.push_back(builder.getI32Type());
+    }
     for (auto opType: func.getArgumentTypes()) {
         kernelOperandTypes.push_back(opType);
     }
     mlir::FunctionType type = 
         mlir::FunctionType::get(func->getContext(), kernelOperandTypes, {});
-    auto launchFunc = builder.create<func::FuncOp>(loc, "launch_test", type);
+    std::string launchFuncName =
+             Twine("launch_", func.getSymName())
+                 .str();
+    auto launchFunc = builder.create<func::FuncOp>(loc, launchFuncName, type);
     mlir::Attribute linkageAttr = mlir::LLVM::LinkageAttr::get(func->getContext(), LLVM::Linkage::External);
     launchFunc->setAttr("llvm.linkage",
                         linkageAttr);
     Block *entryBlock = launchFunc.addEntryBlock();
-    Region *funcBody = entryBlock->getParent();
     builder.setInsertionPointToEnd(entryBlock);
-    auto const1 = builder.create<arith::ConstantIndexOp>(loc, 1);
-    // builder.create<arith::ConstantIndexOp>(loc, 2);
     
+    auto gx = builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), 
+                                          launchFunc.getArgument(0));
+    auto gy = builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), 
+                                          launchFunc.getArgument(1));
+    auto gz = builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), 
+                                          launchFunc.getArgument(2));
+    auto bx = builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), 
+                                          launchFunc.getArgument(3));
+    auto by = builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), 
+                                              launchFunc.getArgument(4));
+    auto bz = builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), 
+                                              launchFunc.getArgument(5)); 
     auto launchOp = builder.create<gpu::LaunchOp>(
-        loc, const1, const1, const1, const1,
-        const1, const1);
+        loc, gx, gy, gz, 
+        bx, by, bz);
+    
     builder.create<func::ReturnOp>(loc);
     auto launchBlock = &launchOp.getRegion().front();
     
     builder.setInsertionPointToStart(launchBlock);
     SmallVector<Value, 4> ops;
-    for (auto arg: launchFunc.getArguments()) {
-      ops.push_back(arg);
-    } 
+     for (int i = 6; i < launchFunc.getNumArguments(); i++) {
+        ops.push_back(launchFunc.getArgument(i));
+    }
     // launchFunc.getNumArguments();
     builder.create<func::CallOp>(loc, func, ops);
     builder.create<gpu::TerminatorOp>(loc);

@@ -756,9 +756,9 @@ int main(int argc, char **argv) {
         return 6;
       }
     }
-
-    bool emitLaunch = true;
-    if(emitLaunch) {
+    //TODO: maybe can use command line params
+    bool emitMockLaunch = true;
+    if(emitMockLaunch) {
       mlir::PassManager pm_t(&context);
       enablePrinting(pm_t);
       pm_t.addPass(polygeist::createGetGPUModulesPass());
