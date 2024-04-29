@@ -13,6 +13,7 @@
 #include "mlir/Dialect/OpenMP/OpenMPDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 
 #include "mlir/IR/Dominance.h"
 // #include "mlir/IR/IRMapping.h"
@@ -90,15 +91,15 @@ namespace {
 struct ConvertPolygeistToNPUPass
     : public ConvertPolygeistToNPUBase<ConvertPolygeistToNPUPass> {
   DenseMap<Value, Value> valueVectorMap;
-  DenseMap<Operation *, Operation *> opVectorMap;
-  std::vector<Operation *> vectorizedOps;
   std::vector<Operation *> toEraseOps;
   void runOnOperation() override;
   Operation *vectorizeMemrefLoad(memref::LoadOp loadOp);
   Operation *vectorizeMemrefStore(memref::StoreOp storeOp);
   Operation *vectorGeneralOp(Operation *op);
+  Operation *vectorFuncCallOp(func::CallOp funcCallOp);
   Operation *vectorizeOneOperation(Operation *op);
   Value vectorizeOperand(Value operand);
+  void mapValuesToVectorizedValues(Operation *op, Operation *newOp);
   void insertMap(Operation *op, Operation *newOp);
   void wrapvectoriedBlockWithScfFor(gpu::GPUFuncOp gpuFunc);
   void convertToLLVM();
@@ -108,9 +109,12 @@ struct ConvertPolygeistToNPUPass
 
 
 void ConvertPolygeistToNPUPass::insertMap(Operation *op, Operation *newOp) {
-  vectorizedOps.push_back(newOp);
-  opVectorMap[op] = newOp;
   toEraseOps.push_back(op);
+  mapValuesToVectorizedValues(op, newOp);
+}
+
+void ConvertPolygeistToNPUPass::mapValuesToVectorizedValues(Operation *op,
+                                                            Operation *newOp) {
   for (auto resultTuple :
        llvm::zip(op->getResults(), newOp->getResults())) {
     auto oldResult = std::get<0>(resultTuple);
@@ -178,15 +182,31 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
   if(valueVectorMap.count(operand)) {
     return valueVectorMap[operand];
   } else {
-    ICT_ERROR("ConvertPolygeistToNPUPass::vectorizeOperand(): operand not "
+    Operation *definingOp = operand.getDefiningOp();
+    CHECK_NULLPTR(definingOp);
+    if(auto arithConstantOp = dyn_cast<arith::ConstantOp>(definingOp)) {
+      // build a vector.broadcast op
+      OpBuilder builder(definingOp);
+      builder.setInsertionPointAfter(definingOp);
+      auto loc = definingOp->getLoc();
+      auto vectorType = VectorType::get({VECTOR_SIZE}, operand.getType());
+      auto broadCastOp = builder.create<vector::BroadcastOp>(loc, vectorType, operand);
+      // insert to velueVectorMap.
+      mapValuesToVectorizedValues(definingOp, broadCastOp);
+      return broadCastOp;
+    } else {
+      ICT_ERROR("ConvertPolygeistToNPUPass::vectorizeOperand(): operand not "
               "found in valueVectorMap\n");
-    exit(-1);
+      exit(-1);
+    }
   }
 }
 
 
 Operation *ConvertPolygeistToNPUPass::vectorGeneralOp(Operation *op) {
+  ICT_DEBUG("ConvertPolygeistToNPU:vectorGeneralOp(): current operation:\n");
   op->dump();
+  ICT_DEBUG("ConvertPolygeistToNPU:vectorGeneralOp(): current operation: end\n");
   SmallVector<Type, 8> vectorTypes;
   for (Value result : op->getResults())
     vectorTypes.push_back(
@@ -211,7 +231,45 @@ Operation *ConvertPolygeistToNPUPass::vectorGeneralOp(Operation *op) {
                            vectorOperands, vectorTypes, op->getAttrs());
   insertMap(op, vecOp);
   op->replaceAllUsesWith(vecOp);
+  ICT_DEBUG("ConvertPolygeistToNPU:vectorGeneralOp(): new operation:\n");
+  vecOp->dump();
+  ICT_DEBUG("ConvertPolygeistToNPU:vectorGeneralOp(): new operation: end\n");
   return vecOp;
+}
+
+Operation *ConvertPolygeistToNPUPass::vectorFuncCallOp(func::CallOp funcCallOp) {
+  llvm::StringRef funcName = funcCallOp.getCallee();
+  ICT_DEBUG("ConvertPolygeistToNPU:vectorFuncCallOp(): funcName: "
+            << funcName.str() << "\n");
+
+  if(funcName == "__nv_tanhf") {
+    // Convert tanh() to math.tanh()
+    OpBuilder builder(funcCallOp);
+    builder.setInsertionPoint(funcCallOp);
+    auto loc = funcCallOp.getLoc();
+    // vectorize operands
+    SmallVector<Value, 8> vectorOperands;
+    for (Value operand : funcCallOp.getOperands()) {
+      Value vecOperand = vectorizeOperand(operand);
+      vectorOperands.push_back(vecOperand);
+    }
+    // vectorize result type
+    SmallVector<Type, 8> resultVectorTypes;
+    for (Value result : funcCallOp.getResults()) {
+      resultVectorTypes.push_back(
+          VectorType::get({VECTOR_SIZE}, result.getType()));
+    }
+    // build math.tanh() op
+    auto mathTanhOp =
+        builder.create<math::TanhOp>(loc, resultVectorTypes, vectorOperands);
+    insertMap(funcCallOp, mathTanhOp);
+    funcCallOp->replaceAllUsesWith(mathTanhOp);
+    return mathTanhOp;
+  } else {
+    ICT_ERROR("ConvertPolygeistToNPU:vectorFuncCallOp(): funcName: "
+              << funcName.str() << " not supported!\n");
+    exit(-1);
+  }
 }
 
 Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
@@ -220,7 +278,6 @@ Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
   assert(!isa<vector::TransferWriteOp>(op) &&
         "vector.transfer_write cannot be further vectorized");
 
-  op->dump();
   // Now, only process vectorization of memref.load, memref.store, addf.
   if (auto loadOp = llvm::dyn_cast<memref::LoadOp>(op)) 
     return vectorizeMemrefLoad(loadOp);
@@ -228,6 +285,16 @@ Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
     return vectorizeMemrefStore(storeOp);
   if (auto addOp = dyn_cast<arith::AddFOp>(op))
     return vectorGeneralOp(addOp);
+  if(auto subOp = dyn_cast<arith::SubFOp>(op))
+    return vectorGeneralOp(subOp);
+  if(auto mulOp = dyn_cast<arith::MulFOp>(op))
+    return vectorGeneralOp(mulOp);
+  if(auto divOp = dyn_cast<arith::DivFOp>(op))
+    return vectorGeneralOp(divOp);
+  if (auto expOp = dyn_cast<math::ExpOp>(op))
+    return vectorGeneralOp(expOp);
+  if (auto funcCallOp = dyn_cast<func::CallOp>(op))
+    return vectorFuncCallOp(funcCallOp);   // tanh() ConvertTo math.tanh()
   return nullptr;
 }
 
@@ -469,6 +536,9 @@ void ConvertPolygeistToNPUPass::convertToLLVM() {
 }
 
 void ConvertPolygeistToNPUPass::runOnOperation() {
+  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): Before execute:\n");
+  getOperation()->dump();
+  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): Before execute: end\n");
   /// Vectorize.
   // TODO:: 可以先跳过包含scf.if 的func，这样简化一些
   getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
@@ -476,6 +546,8 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       vectorizeOneOperation(op);
     });
   });
+
+  // 需要手动做个DSE吗？把没有人使用的operand的defining op给删掉/加到erased list中
 
   // Convert block dim to scf.for loop wrapper
   getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
@@ -486,6 +558,10 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   for (auto &op : toEraseOps) {
     op->erase();
   }
+
+  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After vectorize:\n");
+  getOperation()->dump();
+  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After vectorize: end\n");
 
   {
     // Convert vector operations to NPU operations.
