@@ -575,6 +575,7 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
     target.addLegalDialect<::mlir::npu::NPUDialect>();
     
     target.addIllegalDialect<mlir::vector::VectorDialect>();
+    target.addIllegalOp<mlir::gpu::BlockIdOp, mlir::gpu::ThreadIdOp>();
 
     if(failed(applyPartialConversion(getOperation(), target, std::move(patterns)))) {
       ICT_ERROR("ConvertPolygeistToNPU:runOnOperation(): convert vector to npu "
@@ -583,6 +584,10 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       return;
     }
   }
+
+  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to NPU:\n");
+  getOperation()->dump();
+  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to NPU: end\n");
   
   // Convert Dialects to LLVM dialect and Intrinsic dialects.
   convertToLLVM();

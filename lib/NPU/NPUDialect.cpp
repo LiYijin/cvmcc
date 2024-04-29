@@ -33,10 +33,60 @@ void NPUDialect::initialize() {
 #include "NPU/NPU.cpp.inc"
 
 //===----------------------------------------------------------------------===//
-// ConstantOp
+// VAddF32Op
 //===----------------------------------------------------------------------===//
 
-void VAddF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state, Value lhs, Value rhs, IntegerAttr numElements) {
+void VAddF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
+                      Value lhs, Value rhs, IntegerAttr numElements) {
   auto resType = lhs.getType();
   VAddF32Op::build(builder, state, resType, lhs, rhs, numElements);
+}
+
+//===----------------------------------------------------------------------===//
+// VSubF32Op
+//===----------------------------------------------------------------------===//
+void VSubF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
+                      Value lhs, Value rhs, IntegerAttr numElements) {
+  auto resType = lhs.getType();
+  VSubF32Op::build(builder, state, resType, lhs, rhs, numElements);
+}
+
+//===----------------------------------------------------------------------===//
+// VMulF32Op
+//===----------------------------------------------------------------------===//
+
+void VMulF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
+                      Value lhs, Value rhs, IntegerAttr numElements) {
+  auto resType = lhs.getType();
+  VMulF32Op::build(builder, state, resType, lhs, rhs, numElements);
+}
+
+//===----------------------------------------------------------------------===//
+// VDivF32Op
+//===----------------------------------------------------------------------===//
+
+void VDivF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
+                      Value lhs, Value rhs, IntegerAttr numElements) {
+  auto resType = lhs.getType();
+  VDivF32Op::build(builder, state, resType, lhs, rhs, numElements);
+}
+
+//===----------------------------------------------------------------------===//
+// VExpF32Op
+//===----------------------------------------------------------------------===//
+
+void VExpF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
+                      Value operand, IntegerAttr numElements) {
+  auto resType = operand.getType();
+  VExpF32Op::build(builder, state, resType, operand, numElements);
+}
+
+//===----------------------------------------------------------------------===//
+// VTanhF32Op
+//===----------------------------------------------------------------------===//
+
+void VTanhF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
+                      Value operand, IntegerAttr numElements) {
+  auto resType = operand.getType();
+  VTanhF32Op::build(builder, state, resType, operand, numElements);
 }
