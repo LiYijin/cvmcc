@@ -308,42 +308,40 @@ void ConvertPolygeistToNPUPass::wrapvectoriedBlockWithScfFor(gpu::GPUFuncOp gpuF
     ICT_ERROR("ConvertPolygeistToNPU:wrapvectoriedBlockWithScfFor(): blockDimX is not set!\n");
     exit(-1);
   }
-  if(blockDimX.value() != 512) {
+  if(blockDimX.value() != 512 && blockDimX.value() != 256) {
     ICT_DEBUG("ConvertPolygeistToNPU:wrapvectoriedBlockWithScfFor(): blockDimX is not 512, skip for now!\n");
     return;
   }
   // create a scf.for op to wrap the second block.
   OpBuilder builder(gpuFunc);
   Block *entryBlock = &gpuFunc.getBody().front();
-  // if(entryBlock->getNumSuccessors() != 1) {
-  //   ICT_ERROR("ConvertPolygeistToNPU:wrapvectoriedBlockWithScfFor(): entry block has more than one successor!\n");
-  //   exit(-1);
-  // }
 
-  std::vector<Operation *> movedOps;
-  for(auto &op : entryBlock->getOperations()) {
-    if(auto retOp = dyn_cast<gpu::ReturnOp>(op)) {
-      // skip return op
-      continue;
-    }
-    movedOps.push_back(&op);
-  }
+  auto terminator = entryBlock->getTerminator();
+  CHECK_NULLPTR(terminator);
 
-  builder.setInsertionPointToStart(entryBlock);
+  // build scf.for op.
+  builder.setInsertionPointToEnd(entryBlock);
   auto loc = entryBlock->front().getLoc();
   Value lowerBound = builder.create<arith::ConstantIndexOp>(loc, 0);
   Value upperBound = builder.create<arith::ConstantIndexOp>(loc, blockDimX.value());
   Value step = builder.create<arith::ConstantIndexOp>(loc, VECTOR_SIZE);
   auto forOp = builder.create<scf::ForOp>(loc, lowerBound, upperBound, step);
-  
-  Block *forBlock = forOp.getBody();
-  builder.setInsertionPointToStart(forBlock);
-  // Move instruction to the new block.
-  
-  Operation *terminalOp = forBlock->getTerminator();
-  CHECK_NULLPTR(terminalOp);
-  for(auto &op : movedOps) {
-    op->moveBefore(terminalOp);
+  builder.clone(*terminator);
+  builder.setInsertionPointToStart(forOp.getBody());
+
+  // Clone the operations in the entry block to the scf.for block.
+  std::vector<Operation *> toErase;
+  IRMapping mapping;
+  for(Operation &op : entryBlock->getOperations()) {
+    toErase.push_back(&op);
+    if(terminator == &op) {
+      break;
+    }
+    builder.clone(op, mapping);
+  }
+  // delete original operations.
+  for(Operation *op : llvm::reverse(toErase)) {
+    op->erase();
   }
 
   // Replace and delete gpu.thread_id x.
@@ -375,11 +373,7 @@ void ConvertPolygeistToNPUPass::wrapvectoriedBlockWithScfFor(gpu::GPUFuncOp gpuF
     gpuGridDimOp.erase();
   });
 
-  gpuFunc.walk([&](gpu::BlockIdOp gpuBlockIdOp) {
-    ICT_DEBUG("ConvertPolygeistToNPU:wrapvectoriedBlockWithScfFor(): delete gpu.block_id op\n");
-    gpuBlockIdOp.dump();
-    gpuBlockIdOp.erase();
-  });
+  // block_id op should be keeped.
 }
 
 Type myConvertMemrefElementTypeForLLVMPointer(
@@ -545,6 +539,10 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
     gpuFunc.walk<WalkOrder::PreOrder>([&](Operation *op) {
       vectorizeOneOperation(op);
     });
+    for(Operation *op : toEraseOps) {
+      op->erase();
+    }
+    toEraseOps.clear();
   });
 
   // 需要手动做个DSE吗？把没有人使用的operand的defining op给删掉/加到erased list中
@@ -553,11 +551,6 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
     wrapvectoriedBlockWithScfFor(gpuFunc);
   });
-
-  // Erase old scalar operations.
-  for (auto &op : toEraseOps) {
-    op->erase();
-  }
 
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After vectorize:\n");
   getOperation()->dump();
