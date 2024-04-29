@@ -50,6 +50,7 @@ createConvertPolygeistToLLVMPass(const LowerToLLVMOptions &options,
                                  std::string gpuTarget);
 std::unique_ptr<Pass> createConvertPolygeistToLLVMPass();
 std::unique_ptr<Pass> createConvertPolygeistToNPUPass();
+std::unique_ptr<Pass> createGetGPUModulesPass();
 std::unique_ptr<Pass> createForBreakToWhilePass();
 std::unique_ptr<Pass>
 createConvertParallelToGPUPass1(std::string arch = "sm_60");

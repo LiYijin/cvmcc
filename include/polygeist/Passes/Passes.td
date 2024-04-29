@@ -122,6 +122,12 @@ def MergeGPUModulesPass : Pass<"merge-gpu-modules", "mlir::ModuleOp"> {
   let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "gpu::GPUDialect"];
 }
 
+def GetGPUModulesPass : Pass<"get-gpu-modules", "mlir::ModuleOp"> {
+  let summary = "Get gpu modules";
+  let constructor = "mlir::polygeist::createGetGPUModulesPass()";
+  let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "gpu::GPUDialect"];
+}
+
 def InnerSerialization : Pass<"inner-serialize"> {
   let summary = "remove scf.barrier";
   let constructor = "mlir::polygeist::createInnerSerializationPass()";
