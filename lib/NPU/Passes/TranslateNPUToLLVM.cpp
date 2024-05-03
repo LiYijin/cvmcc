@@ -26,6 +26,7 @@
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Demangle/Demangle.h"
 
 
 using namespace mlir;
@@ -39,8 +40,26 @@ namespace {
     void callOtherPasses(llvm::Function *F);
     void processGpuModule(mlir::gpu::GPUModuleOp gpuModule, mlir::ModuleOp moduleOp);
     void printLLVMIRToFile(llvm::Module *llvmModule);
+    void demangleName(const std::string &mangledName,
+                      std::string &demangledName);
   };
 } // end anonymous namespace
+
+// Demangle function name.
+void TranslateNPUToLLVMPass::demangleName(const std::string &mangledName,
+                              std::string &demangledName) {
+  size_t size = 1;
+  char *buf = static_cast<char *>(std::malloc(size));
+
+  llvm::ItaniumPartialDemangler demangler;
+  if (demangler.partialDemangle(mangledName.c_str())) {
+    ICT_ERROR("Failed to demangle function name");
+    exit(-1);
+  }
+  char* result = demangler.getFunctionBaseName(buf, &size);
+  CHECK_NULLPTR(result);
+  demangledName = std::string(result);
+}
 
 void TranslateNPUToLLVMPass::callOtherPasses(llvm::Function *F) {
   llvm::Module *llvmModule = F->getParent();
@@ -168,7 +187,18 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
   // After all passes over, add funtion metadata.
   processMetadatas(F);
 
+  // Demangle the function name
+  std::string manglingName = F->getName().str();
+  manglingName = manglingName.substr(0, manglingName.size() -
+                                            std::string("_kernel").size());
+  std::string demangledName;
+  demangleName(manglingName, demangledName);
+  demangledName += "_kernel";
+  F->setName(demangledName);
+
   // Print llvmModule to `npuIRDumpFile`
+  // Note:: now only the last gpuModule will be printed to file, because it
+  // overwrites the previous gpuModules.
   printLLVMIRToFile(llvmModule.get());
 
   tmpModule->erase();

@@ -199,7 +199,7 @@ struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
       ICT_ERROR("GPUBlockIdToNPULowering: block id dimension is not x\n");
       exit(-1);
     }
-    rewriter.replaceOpWithNewOp<npu::BlockIdOp>(blockIdOp, rewriter.getIndexType());
+    rewriter.replaceOpWithNewOp<npu::BlockIdOp>(blockIdOp, rewriter.getI64Type());
     return success();
   }
 };

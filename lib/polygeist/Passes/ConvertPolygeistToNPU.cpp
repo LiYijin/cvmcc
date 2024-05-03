@@ -512,7 +512,7 @@ void ConvertPolygeistToNPUPass::convertToLLVM() {
       ICT_ERROR("ConvertPolygeistToNPU:convertToLLVM(): blockDimX is not set!\n");
       exit(-1);
     }
-    if(blockDimX.value() != 512) {
+    if(blockDimX.value() != 512 && blockDimX.value() != 256) {
       ICT_DEBUG("ConvertPolygeistToNPU:convertToLLVM(): blockDimX is not 512, skip for now!\n");
       continue;
     }
@@ -543,12 +543,8 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       op->erase();
     }
     toEraseOps.clear();
-  });
 
-  // 需要手动做个DSE吗？把没有人使用的operand的defining op给删掉/加到erased list中
-
-  // Convert block dim to scf.for loop wrapper
-  getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
+    // Convert block dim to scf.for loop wrapper
     wrapvectoriedBlockWithScfFor(gpuFunc);
   });
 

@@ -945,14 +945,11 @@ int main(int argc, char **argv) {
       mypm.addPass(mlir::createGpuKernelOutliningPass());
       mypm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
-      mypm.addPass(mlir::polygeist::createConvertPolygeistToNPUPass());
-
-      mypm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-          canonicalizerConfig, {}, {}));
       mypm.addPass(mlir::createSymbolDCEPass());
       mypm.addPass(mlir::createCSEPass());
-      
-      mypm.addPass(mlir::npu::createTranslateNPUToLLVMPass(NPUIRDumpFile));
+
+      mypm.addPass(mlir::polygeist::createConvertPolygeistToNPUPass());
+
       mypm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
       mypm.addPass(mlir::createSymbolDCEPass());
@@ -962,6 +959,32 @@ int main(int argc, char **argv) {
         module->dump();
         return 13;
       }
+      if (mlir::failed(mlir::verify(module.get()))) {
+        module->dump();
+        return 5;
+      }
+
+      // Execute the 2 passes separately, to verify the correctness of the
+      // single pass.
+
+      mlir::PassManager mypm2(&context);
+      enablePrinting(mypm2);
+      mypm2.addPass(mlir::npu::createTranslateNPUToLLVMPass(NPUIRDumpFile));
+
+      mypm2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+          canonicalizerConfig, {}, {}));
+      mypm2.addPass(mlir::createSymbolDCEPass());
+      mypm2.addPass(mlir::createCSEPass());
+
+      if (mlir::failed(mypm2.run(module.get()))) {
+        module->dump();
+        return 13;
+      }
+      if (mlir::failed(mlir::verify(module.get()))) {
+        module->dump();
+        return 5;
+      }
+      
       // TODO: Now, after generate Ascend intrinsic IR, simply exit the program.
       exit(0);
     }

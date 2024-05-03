@@ -112,8 +112,7 @@ def NPU_BlockIdOp : NPU_Op<"block_id", [Pure]> {
     The `npu.block_id` operation returns the block id.
   }];
 
-  // let results = (outs I32:$res);
-  let results = (outs Index:$res);
+  let results = (outs I64:$res);
 }
 
 def NPU_MOVEVF32Op : NPU_Op<"movev_f32", [Pure]> {
