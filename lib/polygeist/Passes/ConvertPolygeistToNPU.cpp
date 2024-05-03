@@ -308,10 +308,11 @@ void ConvertPolygeistToNPUPass::wrapvectoriedBlockWithScfFor(gpu::GPUFuncOp gpuF
     ICT_ERROR("ConvertPolygeistToNPU:wrapvectoriedBlockWithScfFor(): blockDimX is not set!\n");
     exit(-1);
   }
-  if(blockDimX.value() != 512 && blockDimX.value() != 256) {
-    ICT_DEBUG("ConvertPolygeistToNPU:wrapvectoriedBlockWithScfFor(): blockDimX is not 512, skip for now!\n");
-    return;
-  }
+  // Try to eliminate the limitation of blockDimX == 512 or 256.
+  // if(blockDimX.value() != 512 && blockDimX.value() != 256) {
+  //   ICT_DEBUG("ConvertPolygeistToNPU:wrapvectoriedBlockWithScfFor(): blockDimX is not 512, skip for now!\n");
+  //   return;
+  // }
   // create a scf.for op to wrap the second block.
   OpBuilder builder(gpuFunc);
   Block *entryBlock = &gpuFunc.getBody().front();
@@ -505,17 +506,17 @@ void ConvertPolygeistToNPUPass::convertToLLVM() {
 
   for(auto gpuModule : gpuModules) {
     // For now, skip other vecadd kernels, only process vecadd kernel with blockDimX = 512.
-    auto gpuFunc = llvm::dyn_cast_or_null<gpu::GPUFuncOp>(gpuModule.getBodyRegion().front().front());
-    CHECK_NULLPTR(gpuFunc);
-    auto blockDimX = gpuFunc.getKnownBlockSize(gpu::Dimension::x);
-    if(!blockDimX.has_value()) {
-      ICT_ERROR("ConvertPolygeistToNPU:convertToLLVM(): blockDimX is not set!\n");
-      exit(-1);
-    }
-    if(blockDimX.value() != 512 && blockDimX.value() != 256) {
-      ICT_DEBUG("ConvertPolygeistToNPU:convertToLLVM(): blockDimX is not 512, skip for now!\n");
-      continue;
-    }
+    // auto gpuFunc = llvm::dyn_cast_or_null<gpu::GPUFuncOp>(gpuModule.getBodyRegion().front().front());
+    // CHECK_NULLPTR(gpuFunc);
+    // auto blockDimX = gpuFunc.getKnownBlockSize(gpu::Dimension::x);
+    // if(!blockDimX.has_value()) {
+    //   ICT_ERROR("ConvertPolygeistToNPU:convertToLLVM(): blockDimX is not set!\n");
+    //   exit(-1);
+    // }
+    // if(blockDimX.value() != 512 && blockDimX.value() != 256) {
+    //   ICT_DEBUG("ConvertPolygeistToNPU:convertToLLVM(): blockDimX is not 512, skip for now!\n");
+    //   continue;
+    // }
 
     mlir::ModuleOp tmpModule(
         mlir::ModuleOp::create(mlir::OpBuilder(m->getContext()).getUnknownLoc()));
