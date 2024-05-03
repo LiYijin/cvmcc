@@ -130,6 +130,9 @@ public:
   LogicalResult 
   matchAndRewrite(gpu::GPUFuncOp gpuFuncOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    ICT_DEBUG("myGPUFuncOpLowering::matchAndRewrite() entering, the gpuFuncOp: ");
+    gpuFuncOp.dump();
+    ICT_DEBUG("myGPUFuncOpLowering::matchAndRewrite() entering, the gpuFuncOp: end");
     Location loc = gpuFuncOp.getLoc();
     auto typePair = convertFunctionType(gpuFuncOp, *typeConverter);
     if (!typePair) {
@@ -149,6 +152,10 @@ public:
     if (failed(rewriter.convertRegionTypes(
             &llvmFuncOp.getBody(), *typeConverter, &signatureConversion)))
       ICT_ERROR("failed to apply signature conversion");
+
+    ICT_DEBUG("myGPUFuncOpLowering::matchAndRewrite(), the llvmFuncOp: ");
+    llvmFuncOp.dump();
+    ICT_DEBUG("myGPUFuncOpLowering::matchAndRewrite(), the llvmFuncOp: end");
     rewriter.eraseOp(gpuFuncOp);
     return success();
   }

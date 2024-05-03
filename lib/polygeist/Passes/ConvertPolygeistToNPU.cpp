@@ -591,6 +591,11 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   
   // Convert Dialects to LLVM dialect and Intrinsic dialects.
   convertToLLVM();
+
+  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to LLVM:\n");
+  getOperation()->dump();
+  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to LLVM: end\n");
+  
 }
 
 std::unique_ptr<Pass> mlir::polygeist::createConvertPolygeistToNPUPass() {

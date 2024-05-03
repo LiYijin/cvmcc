@@ -117,6 +117,9 @@ void TranslateNPUToLLVMPass::printLLVMIRToFile(llvm::Module *llvmModule) {
 }
 
 void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, mlir::ModuleOp moduleOp) {
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGpuModule(): entering, the gpuModule: \n");
+  gpuModule.dump();
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGpuModule(): entering, the gpuModule: end\n");
   mlir::ModuleOp tmpModule(
       mlir::ModuleOp::create(mlir::OpBuilder(moduleOp->getContext()).getUnknownLoc()));
   // Clone the gpuModule into tmpModule. i.e. construct a `clean` tmpModule.
@@ -124,6 +127,10 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
 
   IRMapping mapping;
   gpuModule->getRegion(0).cloneInto(&tmpModule->getRegion(0), mapping);
+
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGpuModule(): tmpModule: \n");
+  tmpModule.dump();
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGpuModule(): tmpModule: end\n");
 
   mlir::LLVM::LLVMFuncOp llvmFuncOp = llvm::dyn_cast_or_null<LLVM::LLVMFuncOp>(
       tmpModule->getRegion(0).front().front());
@@ -140,6 +147,10 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
     ICT_ERROR("Failed to translate NPU to LLVM IR");
     exit(-1);
   }
+
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGPUModule(): after translate, llvmModule: \n");
+  llvm::errs() << *llvmModule;
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGPUModule(): after translate, llvmModule: end\n");
 
   /// Call other passes: alloc memory, insert sync, etc.
   // Get the kernel function of the module

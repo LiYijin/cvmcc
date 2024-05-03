@@ -78,6 +78,7 @@
 #include "NPU/NPUDialect.h"
 #include "NPU/NPUToLLVMIRTranslation.h"
 #include "NPU/Passes/Passes.h"
+#include "NPU/MyDebug.h"
 
 #include <fstream>
 
@@ -930,6 +931,10 @@ int main(int argc, char **argv) {
         return 8;
       }
     }
+
+    ICT_DEBUG("driver.cc: Before my pass process:\n");
+    module->dump();
+    ICT_DEBUG("driver.cc: Before my pass process: end\n");
 
     /** Add my pass here.**/
     if(UseMyPass) {
