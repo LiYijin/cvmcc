@@ -23,9 +23,13 @@ using namespace llvm;
 // BURST_LEN * 8 = VECTOR_SIZE
 #define BURST_LEN 1
 
-namespace {
+namespace TranslateNPUToLLVMSpace{
   unsigned ub_var_id = 0;
   llvm::DenseMap<mlir::Value, llvm::Value *> mlirValueToLLVMValueMap;
+
+  void clearMLIRValueToLLVMValueMap() {
+    mlirValueToLLVMValueMap.shrink_and_clear();
+  }
 
   // WARNING: all arguments of getBinaryConfig() are (1, 1, 1, 1, 8, 8, 8)?
   int64_t getBinaryConfig(uint8_t RepeatTime, uint8_t DstBlock,
@@ -684,8 +688,9 @@ void NPUDialectLLVMIRTranslationInterface::translateMovUBToOutOp(
 }
 
 
-} // namespace
+} // namespace TranslateNPUToLLVMSpace
 
+using namespace TranslateNPUToLLVMSpace;
 
 void mlir::registerNPUDialectTranslation(DialectRegistry &registry) {
   registry.insert<npu::NPUDialect>();

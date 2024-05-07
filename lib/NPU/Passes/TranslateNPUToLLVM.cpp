@@ -32,7 +32,9 @@
 using namespace mlir;
 using namespace npu;
 
-namespace {
+namespace TranslateNPUToLLVMSpace{
+  void clearMLIRValueToLLVMValueMap();
+
   struct TranslateNPUToLLVMPass : public TranslateNPUToLLVMBase<TranslateNPUToLLVMPass> {
     TranslateNPUToLLVMPass(std::string npuIRDumpFile) {this->npuIRDumpFile = npuIRDumpFile;}
     void runOnOperation() override;
@@ -43,8 +45,9 @@ namespace {
     void demangleName(const std::string &mangledName,
                       std::string &demangledName);
   };
-} // end anonymous namespace
+} // end TranslateNPUToLLVMSpace namespace
 
+using namespace TranslateNPUToLLVMSpace;
 // Demangle function name.
 void TranslateNPUToLLVMPass::demangleName(const std::string &mangledName,
                               std::string &demangledName) {
@@ -158,6 +161,9 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
     exit(-1);
   }
   llvm::StringRef funcName = llvmFuncOp.getSymName();
+
+  // Clear the MLIRValue to LLVMValue map.
+  clearMLIRValueToLLVMValueMap();
 
   llvm::LLVMContext llvmContext;
   std::unique_ptr<llvm::Module> llvmModule =
