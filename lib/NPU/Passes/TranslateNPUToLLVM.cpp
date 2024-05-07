@@ -26,12 +26,15 @@
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Demangle/Demangle.h"
 
 
 using namespace mlir;
 using namespace npu;
 
-namespace {
+namespace TranslateNPUToLLVMSpace{
+  void clearMLIRValueToLLVMValueMap();
+
   struct TranslateNPUToLLVMPass : public TranslateNPUToLLVMBase<TranslateNPUToLLVMPass> {
     TranslateNPUToLLVMPass(std::string npuIRDumpFile) {this->npuIRDumpFile = npuIRDumpFile;}
     void runOnOperation() override;
@@ -39,8 +42,27 @@ namespace {
     void callOtherPasses(llvm::Function *F);
     void processGpuModule(mlir::gpu::GPUModuleOp gpuModule, mlir::ModuleOp moduleOp);
     void printLLVMIRToFile(llvm::Module *llvmModule);
+    void demangleName(const std::string &mangledName,
+                      std::string &demangledName);
   };
-} // end anonymous namespace
+} // end TranslateNPUToLLVMSpace namespace
+
+using namespace TranslateNPUToLLVMSpace;
+// Demangle function name.
+void TranslateNPUToLLVMPass::demangleName(const std::string &mangledName,
+                              std::string &demangledName) {
+  size_t size = 1;
+  char *buf = static_cast<char *>(std::malloc(size));
+
+  llvm::ItaniumPartialDemangler demangler;
+  if (demangler.partialDemangle(mangledName.c_str())) {
+    ICT_ERROR("Failed to demangle function name");
+    exit(-1);
+  }
+  char* result = demangler.getFunctionBaseName(buf, &size);
+  CHECK_NULLPTR(result);
+  demangledName = std::string(result);
+}
 
 void TranslateNPUToLLVMPass::callOtherPasses(llvm::Function *F) {
   llvm::Module *llvmModule = F->getParent();
@@ -117,6 +139,9 @@ void TranslateNPUToLLVMPass::printLLVMIRToFile(llvm::Module *llvmModule) {
 }
 
 void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, mlir::ModuleOp moduleOp) {
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGpuModule(): entering, the gpuModule: \n");
+  gpuModule.dump();
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGpuModule(): entering, the gpuModule: end\n");
   mlir::ModuleOp tmpModule(
       mlir::ModuleOp::create(mlir::OpBuilder(moduleOp->getContext()).getUnknownLoc()));
   // Clone the gpuModule into tmpModule. i.e. construct a `clean` tmpModule.
@@ -124,6 +149,10 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
 
   IRMapping mapping;
   gpuModule->getRegion(0).cloneInto(&tmpModule->getRegion(0), mapping);
+
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGpuModule(): tmpModule: \n");
+  tmpModule.dump();
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGpuModule(): tmpModule: end\n");
 
   mlir::LLVM::LLVMFuncOp llvmFuncOp = llvm::dyn_cast_or_null<LLVM::LLVMFuncOp>(
       tmpModule->getRegion(0).front().front());
@@ -133,6 +162,9 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
   }
   llvm::StringRef funcName = llvmFuncOp.getSymName();
 
+  // Clear the MLIRValue to LLVMValue map.
+  clearMLIRValueToLLVMValueMap();
+
   llvm::LLVMContext llvmContext;
   std::unique_ptr<llvm::Module> llvmModule =
       translateModuleToLLVMIR(tmpModule, llvmContext, "myLLVMDialectModule");
@@ -140,6 +172,10 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
     ICT_ERROR("Failed to translate NPU to LLVM IR");
     exit(-1);
   }
+
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGPUModule(): after translate, llvmModule: \n");
+  llvm::errs() << *llvmModule;
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGPUModule(): after translate, llvmModule: end\n");
 
   /// Call other passes: alloc memory, insert sync, etc.
   // Get the kernel function of the module
@@ -157,7 +193,18 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
   // After all passes over, add funtion metadata.
   processMetadatas(F);
 
+  // Demangle the function name
+  std::string manglingName = F->getName().str();
+  manglingName = manglingName.substr(0, manglingName.size() -
+                                            std::string("_kernel").size());
+  std::string demangledName;
+  demangleName(manglingName, demangledName);
+  demangledName += "_kernel";
+  F->setName(demangledName);
+
   // Print llvmModule to `npuIRDumpFile`
+  // Note:: now only the last gpuModule will be printed to file, because it
+  // overwrites the previous gpuModules.
   printLLVMIRToFile(llvmModule.get());
 
   tmpModule->erase();

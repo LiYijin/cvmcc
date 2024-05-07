@@ -11,6 +11,9 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/Support/Casting.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "NPU/MyDebug.h"
@@ -92,16 +95,46 @@ struct VectorTransferReadToNPULowering
   }
 };
 
-struct ArithAddfToNPULowering : public OpConversionPattern<arith::AddFOp> {
-  using OpConversionPattern<arith::AddFOp>::OpConversionPattern;
-  ArithAddfToNPULowering(const LLVMTypeConverter &typeConverter, MLIRContext *ctx)
-    : OpConversionPattern<arith::AddFOp>(typeConverter, ctx) {}
+struct vectorBroadcastToNPULowering : public OpConversionPattern<vector::BroadcastOp> {
+  using OpConversionPattern<vector::BroadcastOp>::OpConversionPattern;
+  vectorBroadcastToNPULowering(const LLVMTypeConverter &typeConverter, MLIRContext *ctx)
+    : OpConversionPattern<vector::BroadcastOp>(typeConverter, ctx) {}
 
   LogicalResult
-  matchAndRewrite(arith::AddFOp addOp, OpAdaptor adaptor,
+  matchAndRewrite(vector::BroadcastOp broadcastOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
-    auto lhsValue = addOp.getLhs();
-    auto rhsValue = addOp.getRhs();
+    ICT_DEBUG("vectorBroadcastToNPULowering\n");
+    auto sourceValue = broadcastOp.getSource();
+    auto resVectorValue = broadcastOp.getVector();
+    auto resVectorType = resVectorValue.getType();
+    auto resVectorTypePtr = llvm::dyn_cast_if_present<VectorType>(resVectorType);
+    CHECK_NULLPTR(resVectorTypePtr);
+    if(resVectorTypePtr.getShape().size() != 1) {
+      ICT_ERROR("vectorBroadcastToNPULowering: vector shape size is not 1\n");
+      exit(-1);
+    }
+    auto numElements = resVectorTypePtr.getShape()[0];
+    rewriter.replaceOpWithNewOp<npu::MOVEVF32Op>(
+        broadcastOp, resVectorTypePtr, sourceValue, rewriter.getI32IntegerAttr(numElements));
+
+    return success();
+  }
+};
+
+
+/****** The following is Arith dialect convert to NPU dialect******/
+
+template <typename SourceOp, typename TargetOp>
+struct ArithBinaryOpToNPULowering : public OpConversionPattern<SourceOp> {
+  using OpConversionPattern<SourceOp>::OpConversionPattern;
+  // ArithBinaryOpToNPULowering(const LLVMTypeConverter &typeConverter, MLIRContext *ctx)
+  //   : OpConversionPattern<SourceOp>(typeConverter, ctx) {}
+
+  LogicalResult
+  matchAndRewrite(SourceOp binaryOp, typename SourceOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    auto lhsValue = binaryOp.getLhs();
+    auto rhsValue = binaryOp.getRhs();
     auto lhsType = lhsValue.getType();
     auto rhsType = rhsValue.getType();
     auto lhsVecType = llvm::dyn_cast_if_present<VectorType>(lhsType);
@@ -110,11 +143,63 @@ struct ArithAddfToNPULowering : public OpConversionPattern<arith::AddFOp> {
     CHECK_NULLPTR(rhsVecType);
     
     if(lhsVecType.getShape().size() != 1 || rhsVecType.getShape().size() != 1) {
-      ICT_ERROR("ArithAddfToNPULowering: vector shape is not 1\n");
+      ICT_ERROR("ArithBinaryOpToNPULowering: vector shape size is not 1\n");
       exit(-1);
     }
     auto numElements = lhsVecType.getShape()[0];
-    rewriter.replaceOpWithNewOp<mlir::npu::VAddF32Op>(addOp, lhsValue, rhsValue, rewriter.getI32IntegerAttr(numElements));
+    rewriter.replaceOpWithNewOp<TargetOp>(
+        binaryOp, lhsValue, rhsValue, rewriter.getI32IntegerAttr(numElements));
+    return success();
+  }
+};
+
+using ArithAddFToNPULowering = ArithBinaryOpToNPULowering<arith::AddFOp, npu::VAddF32Op>;
+using ArithSubFToNPULowering = ArithBinaryOpToNPULowering<arith::SubFOp, npu::VSubF32Op>;
+using ArithMulFToNPULowering = ArithBinaryOpToNPULowering<arith::MulFOp, npu::VMulF32Op>;
+using ArithDivFToNPULowering = ArithBinaryOpToNPULowering<arith::DivFOp, npu::VDivF32Op>;
+
+template <typename SourceOp, typename TargetOp>
+struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
+  using OpConversionPattern<SourceOp>::OpConversionPattern;
+  ArithUnaryOpToNPULowering(const LLVMTypeConverter &typeConverter,
+                            MLIRContext *ctx)
+      : OpConversionPattern<SourceOp>(typeConverter, ctx) {}
+  LogicalResult
+  matchAndRewrite(SourceOp unaryOp, typename SourceOp::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    auto operandValue = unaryOp.getOperand();
+    auto operandType = operandValue.getType();
+    auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
+    CHECK_NULLPTR(operandVecType);
+
+    if (operandVecType.getShape().size() != 1) {
+      ICT_ERROR("ArithUnaryOpToNPULowering: vector shape size is not 1\n");
+      exit(-1);
+    }
+    auto numElements = operandVecType.getShape()[0];
+    rewriter.replaceOpWithNewOp<TargetOp>(
+        unaryOp, operandValue, rewriter.getI32IntegerAttr(numElements));
+    return success();
+  }
+};
+
+using MathExpToNPULowering = ArithUnaryOpToNPULowering<math::ExpOp, npu::VExpF32Op>;
+using MathTanhToNPULowering = ArithUnaryOpToNPULowering<math::TanhOp, npu::VTanhF32Op>;
+
+/****** The following is GPU dialect convert to NPU dialect******/
+struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
+  using OpConversionPattern<gpu::BlockIdOp>::OpConversionPattern;
+  GPUBlockIdToNPULowering(const LLVMTypeConverter &typeConverter, MLIRContext *ctx)
+    : OpConversionPattern<gpu::BlockIdOp>(typeConverter, ctx) {}
+
+  LogicalResult
+  matchAndRewrite(gpu::BlockIdOp blockIdOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    if(blockIdOp.getDimension() != gpu::Dimension::x) {
+      ICT_ERROR("GPUBlockIdToNPULowering: block id dimension is not x\n");
+      exit(-1);
+    }
+    rewriter.replaceOpWithNewOp<npu::BlockIdOp>(blockIdOp, rewriter.getI64Type());
     return success();
   }
 };
@@ -126,5 +211,13 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                                         MLIRContext &ctx, const LLVMTypeConverter &typeConverter) {
   patterns.add<VectorTransferReadToNPULowering,
                VectorTransferWriteToNPULowering,
-               ArithAddfToNPULowering>(typeConverter, &ctx);
+               vectorBroadcastToNPULowering,
+               ArithAddFToNPULowering, 
+               ArithSubFToNPULowering,
+               ArithMulFToNPULowering,
+               ArithDivFToNPULowering,
+               MathExpToNPULowering,
+               MathTanhToNPULowering,
+               GPUBlockIdToNPULowering
+              >(typeConverter, &ctx);
 }

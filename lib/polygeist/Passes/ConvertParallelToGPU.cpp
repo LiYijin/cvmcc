@@ -2343,7 +2343,10 @@ func::FuncOp createLaunchFunc(func::FuncOp func) {
                         linkageAttr);
     Block *entryBlock = launchFunc.addEntryBlock();
     builder.setInsertionPointToEnd(entryBlock);
-    
+
+    // NOTE: We do not care gridDim, it can be variable, but we need to know
+    // blockDim info when convert to Ascend. For example, let blockDim be an
+    // argument of kernel function.
     auto gx = builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), 
                                           launchFunc.getArgument(0));
     auto gy = builder.create<arith::IndexCastOp>(loc, builder.getIndexType(), 

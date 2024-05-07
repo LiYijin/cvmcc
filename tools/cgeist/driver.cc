@@ -78,6 +78,7 @@
 #include "NPU/NPUDialect.h"
 #include "NPU/NPUToLLVMIRTranslation.h"
 #include "NPU/Passes/Passes.h"
+#include "NPU/MyDebug.h"
 
 #include <fstream>
 
@@ -756,17 +757,17 @@ int main(int argc, char **argv) {
         return 6;
       }
     }
-    //TODO: maybe can use command line params
-    bool emitMockLaunch = true;
-    if(emitMockLaunch) {
-      mlir::PassManager pm_t(&context);
-      enablePrinting(pm_t);
-      pm_t.addPass(polygeist::createGetGPUModulesPass());
-      if (mlir::failed(pm_t.run(module.get()))) {
-        module->dump();
-        return 12;
-      }
-    }
+    // //TODO: maybe can use command line params
+    // bool emitMockLaunch = true;
+    // if(emitMockLaunch) {
+    //   mlir::PassManager pm_t(&context);
+    //   enablePrinting(pm_t);
+    //   pm_t.addPass(polygeist::createGetGPUModulesPass());
+    //   if (mlir::failed(pm_t.run(module.get()))) {
+    //     module->dump();
+    //     return 12;
+    //   }
+    // }
 
     if (CudaLower || EmitROCM) {
       mlir::PassManager pm(&context);
@@ -942,23 +943,26 @@ int main(int argc, char **argv) {
       }
     }
 
+    ICT_DEBUG("driver.cc: Before my pass process:\n");
+    module->dump();
+    ICT_DEBUG("driver.cc: Before my pass process: end\n");
+
     /** Add my pass here.**/
     if(UseMyPass) {
       mlir::PassManager mypm(&context);
       enablePrinting(mypm);
       // add convertParallelToGPU1Pass
-      mypm.addPass(polygeist::createConvertParallelToGPUPass1(CUDAGPUArch));
+      if (CudaLower) {
+        mypm.addPass(polygeist::createConvertParallelToGPUPass1(CUDAGPUArch));
+      }
       mypm.addPass(mlir::createGpuKernelOutliningPass());
-      mypm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-          canonicalizerConfig, {}, {}));
-      mypm.addPass(mlir::polygeist::createConvertPolygeistToNPUPass());
-
       mypm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
       mypm.addPass(mlir::createSymbolDCEPass());
       mypm.addPass(mlir::createCSEPass());
-      
-      mypm.addPass(mlir::npu::createTranslateNPUToLLVMPass(NPUIRDumpFile));
+
+      mypm.addPass(mlir::polygeist::createConvertPolygeistToNPUPass());
+
       mypm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
       mypm.addPass(mlir::createSymbolDCEPass());
@@ -968,6 +972,32 @@ int main(int argc, char **argv) {
         module->dump();
         return 13;
       }
+      if (mlir::failed(mlir::verify(module.get()))) {
+        module->dump();
+        return 5;
+      }
+
+      // Execute the 2 passes separately, to verify the correctness of the
+      // single pass.
+
+      mlir::PassManager mypm2(&context);
+      enablePrinting(mypm2);
+      mypm2.addPass(mlir::npu::createTranslateNPUToLLVMPass(NPUIRDumpFile));
+
+      mypm2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+          canonicalizerConfig, {}, {}));
+      mypm2.addPass(mlir::createSymbolDCEPass());
+      mypm2.addPass(mlir::createCSEPass());
+
+      if (mlir::failed(mypm2.run(module.get()))) {
+        module->dump();
+        return 13;
+      }
+      if (mlir::failed(mlir::verify(module.get()))) {
+        module->dump();
+        return 5;
+      }
+      
       // TODO: Now, after generate Ascend intrinsic IR, simply exit the program.
       exit(0);
     }

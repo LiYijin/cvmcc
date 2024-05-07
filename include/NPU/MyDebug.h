@@ -17,6 +17,14 @@
     exit(-1);                                                                  \
   }
 
+#include "mlir/IR/Operation.h"
+#include "mlir/IR/Region.h"
+#include "mlir/IR/Block.h"
 
+void printOpNesting(mlir::Operation *op);
+void printOperation(mlir::Operation *op, int indent);
+void printRegion(mlir::Region &region, int indent);
+void printBlock(mlir::Block &block, int indent);
+void printIndent(int indent);
 
 #endif // NPU_MYDEBUG_H

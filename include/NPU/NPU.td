@@ -36,6 +36,96 @@ def VAddF32Op : NPU_Op<"vadd", [Pure]> {
   ];
 }
 
+def VSubF32Op : NPU_Op<"vsub_f32", [Pure]> {
+  let summary = "Vector float32 sub operation";
+  let description = [{
+    The `vsub_f32` operation subs two vectors element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$lhs, AnyVector:$rhs, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
+  ];
+}
+
+def VMulF32Op : NPU_Op<"vmul_f32", [Pure]> {
+  let summary = "Vector float32 mul operation";
+  let description = [{
+    The `vmul_f32` operation muls two vectors element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$lhs, AnyVector:$rhs, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
+  ];
+}
+
+def VDivF32Op : NPU_Op<"vdiv_f32", [Pure]> {
+  let summary = "Vector float32 div operation";
+  let description = [{
+    The `vdiv_f32` operation divs two vectors element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$lhs, AnyVector:$rhs, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
+  ];
+}
+
+def VExpF32Op : NPU_Op<"vexp_f32", [Pure]> {
+  let summary = "Vector float32 exp operation";
+  let description = [{
+    The `vexp_f32` operation compute exp value of input vector element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$operand, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$operand, "IntegerAttr":$numElems)>
+  ];
+}
+
+def VTanhF32Op : NPU_Op<"vtanh_f32", [Pure]> {
+  let summary = "Vector float32 tanh operation";
+  let description = [{
+    The `vtanh_f32` operation compute tanh value of input vector element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$operand, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$operand, "IntegerAttr":$numElems)>
+  ];
+}
+
+def NPU_BlockIdOp : NPU_Op<"block_id", [Pure]> {
+  let summary = "Get block id";
+  let description = [{
+    The `npu.block_id` operation returns the block id.
+  }];
+
+  let results = (outs I64:$res);
+}
+
+def NPU_MOVEVF32Op : NPU_Op<"movev_f32", [Pure]> {
+  let summary = "broadcast float32 scalar to vector";
+  let description = [{
+    The `movev_f32` operation broadcast a float32 scalar to a vector.
+  }];
+
+  let arguments = (ins F32:$scalar, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+}
+
+
 def MovOutToUBOp : NPU_Op<"mov_out_to_ub", [MemoryEffects<[MemRead]>]> {
   let summary = "Move data from main memory to UB";
   let description = [{
