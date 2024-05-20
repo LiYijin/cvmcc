@@ -102,6 +102,8 @@ struct ConvertPolygeistToNPUPass
   void mapValuesToVectorizedValues(Operation *op, Operation *newOp);
   void insertMap(Operation *op, Operation *newOp);
   void wrapvectoriedBlockWithScfFor(gpu::GPUFuncOp gpuFunc);
+  void convertScfParallelToScfFor(gpu::GPUFuncOp gpuFunc);
+  scf::ForOp replaceOldScfForWithNewIterArg(scf::ForOp oldForOp, Value newIterArg);
   void convertToLLVM();
   void convertModule(ModuleOp m);
 };
@@ -124,7 +126,6 @@ void ConvertPolygeistToNPUPass::mapValuesToVectorizedValues(Operation *op,
 }
 
 Operation *ConvertPolygeistToNPUPass::vectorizeMemrefLoad(memref::LoadOp loadOp) {
-  loadOp.dump();
   OpBuilder builder(loadOp);
   builder.setInsertionPoint(loadOp);
   MemRefType memrefType = loadOp.getMemRefType();
@@ -141,7 +142,6 @@ Operation *ConvertPolygeistToNPUPass::vectorizeMemrefLoad(memref::LoadOp loadOp)
     
     insertMap(loadOp, newLoadOp);
     loadOp.replaceAllUsesWith(newLoadOp.getResult());
-    newLoadOp.dump();
     return newLoadOp;
   }
   ICT_ERROR("ConvertPolygeistToNPU: memref.load: memref type is already a "
@@ -150,7 +150,6 @@ Operation *ConvertPolygeistToNPUPass::vectorizeMemrefLoad(memref::LoadOp loadOp)
 }
 
 Operation *ConvertPolygeistToNPUPass::vectorizeMemrefStore(memref::StoreOp storeOp) {
-  storeOp.dump();
   Value vectorValueToStore = vectorizeOperand(storeOp.getValueToStore());
   OpBuilder builder(storeOp);
   builder.setInsertionPoint(storeOp);
@@ -166,7 +165,6 @@ Operation *ConvertPolygeistToNPUPass::vectorizeMemrefStore(memref::StoreOp store
         storeOp.getLoc(), vectorValueToStore, storeOp.getMemRef(),
         storeOp.getIndices(), permutationMap);
     insertMap(storeOp, newStoreOp);
-    newStoreOp.dump();
     return newStoreOp;
   }
   ICT_ERROR("ConvertPolygeistToNPU: memref.store: memref type is already a "
@@ -174,6 +172,47 @@ Operation *ConvertPolygeistToNPUPass::vectorizeMemrefStore(memref::StoreOp store
   exit(-1);
 }
 
+scf::ForOp
+ConvertPolygeistToNPUPass::replaceOldScfForWithNewIterArg(scf::ForOp oldForOp,
+                                                          Value newIterArg) {
+  OpBuilder builder(oldForOp);
+  builder.setInsertionPoint(oldForOp);
+  auto loc = oldForOp.getLoc();
+  auto iv = oldForOp.getInductionVar();
+  auto ivType = iv.getType();
+  Value lowerBound = oldForOp.getLowerBound();
+  Value upperBound = oldForOp.getUpperBound();
+  Value step = oldForOp.getStep();
+  auto newForOp =
+      builder.create<scf::ForOp>(loc, lowerBound, upperBound, step, newIterArg);
+  builder.setInsertionPointToStart(newForOp.getBody());
+  // TODO: there may be 1 more yield op, if so, delete.
+  newForOp.getBody()->getOperations().splice(
+      newForOp.getBody()->begin(), oldForOp.getBody()->getOperations());
+  iv.replaceAllUsesWith(newForOp.getInductionVar());
+
+  if (oldForOp.getRegionIterArgs().size() != 1) {
+    ICT_ERROR("ConvertPolygeistToNPUPass::replaceOldScfForWithNewIterArg(): "
+              "oldForOp.getRegionIterArgs().size() != 1\n");
+    exit(-1);
+  }
+  auto oldBlockIterArg = oldForOp.getRegionIterArg(0);
+  oldBlockIterArg.replaceAllUsesWith(newIterArg);
+
+  if (oldForOp.getResults().size() != 1 || newForOp.getResults().size() != 1) {
+    ICT_ERROR("ConvertPolygeistToNPUPass::replaceOldScfForWithNewIterArg(): "
+              "oldForOp.getResults().size() != 1 || "
+              "newForOp.getResults().size() != 1\n");
+    exit(-1);
+  }
+  auto oldForOpResult = oldForOp.getResult(0);
+  auto newForOpResult = newForOp.getResult(0);
+  oldForOpResult.replaceAllUsesWith(newForOpResult);
+
+  oldForOp.erase();
+
+  return newForOp;
+}
 
 Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
   if(operand.getType().isa<VectorType>()) {
@@ -183,6 +222,35 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
     return valueVectorMap[operand];
   } else {
     Operation *definingOp = operand.getDefiningOp();
+    if(!definingOp) {
+      // check if the operand is block argument.
+      if (auto blockArg = dyn_cast<BlockArgument>(operand)) {
+        // change the block argument to another op.
+        auto block = blockArg.getOwner();
+        CHECK_NULLPTR(block);
+
+        auto parentOp = block->getParentOp();
+        CHECK_NULLPTR(parentOp);
+
+        auto scfForOp = dyn_cast<scf::ForOp>(parentOp);
+        CHECK_NULLPTR(scfForOp);
+
+        auto forthOperand = scfForOp->getOperand(3);
+        CHECK_NULLPTR(forthOperand);
+
+        if (!valueVectorMap.count(forthOperand)) {
+          ICT_ERROR("ConvertPolygeistToNPUPass::vectorizeOperand(): "
+                    "forthOperand not found in valueVectorMap\n");
+          exit(-1);
+        }
+        auto vectorizedForthOperand = valueVectorMap[forthOperand];
+        scf::ForOp newForOp =
+            replaceOldScfForWithNewIterArg(scfForOp, vectorizedForthOperand);
+
+        return newForOp.getRegionIterArg(0);
+      }
+    }
+    // if not block argument, and definingOp is null, then report error.
     CHECK_NULLPTR(definingOp);
     if(auto arithConstantOp = dyn_cast<arith::ConstantOp>(definingOp)) {
       // build a vector.broadcast op
@@ -296,6 +364,52 @@ Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
   if (auto funcCallOp = dyn_cast<func::CallOp>(op))
     return vectorFuncCallOp(funcCallOp);   // tanh() ConvertTo math.tanh()
   return nullptr;
+}
+
+// Convert scf.parallel to scf.for.
+void ConvertPolygeistToNPUPass::convertScfParallelToScfFor(
+    gpu::GPUFuncOp gpuFunc) {
+  gpuFunc.walk([&](scf::ParallelOp parallelOp) {
+    // Note: now we can only process the case that the number of loops is 1.
+    // i.e. there only be thread_id.x.
+    if (parallelOp.getNumLoops() != 1) {
+      ICT_ERROR("ConvertPolygeistToNPU:convertScfParallelToScfFor(): "
+                "parallelOp.getNumLoops() != 1\n");
+      exit(-1);
+    }
+    OpBuilder builder(parallelOp);
+    builder.setInsertionPoint(parallelOp);
+    auto loc = parallelOp.getLoc();
+    auto lowerBounds = parallelOp.getLowerBound();
+    auto upperBounds = parallelOp.getUpperBound();
+    auto ivs = parallelOp.getInductionVars();
+    // Note: scf.parallel can have nested loops, but scf.for can only have one
+    // loop. And here, we can only process scf.parallel with 1 loop. Haven't
+    // considered nested loops yet.
+    if (lowerBounds.size() != 1 || upperBounds.size() != 1 || ivs.size() != 1) {
+      ICT_ERROR("ConvertPolygeistToNPU:convertScfParallelToScfFor(): "
+                "lowerBounds.size() != 1 || upperBounds.size() != 1 || "
+                "steps.size() != 1\n");
+      exit(-1);
+    }
+    Value lowerBound = lowerBounds[0];
+    Value upperBound = upperBounds[0];
+    Value step = builder.create<arith::ConstantIndexOp>(loc, VECTOR_SIZE);
+    ;
+    auto iv = ivs[0];
+
+    auto loop = builder.create<scf::ForOp>(loc, lowerBound, upperBound, step);
+    builder.setInsertionPointToStart(loop.getBody());
+    auto &scfParallelOps = parallelOp.getBody()->getOperations();
+
+    // Move the operations in the scf.parallel to the scf.for loop. Note: do not
+    // need the last yield op, because scf.for has its yield op.
+    loop.getBody()->getOperations().splice(
+        loop.getBody()->begin(), scfParallelOps, scfParallelOps.begin(),
+        --(scfParallelOps.end()));
+    iv.replaceAllUsesWith(loop.getInductionVar());
+    parallelOp.erase();
+  });
 }
 
 // Convert block dim to scf.for loop wrapper.
@@ -537,16 +651,23 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   /// Vectorize.
   // TODO:: 可以先跳过包含scf.if 的func，这样简化一些
   getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
+    std::vector<Operation *> toVectorizedOps;
     gpuFunc.walk<WalkOrder::PreOrder>([&](Operation *op) {
-      vectorizeOneOperation(op);
+      toVectorizedOps.push_back(op);
     });
+    for(Operation *op : toVectorizedOps) {
+      vectorizeOneOperation(op);
+    }
     for(Operation *op : toEraseOps) {
       op->erase();
     }
     toEraseOps.clear();
 
-    // Convert block dim to scf.for loop wrapper
-    wrapvectoriedBlockWithScfFor(gpuFunc);
+    // Now no inline and outline, so no need to convert scf.parallel to scf.for.
+    // // Convert block dim to scf.for loop wrapper
+    // wrapvectoriedBlockWithScfFor(gpuFunc);
+
+    convertScfParallelToScfFor(gpuFunc);
   });
 
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After vectorize:\n");
@@ -554,32 +675,38 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After vectorize: end\n");
 
   {
-    // Convert vector operations to NPU operations.
-    RewritePatternSet patterns(&getContext());
-    LLVMTypeConverter TransferConverter(&getContext());
-    TransferConverter.addConversion([&](MemRefType type) -> std::optional<Type> {
-      auto elementType = myConvertMemrefElementTypeForLLVMPointer(type, TransferConverter);
-      if(!elementType) {
-        return Type();
+    getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
+      // Convert vector operations to NPU operations.
+      RewritePatternSet patterns(&getContext());
+      LLVMTypeConverter TransferConverter(&getContext());
+      TransferConverter.addConversion(
+          [&](MemRefType type) -> std::optional<Type> {
+            auto elementType = myConvertMemrefElementTypeForLLVMPointer(
+                type, TransferConverter);
+            if (!elementType) {
+              return Type();
+            }
+            return LLVM::LLVMPointerType::get(type.getContext(), 1);
+          });
+
+      populateVectorToNPUPatterns(patterns, getContext(), TransferConverter);
+      LLVMConversionTarget target(getContext());
+      target.addLegalDialect<::mlir::gpu::GPUDialect>();
+      // target.addLegalDialect<::mlir::arith::ArithDialect>();
+      target.addLegalDialect<::mlir::npu::NPUDialect>();
+
+      target.addIllegalDialect<mlir::vector::VectorDialect>();
+      target.addIllegalOp<mlir::gpu::BlockIdOp, mlir::gpu::ThreadIdOp>();
+
+      if (failed(
+              applyPartialConversion(gpuFunc, target, std::move(patterns)))) {
+        ICT_ERROR(
+            "ConvertPolygeistToNPU:runOnOperation(): convert vector to npu "
+            "applyPartialConversion failed!\n");
+        exit(-1);
+        return;
       }
-      return LLVM::LLVMPointerType::get(type.getContext(), 1);
     });
-
-    populateVectorToNPUPatterns(patterns, getContext(), TransferConverter);
-    LLVMConversionTarget target(getContext());
-    target.addLegalDialect<::mlir::gpu::GPUDialect>();
-    // target.addLegalDialect<::mlir::arith::ArithDialect>();
-    target.addLegalDialect<::mlir::npu::NPUDialect>();
-    
-    target.addIllegalDialect<mlir::vector::VectorDialect>();
-    target.addIllegalOp<mlir::gpu::BlockIdOp, mlir::gpu::ThreadIdOp>();
-
-    if(failed(applyPartialConversion(getOperation(), target, std::move(patterns)))) {
-      ICT_ERROR("ConvertPolygeistToNPU:runOnOperation(): convert vector to npu "
-                "applyPartialConversion failed!\n");
-      exit(-1);
-      return;
-    }
   }
 
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to NPU:\n");

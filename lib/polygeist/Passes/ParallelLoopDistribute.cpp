@@ -2649,24 +2649,27 @@ struct LowerCacheLoad : public OpRewritePattern<polygeist::CacheLoad> {
 struct CPUifyPass : public SCFCPUifyBase<CPUifyPass> {
   template <bool UseMinCut>
   void addPatterns(RewritePatternSet &patterns, StringRef method) {
-    patterns.insert<
-        BarrierElim</*TopLevelOnly*/ false>, Reg2MemWhile,
-        Reg2MemFor<scf::ForOp, UseMinCut>,
-        Reg2MemFor<affine::AffineForOp, UseMinCut>,
-        Reg2MemIf<scf::IfOp, UseMinCut>,
-        Reg2MemIf<affine::AffineIfOp, UseMinCut>, WrapForWithBarrier<UseMinCut>,
-        WrapAffineForWithBarrier<UseMinCut>, WrapWhileWithBarrier<UseMinCut>,
-        InterchangeForIfPFor<scf::ParallelOp, scf::ForOp>,
-        InterchangeForIfPFor<affine::AffineParallelOp, scf::ForOp>,
-        InterchangeForIfPFor<scf::ParallelOp, affine::AffineForOp>,
-        InterchangeForIfPFor<affine::AffineParallelOp, affine::AffineForOp>,
-        InterchangeWhilePFor<scf::ParallelOp>,
-        InterchangeWhilePFor<affine::AffineParallelOp>,
-        InterchangeForIfPFor<scf::ParallelOp, scf::IfOp>,
-        InterchangeForIfPFor<affine::AffineParallelOp, scf::IfOp>,
-        InterchangeForIfPFor<scf::ParallelOp, affine::AffineIfOp>,
-        InterchangeForIfPFor<affine::AffineParallelOp, affine::AffineIfOp>>(
-        &getContext());
+    // We judge that commented patterns are not necessary for the barrier
+    // elimination, so we comment them out.
+    // patterns.insert<
+        // BarrierElim</*TopLevelOnly*/ false> 
+        //, Reg2MemWhile,
+        // Reg2MemFor<scf::ForOp, UseMinCut>,
+        // Reg2MemFor<affine::AffineForOp, UseMinCut>,
+        // Reg2MemIf<scf::IfOp, UseMinCut>,
+        // Reg2MemIf<affine::AffineIfOp, UseMinCut>, WrapForWithBarrier<UseMinCut>,
+        // WrapAffineForWithBarrier<UseMinCut>, WrapWhileWithBarrier<UseMinCut>,
+        // InterchangeForIfPFor<scf::ParallelOp, scf::ForOp>,
+        // InterchangeForIfPFor<affine::AffineParallelOp, scf::ForOp>,
+        // InterchangeForIfPFor<scf::ParallelOp, affine::AffineForOp>,
+        // InterchangeForIfPFor<affine::AffineParallelOp, affine::AffineForOp>,
+        // InterchangeWhilePFor<scf::ParallelOp>,
+        // InterchangeWhilePFor<affine::AffineParallelOp>,
+        // InterchangeForIfPFor<scf::ParallelOp, scf::IfOp>,
+        // InterchangeForIfPFor<affine::AffineParallelOp, scf::IfOp>,
+        // InterchangeForIfPFor<scf::ParallelOp, affine::AffineIfOp>,
+        // InterchangeForIfPFor<affine::AffineParallelOp, affine::AffineIfOp>
+        // >(&getContext());
     if (method.contains("ifhoist")) {
       patterns
           .insert<HoistBarrierIf<scf::ParallelOp, scf::IfOp>,
@@ -2685,9 +2688,9 @@ struct CPUifyPass : public SCFCPUifyBase<CPUifyPass> {
             DistributeIfAroundBarrier<affine::AffineIfOp, scf::ParallelOp,
                                       UseMinCut>>(&getContext());
       }
-      patterns.insert<WrapIfWithBarrier<scf::IfOp, UseMinCut>,
-                      WrapIfWithBarrier<affine::AffineIfOp, UseMinCut>>(
-          &getContext());
+      // patterns.insert<WrapIfWithBarrier<scf::IfOp, UseMinCut>,
+      //                 WrapIfWithBarrier<affine::AffineIfOp, UseMinCut>>(
+      //     &getContext());
     }
 
     patterns.insert<

@@ -14,9 +14,11 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "NPU/MyDebug.h"
+#include <queue>
 
 using namespace mlir;
 
@@ -65,12 +67,76 @@ struct VectorTransferReadToNPULowering
   VectorTransferReadToNPULowering(const LLVMTypeConverter &typeConverter, MLIRContext *ctx)
     : OpConversionPattern<vector::TransferReadOp>(typeConverter, ctx) {}
 
+  scf::ForOp getOutMostScfForOpOfOp(mlir::Operation *op) const {
+    CHECK_NULLPTR(op);
+    if (llvm::isa<scf::ForOp>(op)) {
+      ICT_ERROR("VectorTransferReadToNPULowering::getOutMostScfForOpOfOp(): op "
+                "is a scf.for op\n");
+      exit(-1);
+    }
+    auto forOp = op->getParentOfType<scf::ForOp>();
+    CHECK_NULLPTR(forOp);
+    auto parentForOp = forOp->getParentOfType<scf::ForOp>();
+    while (parentForOp != nullptr) {
+      forOp = parentForOp;
+      parentForOp = forOp->getParentOfType<scf::ForOp>();
+    }
+    return forOp;
+  }
+
+  bool opARelatedWithValueB(Operation *opA, Value valueB) const {
+    bool opAIsRelated = false;
+    std::queue<Operation *> usersQueue;
+    for (auto user : valueB.getUsers()) {
+      usersQueue.push(user);
+    }
+    while (!usersQueue.empty()) {
+      auto user = usersQueue.front();
+      usersQueue.pop();
+      if (user == opA) {
+        opAIsRelated = true;
+        break;
+      }
+      for (auto user : user->getUsers()) {
+        usersQueue.push(user);
+      }
+    }
+    return opAIsRelated;
+  }
+
   LogicalResult matchAndRewrite(vector::TransferReadOp readOp,
                                 OpAdaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const final {
     if(!llvm::isa<MemRefType>(readOp.getSource().getType()))
       return failure();
     
+    /// readOp's offset is related with outmost scf.for's loop induction variable?
+    /// If not, we can't vectorize the readOp.
+    // get the outmost scf.for's loop induction variable.
+
+    // Find all users() and user chains in the outermost scf.for InductionVar to
+    // see if there is an offset for this readOp.
+    scf::ForOp outMostForOp = getOutMostScfForOpOfOp(readOp);
+    CHECK_NULLPTR(outMostForOp);
+    auto outMostInductionVar = outMostForOp.getInductionVar();
+
+    // get readOp's offset. show codes:
+    auto offsets = readOp.getIndices();
+    if(offsets.size() != 1) {
+      ICT_ERROR("VectorTransferReadToNPULowering: offsets size is not 1\n");
+      exit(-1);
+    }
+    auto offset = offsets[0];
+    llvm::errs() << "VectorTransferReadToNPULowering: offset: \n";
+    offset.dump();
+    llvm::errs() << "VectorTransferReadToNPULowering: offset: end\n";
+
+    // Recursively search all users() and user chains of readOp to see if there
+    // is inductionVar of outMostForOp.
+    bool readOpIsRelated = opARelatedWithValueB(readOp, outMostInductionVar);
+
+    
+    // translate the readOp to npu.mov_out_to_ub
     // Create gep instruction.
     LLVM::GEPOp gepOp = rewriter.create<mlir::LLVM::GEPOp>(
         readOp.getLoc(), mlir::LLVM::LLVMPointerType::get(readOp.getContext(), 1),
@@ -89,13 +155,104 @@ struct VectorTransferReadToNPULowering
     }
     auto numElements = vecValue.getType().getShape()[0];
 
-    rewriter.replaceOpWithNewOp<mlir::npu::MovOutToUBOp>(
-        readOp, vecValue.getType(), gepOp, numElements);
+    OpBuilder builder(readOp);
+    // If the readOp should not be vectorized, i.e. the offset is not related
+    // with thread_id, we should use the same value.
+    // For this case, we translate the vectorized readOp to:
+    //  1. npu.mov_out_to_ub
+    //  2. load float from ub
+    //  3. npu.movevf32
+    // Create npu.mov_out_to_ub
+    npu::MovOutToUBOp movOutToUBOp = builder.create<mlir::npu::MovOutToUBOp>(
+        readOp.getLoc(), vecValue.getType(), gepOp, numElements);
+
+    if(!readOpIsRelated) {
+      ICT_DEBUG("VectorTransferReadToNPULowering: readOp is not "
+                "related with outMostInductionVar\n");
+      // add `load` float from ub and `npu.movevf32`
+      // 1. load float from ub
+      npu::LoadF32Op loadF32Op = builder.create<mlir::npu::LoadF32Op>(
+          readOp.getLoc(), vecValue.getType().getElementType(),
+          movOutToUBOp.getRes());
+      // 2. npu.movevf32
+      npu::MOVEVF32Op moveVF32Op = builder.create<mlir::npu::MOVEVF32Op>(
+          readOp.getLoc(), vecValue.getType(), loadF32Op.getRes(),
+          rewriter.getI32IntegerAttr(numElements));
+      rewriter.replaceOp(readOp, moveVF32Op);
+    } else {
+      rewriter.replaceOp(readOp, movOutToUBOp);
+    }
     return success();
   }
 };
 
-struct vectorBroadcastToNPULowering : public OpConversionPattern<vector::BroadcastOp> {
+struct MemRefAtomicRMWToNPULowering
+    : public OpConversionPattern<memref::AtomicRMWOp> {
+  using OpConversionPattern<memref::AtomicRMWOp>::OpConversionPattern;
+  MemRefAtomicRMWToNPULowering(const LLVMTypeConverter &typeConverter,
+                               MLIRContext *ctx)
+      : OpConversionPattern<memref::AtomicRMWOp>(typeConverter, ctx) {}
+
+  LogicalResult
+  matchAndRewrite(memref::AtomicRMWOp atomicRMWOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    // Check if the atomicRMWOp is an addf operation.
+    if (atomicRMWOp.getKind() != arith::AtomicRMWKind::addf) {
+      ICT_ERROR(
+          "MemRefAtomicRMWToNPULowering: atomicRMWOp kind is not addf!\n");
+      exit(-1);
+    }
+
+    if (!llvm::isa<MemRefType>(atomicRMWOp.getMemref().getType())) {
+      ICT_ERROR(
+          "MemRefAtomicRMWToNPULowering: memref type is not a memref type\n");
+      exit(-1);
+    }
+
+    // Create gep instruction.
+    LLVM::GEPOp gepOp = rewriter.create<mlir::LLVM::GEPOp>(
+        atomicRMWOp.getLoc(),
+        mlir::LLVM::LLVMPointerType::get(atomicRMWOp.getContext(), 1),
+        atomicRMWOp.getMemref().getType().getElementType(), adaptor.getMemref(),
+        adaptor.getIndices());
+
+    auto vectorValue = atomicRMWOp.getValue();
+    if (!vectorValue.getType().isa<VectorType>()) {
+      ICT_ERROR(
+          "MemRefAtomicRMWToNPULowering: vector type is not a vector type\n");
+      exit(-1);
+    }
+
+    auto vecType = llvm::dyn_cast_if_present<VectorType>(vectorValue.getType());
+    CHECK_NULLPTR(vecType);
+    if (vecType.getShape().size() != 1) {
+      ICT_ERROR("MemRefAtomicRMWToNPULowering: vector shape is not 1\n");
+      exit(-1);
+    }
+
+    auto numElements = vecType.getShape()[0];
+
+    rewriter.create<mlir::npu::AtomicAddF32Op>(atomicRMWOp.getLoc(), gepOp,
+                                               vectorValue, numElements);
+    rewriter.eraseOp(atomicRMWOp);
+
+    // Note: Here, we should use replaceOpWithNewOp. However, memref.atomic_rmw
+    // produces 1 result, while npu.atomic_add_f32 has no result (due to Ascend
+    // not supporting return values for atomic addition operations). Therefore,
+    // we can't use this API. Of course, we could make npu.atomic_add_f32 return
+    // 1 value by composing LLVM intrinsic IRs, such as set_atomic ->
+    // mov.ub.to.out -> set_atomic -> mov.out.to.ub. However, there's currently
+    // no need to implement this, so we'll simply use createOp and erase the old
+    // atomicRMWOp.
+
+    // rewriter.replaceOpWithNewOp<mlir::npu::AtomicAddF32Op>(
+    //     atomicRMWOp, gepOp, vectorValue, numElements);
+    return success();
+  }
+};
+
+struct vectorBroadcastToNPULowering
+    : public OpConversionPattern<vector::BroadcastOp> {
   using OpConversionPattern<vector::BroadcastOp>::OpConversionPattern;
   vectorBroadcastToNPULowering(const LLVMTypeConverter &typeConverter, MLIRContext *ctx)
     : OpConversionPattern<vector::BroadcastOp>(typeConverter, ctx) {}
@@ -218,6 +375,7 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                ArithDivFToNPULowering,
                MathExpToNPULowering,
                MathTanhToNPULowering,
-               GPUBlockIdToNPULowering
+               GPUBlockIdToNPULowering,
+               MemRefAtomicRMWToNPULowering
               >(typeConverter, &ctx);
 }

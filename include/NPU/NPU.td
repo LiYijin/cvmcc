@@ -115,6 +115,30 @@ def NPU_BlockIdOp : NPU_Op<"block_id", [Pure]> {
   let results = (outs I64:$res);
 }
 
+def AtomicAddF32Op : NPU_Op<"atomic_add_f32", [MemoryEffects<[MemWrite, MemWrite]>]> {
+  let summary = "Atomic add f32 operation";
+  // NOTE: Is scalar atomic_add_f32 possible? Or only vector type?
+  let description = [{
+    The `atomic_add_f32` operation atomically adds a float32 vector to a 
+    float32 vector in memory.
+  }];
+  let arguments = (ins 
+    Arg<LLVM_AnyPointer, "the address to add to", [MemWrite]>:$dstAddr, 
+    AnyVector:$valueToAdd, 
+    I32Attr:$numElems
+  );
+}
+
+def LoadF32Op : NPU_Op<"load_f32", [MemoryEffects<[MemRead]>]> {
+  let summary = "Load float32 from vector(ub memory)";
+  let description = [{
+    The `load_f32` operation loads a scalar float32 value from vector(ub memory).
+  }];
+
+  let arguments = (ins AnyVector:$srcVector);
+  let results = (outs F32:$res);
+}
+
 def NPU_MOVEVF32Op : NPU_Op<"movev_f32", [Pure]> {
   let summary = "broadcast float32 scalar to vector";
   let description = [{

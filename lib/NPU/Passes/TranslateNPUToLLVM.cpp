@@ -27,6 +27,8 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Demangle/Demangle.h"
+#include "llvm/IR/IntrinsicsHivm.h"
+#include "llvm/IR/IRBuilder.h"
 
 
 using namespace mlir;
@@ -34,6 +36,7 @@ using namespace npu;
 
 namespace TranslateNPUToLLVMSpace{
   void clearMLIRValueToLLVMValueMap();
+  void replacePHIPtr(llvm::Function *F);
 
   struct TranslateNPUToLLVMPass : public TranslateNPUToLLVMBase<TranslateNPUToLLVMPass> {
     TranslateNPUToLLVMPass(std::string npuIRDumpFile) {this->npuIRDumpFile = npuIRDumpFile;}
@@ -51,6 +54,7 @@ using namespace TranslateNPUToLLVMSpace;
 // Demangle function name.
 void TranslateNPUToLLVMPass::demangleName(const std::string &mangledName,
                               std::string &demangledName) {
+  ICT_DEBUG("TranslateNPUToLLVMPass::demangleName(): entering, mangledName: " << mangledName);
   size_t size = 1;
   char *buf = static_cast<char *>(std::malloc(size));
 
@@ -182,6 +186,14 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
   llvm::Function *F = llvmModule->getFunction(funcName);
   CHECK_NULLPTR(F);
 
+  replacePHIPtr(F);
+
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGpuModule(): after replacePHIPtr, "
+            "llvmModule: \n");
+  llvm::errs() << *llvmModule;
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGpuModule(): after replacePHIPtr, "
+            "llvmModule: end\n");
+
   callOtherPasses(F);
   if(llvm::verifyFunction(*F, &llvm::errs())) {
     ICT_ERROR("Error! TranslateNPUToLLVMPass::runOnOperation(): verifyFunction failed\n");
@@ -195,8 +207,11 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
 
   // Demangle the function name
   std::string manglingName = F->getName().str();
-  manglingName = manglingName.substr(0, manglingName.size() -
+  if(manglingName.find("_kernel") != std::string::npos) {
+    manglingName = manglingName.substr(0, manglingName.size() -
                                             std::string("_kernel").size());
+  }
+  
   std::string demangledName;
   demangleName(manglingName, demangledName);
   demangledName += "_kernel";

@@ -25,6 +25,7 @@ using namespace llvm;
 
 namespace TranslateNPUToLLVMSpace{
   unsigned ub_var_id = 0;
+  unsigned namespaceNumElements = 0;
   llvm::DenseMap<mlir::Value, llvm::Value *> mlirValueToLLVMValueMap;
 
   void clearMLIRValueToLLVMValueMap() {
@@ -156,6 +157,168 @@ namespace TranslateNPUToLLVMSpace{
     return config;
   }
 
+  void checkNumElements(unsigned numElements) {
+    if (namespaceNumElements == 0) {
+      namespaceNumElements = numElements;
+    } else {
+      if (namespaceNumElements != numElements) {
+        ICT_ERROR("Error! TranslateNPUToLLVMSpace::checkNumElements(): "
+                  "namespaceNumElements != numElements\n");
+        exit(-1);
+      }
+    }
+  }
+
+  llvm::CallInst *IRBuildercreateGetAddrInstCall(llvm::IRBuilder<> &builder,
+                                                 llvm::Module *module,
+                                                 llvm::Type *ubPtrType,
+                                                 unsigned numElements) {
+    LLVMContext &context = module->getContext();
+
+    Function *Callee = llvm::Intrinsic::getDeclaration(
+        module, llvm::Intrinsic::hivm_GET_ADDR, ubPtrType);
+    llvm::Value *sizeValue = llvm::ConstantInt::get(
+        builder.getInt64Ty(), numElements * sizeof(float));
+    llvm::Value *IDValue =
+        llvm::ConstantInt::get(builder.getInt64Ty(), ub_var_id++);
+    SmallVector<llvm::Value *, 2> Args;
+    Args.push_back(sizeValue);
+    Args.push_back(IDValue);
+    llvm::CallInst *Get_ADDRInst = builder.CreateCall(Callee, Args);
+    return Get_ADDRInst;
+  }
+
+  // In order to avoid the live variable analysis bug, we need this
+  // function/pass. For ptr phi inst, replace the ptr phi with i64 phi, if, and
+  // mov.ub.to.ub instruction. For example,
+  //    ptr phi inst:
+  //        %49 = phi ptr addrspace(6) [ %7, %51 ], [ %5, %38 ]
+  //        inst_blabla
+  //    to multi insts:
+  //        %tmp1 = phi i64 [ 0, %51 ], [ 1, %38 ]
+  //        %tmp2_ub = GET.ADDR
+  //        if %tmp1 == 0
+  //            mov.ub.to.ub %tmp2 %7
+  //        else
+  //            mov.ub.to.ub %tmp2 %5
+  //        inst_blabla
+  //  and replace all the uses of %49 with %tmp2
+  void replacePHIPtr(llvm::Function *F) {
+    std::vector<llvm::PHINode *> phiPtrs;
+    for (auto &BB : *F) {
+      for (auto &I : BB) {
+        if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
+          if (phi->getType()->isPointerTy()) {
+            phiPtrs.push_back(phi);
+          }
+        }
+      }
+    }
+
+    for (auto *ptrPhi : phiPtrs) {
+      llvm::LLVMContext &context = F->getContext();
+      llvm::IRBuilder<> builder(context);
+      // get ptrPhi's parent BB.
+      llvm::BasicBlock *ptrPhiParentBB = ptrPhi->getParent();
+      /// Split ptrPhi inst's parent BB into 2 BBs. at the first non phi inst.
+      llvm::Instruction *firstNonPhiInst = ptrPhiParentBB->getFirstNonPHI();
+      llvm::BasicBlock *newBB =
+          ptrPhiParentBB->splitBasicBlock(firstNonPhiInst);
+
+      llvm::Instruction *ptrPhiParentBBOldTerminator =
+          ptrPhiParentBB->getTerminator();
+
+      /// Create and insert i64 phi inst.
+      llvm::PHINode *i64Phi =
+          llvm::PHINode::Create(llvm::Type::getInt64Ty(context), 2);
+      llvm::Value *zeroValue =
+          llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 0);
+      llvm::Value *oneValue =
+          llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), 1);
+      i64Phi->addIncoming(zeroValue, ptrPhi->getIncomingBlock(0));
+      i64Phi->addIncoming(oneValue, ptrPhi->getIncomingBlock(1));
+
+      // insert i64Phi before the first non phi inst of ptrPhi's parent BB.
+      i64Phi->insertBefore(ptrPhiParentBB->getFirstNonPHI());
+
+      // Create GET_ADDR inst.
+      llvm::Type *ubFloatPtrType =
+          llvm::PointerType::get(llvm::Type::getFloatTy(context), 6);
+      if (namespaceNumElements == 0) {
+        ICT_ERROR("Error! TranslateNPUToLLVMSpace::replacePHIPtr(): "
+                  "namespaceNumElements == 0\n");
+        exit(-1);
+      }
+      llvm::CallInst *getAddrInst = IRBuildercreateGetAddrInstCall(
+          builder, F->getParent(), ubFloatPtrType, namespaceNumElements);
+      getAddrInst->insertAfter(i64Phi);
+
+      // Create icmp inst.
+      llvm::ICmpInst *icmpInst =
+          new ICmpInst(llvm::ICmpInst::ICMP_EQ, i64Phi, zeroValue);
+      icmpInst->insertAfter(getAddrInst);
+      // Create condBr inst, thenBB, elseBB.
+      // Create thenBB.
+      llvm::BasicBlock *thenBB =
+          llvm::BasicBlock::Create(context, "", F, newBB);
+      // Create elseBB.
+      llvm::BasicBlock *elseBB =
+          llvm::BasicBlock::Create(context, "", F, newBB);
+      // Create condBr inst.
+      llvm::BranchInst *branchInst =
+          llvm::BranchInst::Create(thenBB, elseBB, icmpInst);
+      branchInst->insertAfter(icmpInst);
+
+      // Create mov.ub.to.ub inst.
+      llvm::Function *MOV_UB_TO_UB_FUNC = llvm::Intrinsic::getDeclaration(
+          F->getParent(), llvm::Intrinsic::hivm_MOV_UB_TO_UB);
+      MOV_UB_TO_UB_FUNC->setDoesNotThrow();
+
+      int64_t config = GetMovConfig();
+      ConstantInt *configValue = ConstantInt::get(builder.getInt64Ty(), config);
+
+      SmallVector<llvm::Value *, 3> MOV_UB_TO_UBArgs;
+      MOV_UB_TO_UBArgs.push_back(getAddrInst);
+      MOV_UB_TO_UBArgs.push_back(ptrPhi->getIncomingValue(0));
+      MOV_UB_TO_UBArgs.push_back(configValue);
+
+      builder.SetInsertPoint(thenBB);
+      llvm::Instruction *movInst =
+          builder.CreateCall(MOV_UB_TO_UB_FUNC, MOV_UB_TO_UBArgs);
+      // Create unconditional br inst.
+      llvm::BranchInst *branchInst1 = llvm::BranchInst::Create(newBB, thenBB);
+
+      // Create another mov.ub.to.ub inst.
+      SmallVector<llvm::Value *, 3> anothor_MOV_UB_TO_UBArgs;
+      anothor_MOV_UB_TO_UBArgs.push_back(getAddrInst);
+      anothor_MOV_UB_TO_UBArgs.push_back(ptrPhi->getIncomingValue(1));
+      anothor_MOV_UB_TO_UBArgs.push_back(configValue);
+      builder.SetInsertPoint(elseBB);
+      llvm::Instruction *anotherMovInst =
+          builder.CreateCall(MOV_UB_TO_UB_FUNC, anothor_MOV_UB_TO_UBArgs);
+      // Create unconditional br inst.
+      llvm::BranchInst *branchInst2 = llvm::BranchInst::Create(newBB, elseBB);
+
+      // replace all phi's user to getAddrInst.
+      std::vector<llvm::User *> ptrPhiUsers;
+      for (auto *user : ptrPhi->users()) {
+        ptrPhiUsers.push_back(user);
+      }
+
+      for (auto *user : ptrPhiUsers) {
+        user->replaceUsesOfWith(ptrPhi, getAddrInst);
+      }
+
+      if (!ptrPhi->users().empty()) {
+        ICT_ERROR("Error! TranslateNPUToLLVMSpace::replacePHIPtr(): ptrPhi's "
+                  "user is not empty\n");
+        exit(-1);
+      }
+      ptrPhi->eraseFromParent();
+      ptrPhiParentBBOldTerminator->eraseFromParent();
+    }
+  }
+
 /// Implementation of the dialect interface that converts operations belonging
 /// to the NPU dialect to LLVM IR.
 class NPUDialectLLVMIRTranslationInterface
@@ -189,6 +352,13 @@ public:
   void translateBlockIdOp(mlir::npu::BlockIdOp blockIdOp,
                           llvm::IRBuilderBase &builder,
                           LLVM::ModuleTranslation &moduleTranslation) const;
+  void
+  translateAtomicAddF32Op(mlir::npu::AtomicAddF32Op atomicAddF32Op,
+                          llvm::IRBuilderBase &builder,
+                          LLVM::ModuleTranslation &moduleTranslation) const;
+  void translateNPULoadF32Op(mlir::npu::LoadF32Op loadF32Op,
+                             llvm::IRBuilderBase &builder,
+                             LLVM::ModuleTranslation &moduleTranslation) const;
 
   /// Translates the given operation to LLVM IR using the provided IR
   /// builder and saving the state in `moduleTranslation`.
@@ -264,10 +434,158 @@ public:
       ICT_DEBUG("BlockId intrinsic create over\n");
       return success();
     }
+    if (mlir::npu::AtomicAddF32Op atomicAddF32Op =
+            dyn_cast<mlir::npu::AtomicAddF32Op>(opInst)) {
+      ICT_DEBUG("Found AtomicAddF32Op\n");
+      translateAtomicAddF32Op(atomicAddF32Op, builder, moduleTranslation);
+      return success();
+    }
+    if (mlir::npu::LoadF32Op loadF32Op =
+            dyn_cast<mlir::npu::LoadF32Op>(opInst)) {
+      ICT_DEBUG("Found LoadF32Op\n");
+      translateNPULoadF32Op(loadF32Op, builder, moduleTranslation);
+      return success();
+    }
 
     return failure();
   }
 };
+
+// NOTE: I don't know if a vadd directive is needed here: before mov.ub.to.out.
+// But now, it runs OK that there is no vadd directive.
+
+// npu.atomic_add_f32 translate to:
+//   value = llvm.hivm.GET.CTRL()
+//   value2 = llvm.hivm.SBITSET1(value, 60)
+//   value3 = llvm.hivm.SBITSET0(value, 61)
+//   llvm.hivm.SET.CTRL(value3)
+//
+//   llvm.hivm.mov.ub.to.out
+//
+//   value4 = llvm.hivm.GET.CTRL()
+//   value5 = llvm.hivm.SBITSET0(value, 60)
+//   value6 = llvm.hivm.SBITSET0(value, 61)
+//   llvm.hivm.SET.CTRL(value6)
+void NPUDialectLLVMIRTranslationInterface::translateAtomicAddF32Op(
+    mlir::npu::AtomicAddF32Op atomicAddF32Op, llvm::IRBuilderBase &builder,
+    LLVM::ModuleTranslation &moduleTranslation) const {
+  llvm::Module *module = builder.GetInsertBlock()->getModule();
+  llvm::Function *GET_CTRLFunc =
+      llvm::Intrinsic::getDeclaration(module, llvm::Intrinsic::hivm_GET_CTRL);
+  llvm::Function *SET_CTRLFunc =
+      llvm::Intrinsic::getDeclaration(module, llvm::Intrinsic::hivm_SET_CTRL);
+  llvm::Function *SBITSET0Func =
+      llvm::Intrinsic::getDeclaration(module, llvm::Intrinsic::hivm_SBITSET0);
+  llvm::Function *SBITSET1Func =
+      llvm::Intrinsic::getDeclaration(module, llvm::Intrinsic::hivm_SBITSET1);
+  llvm::CallInst *GET_CTRLInst = builder.CreateCall(GET_CTRLFunc, {});
+  llvm::CallInst *SBITSET1Inst = builder.CreateCall(
+      SBITSET1Func, {GET_CTRLInst, ConstantInt::get(builder.getInt64Ty(), 60)});
+  llvm::CallInst *SBITSET0Inst = builder.CreateCall(
+      SBITSET0Func, {SBITSET1Inst, ConstantInt::get(builder.getInt64Ty(), 61)});
+  llvm::CallInst *SET_CTRLInst =
+      builder.CreateCall(SET_CTRLFunc, {SBITSET0Inst});
+
+  /// create llvm.hivm.mov.ub.to.out
+  // Get dst addr: addrspace 1
+  llvm::Value *dstAddr =
+      moduleTranslation.lookupValue(atomicAddF32Op.getDstAddr());
+  CHECK_NULLPTR(dstAddr);
+  if (dstAddr->getType()->getPointerAddressSpace() != 1) {
+    ICT_ERROR("dstAddr's address space is not 1\n");
+    exit(-1);
+  }
+
+  // Get src addr: address space 6
+  mlir::Value src = atomicAddF32Op.getValueToAdd();
+  // 优先级：先找自己的map，再找moduleTranslation的map
+  // TODO: my map is actually ovelapped by moduleTranslation's map, so we can delete my map.
+  llvm::Value *srcAddr = nullptr;
+  if (mlirValueToLLVMValueMap.find(src) == mlirValueToLLVMValueMap.end()) {
+    ICT_DEBUG("src not found in mlirValueToLLVMValueMap\n");
+    // Now, we process the specific case that src is a block argument.
+    if (!(src.isa<mlir::BlockArgument>())) {
+      ICT_ERROR("src not found in mlirValueToLLVMValueMap, and is not a block "
+                "argument!\n");
+      exit(-1);
+    }
+    llvm::Value *oldMapedSrc = moduleTranslation.lookupValue(src);
+    if (!oldMapedSrc) {
+      ICT_ERROR("oldMapedSrc not found in moduleTranslation's map\n");
+      exit(-1);
+    }
+    // if src's type is block argument, create a pointer type PHI node.
+    // Create new PHINode.
+    llvm::Type *floatPtrType = llvm::PointerType::get(builder.getFloatTy(), 6);
+    llvm::PHINode *oldMapedSrcInst = dyn_cast<llvm::PHINode>(oldMapedSrc);
+    CHECK_NULLPTR(oldMapedSrcInst);
+    llvm::PHINode *newMapedSrcPhi = llvm::PHINode::Create(
+        floatPtrType, oldMapedSrcInst->getNumIncomingValues());
+    newMapedSrcPhi->insertAfter(oldMapedSrcInst);
+
+    // 然后：1.replace掉所有srcAddr的use；2.改掉moduleTranslation
+    // map中src的map值；加到我的map中
+    // oldMapedSrc->replaceAllUsesWith(newMapedSrcPhi);
+    if (!(oldMapedSrc->users().empty())) {
+      ICT_ERROR("oldMapedSrc's users is not empty!\n");
+    }
+    oldMapedSrcInst->eraseFromParent();
+
+    // Note: We'd better replace moduleTranslation's `valueMapping`, but we
+    // can't: moduleTranslation's `valueMapping` is private, and through api, we
+    // can't map a value that is already mapped.
+
+    // But in fact, even if we can't modify `valueMapping`, it's not a big
+    // problem, because the variables we need to modify are all variables we
+    // will use ourselves, and when we search the value we used, the priority of
+    // the map we defined is higher than `valueMapping`. The priority is high,
+    // so in theory as long as it maps its own map, it is enough.
+    moduleTranslation.mapValue(src, newMapedSrcPhi);
+    mlirValueToLLVMValueMap[src] = newMapedSrcPhi;
+    moduleTranslation.mapValue(src) = newMapedSrcPhi;
+    srcAddr = newMapedSrcPhi;
+  } else {
+    srcAddr = mlirValueToLLVMValueMap[src];
+  }
+
+  if (srcAddr->getType()->getPointerAddressSpace() != 6) {
+    ICT_ERROR("srcAddr's address space is not 6\n");
+    exit(-1);
+  }
+
+  // Get config value
+  int64_t config = GetMovConfig();
+  ConstantInt *configValue = ConstantInt::get(builder.getInt64Ty(), config);
+
+  // Create llvm.hivm.mov.ub.to.out intrinsic call
+  llvm::Function *MOVUBTOOUTFunc = llvm::Intrinsic::getDeclaration(
+      module, llvm::Intrinsic::hivm_MOV_UB_TO_OUT);
+  MOVUBTOOUTFunc->setDoesNotThrow();
+  llvm::CallInst *MOVUBTOOUTInst =
+      builder.CreateCall(MOVUBTOOUTFunc, {dstAddr, srcAddr, configValue});
+  CHECK_NULLPTR(MOVUBTOOUTInst);
+
+  /// Set ctrl
+  llvm::CallInst *GET_CTRLInst2 = builder.CreateCall(GET_CTRLFunc, {});
+  llvm::CallInst *SBITSET0Inst2 = builder.CreateCall(
+      SBITSET0Func,
+      {GET_CTRLInst2, ConstantInt::get(builder.getInt64Ty(), 60)});
+  llvm::CallInst *SBITSET0Inst3 = builder.CreateCall(
+      SBITSET0Func,
+      {SBITSET0Inst2, ConstantInt::get(builder.getInt64Ty(), 61)});
+  builder.CreateCall(SET_CTRLFunc, {SBITSET0Inst3});
+}
+
+// Translate to llvm.load
+void NPUDialectLLVMIRTranslationInterface::translateNPULoadF32Op(
+    mlir::npu::LoadF32Op loadF32Op, llvm::IRBuilderBase &builder,
+    LLVM::ModuleTranslation &moduleTranslation) const {
+  llvm::Module *module = builder.GetInsertBlock()->getModule();
+  llvm::LoadInst *loadInst = builder.CreateLoad(
+      builder.getFloatTy(),
+      moduleTranslation.lookupValue(loadF32Op.getSrcVector()));
+  moduleTranslation.mapValue(loadF32Op.getRes()) = loadInst;
+}
 
 void NPUDialectLLVMIRTranslationInterface::translateBlockIdOp(
     mlir::npu::BlockIdOp blockIdOp, llvm::IRBuilderBase &builder,
@@ -296,6 +614,7 @@ void NPUDialectLLVMIRTranslationInterface::translateMOVEVF32Op(
   llvm::Type *ubDstFloatPtrType =
       llvm::PointerType::get(builder.getFloatTy(), 6);
   unsigned numElements = moveVF32Op.getNumElems();
+  checkNumElements(numElements);
   llvm::Value *Get_ADDRInst =
       createGetAddrInstCall(builder, module, ubDstFloatPtrType, numElements);
   CHECK_NULLPTR(Get_ADDRInst);
@@ -306,6 +625,7 @@ void NPUDialectLLVMIRTranslationInterface::translateMOVEVF32Op(
     exit(-1);
   }
   mlirValueToLLVMValueMap[res] = Get_ADDRInst;
+  moduleTranslation.mapValue(res) = Get_ADDRInst;
 
   llvm::Value *movevConfig = llvm::ConstantInt::get(
       builder.getInt64Ty(), GetVecdupConfig(1, 1, 0, 8, 0));
@@ -342,10 +662,12 @@ void NPUDialectLLVMIRTranslationInterface::translateVTanhF32Op(
   llvm::Type *ubDstFloatPtrType =
       llvm::PointerType::get(builder.getFloatTy(), 6);
   unsigned numElements = vTanhF32op.getNumElems();
+  checkNumElements(numElements);
   llvm::CallInst *Get_ADDRInst =
       createGetAddrInstCall(builder, module, ubDstFloatPtrType, numElements);
   CHECK_NULLPTR(Get_ADDRInst);
   mlirValueToLLVMValueMap[res] = Get_ADDRInst;
+  moduleTranslation.mapValue(res) = Get_ADDRInst;
 
   /// Get operand: addrspace 6
   llvm::Value *operandValue = mlirValueToLLVMValueMap[operand];
@@ -505,6 +827,7 @@ void NPUDialectLLVMIRTranslationInterface::translateVExpF32Op(
   Function *Callee = llvm::Intrinsic::getDeclaration(
       module, llvm::Intrinsic::hivm_GET_ADDR, ubDstFloatPtrType);
   unsigned numElements = vExpF32op.getNumElems();
+  checkNumElements(numElements);
   llvm::Value *sizeValue =
       llvm::ConstantInt::get(builder.getInt64Ty(), numElements * sizeof(float));
   llvm::Value *IDValue =
@@ -517,6 +840,7 @@ void NPUDialectLLVMIRTranslationInterface::translateVExpF32Op(
   // TODO:: other codes can also delete this line.
   // BitCast is useless, because llvm ptr has no type info.
   mlirValueToLLVMValueMap[res] = Get_ADDRInst;
+  moduleTranslation.mapValue(res) = Get_ADDRInst;
 
   /// Get operand: addrspace 6
   llvm::Value *operandValue = mlirValueToLLVMValueMap[operand];
@@ -568,6 +892,7 @@ void NPUDialectLLVMIRTranslationInterface::translateBinaryF32Op(
   Function *Callee = llvm::Intrinsic::getDeclaration(
       module, llvm::Intrinsic::hivm_GET_ADDR, ubDstFloatPtrType);
   unsigned numElements = op.getNumElems();
+  checkNumElements(numElements);
   llvm::Value *sizeValue =
       llvm::ConstantInt::get(builder.getInt64Ty(), numElements * sizeof(float));
   llvm::Value *IDValue =
@@ -579,6 +904,7 @@ void NPUDialectLLVMIRTranslationInterface::translateBinaryF32Op(
   CHECK_NULLPTR(Get_ADDRInst);
 
   mlirValueToLLVMValueMap[res] = Get_ADDRInst;
+  moduleTranslation.mapValue(res) = Get_ADDRInst;
 
   /// Get lhs and rhs: addrspace 6
   llvm::Value *lhsValue = mlirValueToLLVMValueMap[lhs];
@@ -624,6 +950,7 @@ void NPUDialectLLVMIRTranslationInterface::translateMovOutToUBOp(
   Function *Callee = llvm::Intrinsic::getDeclaration(
       module, llvm::Intrinsic::hivm_GET_ADDR, ubDstFloatPtrType);
   unsigned numElements = op.getNumElems();
+  checkNumElements(numElements);
   llvm::Value *sizeValue =
       llvm::ConstantInt::get(builder.getInt64Ty(), numElements * sizeof(float));
   llvm::Value *IDValue =
@@ -636,6 +963,7 @@ void NPUDialectLLVMIRTranslationInterface::translateMovOutToUBOp(
 
   llvm::Value *i8dst = Get_ADDRInst;
   mlirValueToLLVMValueMap[op.getRes()] = i8dst;
+  moduleTranslation.mapValue(op.getRes()) = i8dst;
 
   /// Get config
   int64_t config = GetMovConfig();

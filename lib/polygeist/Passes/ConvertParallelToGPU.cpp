@@ -43,6 +43,8 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include "NPU/MyDebug.h"
+
 #include <llvm/ADT/StringRef.h>
 #include <memory>
 #include <optional>
@@ -864,6 +866,9 @@ struct ParallelizeBlockOps : public OpRewritePattern<scf::ParallelOp> {
       LLVM_DEBUG(DBGS() << "ignoring non nested parallel op\n");
       return failure();
     }
+    llvm::errs() << "ParallelizeBlockOps: pop: \n";
+    pop.dump();
+    llvm::errs() << "ParallelizeBlockOps: pop: end\n";
     auto loc = pop->getLoc();
     Block *outerBlock = pop->getBlock();
     Block *innerBlock = pop.getBody();
@@ -2398,6 +2403,227 @@ struct GetGPUModulesPass
   }
 };
 
+/// Wrap kernel's code with scf.parallel, and replace nvvm.barrier0(i.e.
+/// __syncthreads()) with polygeist.barrier.
+struct WrapAndReplaceBarrierPass
+    : public WrapAndReplaceBarrierPassBase<WrapAndReplaceBarrierPass> {
+  void runOnOperation() override {
+    auto m = getOperation();
+
+    // get kernel function.
+    // TODO: In fact, after deleting launch functions and inling, now there is
+    // no device_stub function.
+    std::vector<func::FuncOp> kernelFuncs;
+    m->walk([&](func::FuncOp func) {
+      auto V = func->getAttr("polygeist.device_only_func");
+      if(!V)
+        return;
+      // if func name contain "devive_stub", it is not a kernel function.
+      if(func.getName().contains("device_stub"))
+        return;
+      // check if the function has body.
+      if(func.getBlocks().size() == 0) {
+        ICT_DEBUG("WrapAndReplaceBarrierPass::runOnOperation(): Function name: "
+                  << func.getName()
+                  << ". func.getBlocks().size() == 0! this function is empty, "
+                     "skip it.\n");
+        return;
+      }
+      kernelFuncs.push_back(func);
+    });
+
+    // mark all functions as public
+    SymbolTable symbolTable(m);
+    for(auto func : kernelFuncs) {
+      // change func's symbol visibility to public.
+      SymbolOpInterface funcSymbol =
+          dyn_cast<SymbolOpInterface>(symbolTable.lookup(func.getName()));
+      if (funcSymbol) {
+        if(!funcSymbol.isPublic()) {
+          funcSymbol.setPublic();
+        }
+      }
+    }
+
+    char *blockSizeStr = getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE");
+    if (!blockSizeStr) {
+      ICT_ERROR("WrapAndReplaceBarrierPass::runOnOperation(): "
+                "POLYGEIST_GPU_KERNEL_BLOCK_SIZE is not set!\n");
+      exit(-1);
+    }
+    int blockSize = atoi(blockSizeStr);
+
+    // wrap kernel function body with scf.parallel.
+    for(auto func : kernelFuncs) {
+      // get kernel function body.
+      Block *entryBlock = &(func.getBlocks().front());
+      auto terminator = entryBlock->getTerminator();
+      CHECK_NULLPTR(terminator);
+
+      // create scf.parallel.
+      OpBuilder builder(func);
+      auto loc = func.getLoc();
+      builder.setInsertionPointToEnd(entryBlock);
+      auto zindex = builder.create<arith::ConstantIndexOp>(loc, 0);
+      auto oneIndex = builder.create<arith::ConstantIndexOp>(loc, 1);
+      auto blockDimIndex = builder.create<arith::ConstantIndexOp>(loc, blockSize);
+
+      auto scfParallelOp = builder.create<mlir::scf::ParallelOp>(
+          loc, std::vector<Value>({zindex}),
+          std::vector<Value>({blockDimIndex}), std::vector<Value>({oneIndex}));
+      Block *scfParallelOpBlock = &(scfParallelOp.getRegion().front());
+      builder.clone(*terminator);
+
+      builder.setInsertionPointToStart(scfParallelOpBlock);
+
+
+      std::vector<Operation *> toErase;
+      IRMapping mapping;
+      for(Operation &op : entryBlock->getOperations()) {
+        toErase.push_back(&op);
+        if(terminator == &op) {
+          break;
+        }
+        builder.clone(op, mapping);
+      }
+      // delete original operations.
+      for(Operation *op : llvm::reverse(toErase)) {
+        op->erase();
+      }
+
+      // replace and delete gpu.thread_id x.
+      scfParallelOp->walk([&](gpu::ThreadIdOp gpuThreadIdOp) {
+        if(gpuThreadIdOp.getDimension() != gpu::Dimension::x) {
+          ICT_ERROR("WrapAndReplaceBarrierPass::runOnOperation(): "
+                    "gpuThreadIdOp.getDimension() != gpu::Dimension::x\n");
+          exit(-1);
+        }
+        if(gpuThreadIdOp.getDimension() == gpu::Dimension::x) {
+          Value newOffset = scfParallelOpBlock->getArgument(0);
+          gpuThreadIdOp.replaceAllUsesWith(newOffset);
+          gpuThreadIdOp.erase();
+        }
+      });
+
+      // replace barrier.
+      mlir::IRRewriter rewriter(func.getContext());
+      func.walk([&](mlir::NVVM::Barrier0Op op) {
+        rewriter.setInsertionPoint(op);
+        rewriter.replaceOpWithNewOp<mlir::polygeist::BarrierOp>(
+            op, scfParallelOpBlock->getArguments());
+      });
+    }
+  }
+};
+
+
+struct CreateGPUModulePass
+    : public CreateGPUModulePassBase<CreateGPUModulePass> {
+
+  /// Note: This function is almost same with
+  /// mlir/lib/Dialect/GPU/Transforms/KernelOutlining.cpp::createKernelModule().
+  /// Returns a gpu.module containing kernelFunc and all callees (recursive).
+  gpu::GPUModuleOp createKernelModule(gpu::GPUFuncOp kernelFunc,
+                                      const SymbolTable &parentSymbolTable) {
+    OpBuilder builder(getOperation().getContext());
+    auto kernelModule = builder.create<gpu::GPUModuleOp>(
+        kernelFunc.getLoc(), kernelFunc.getName());
+    // TODO: Here can set datalayout.
+    // if (dataLayoutSpec)
+    //   kernelModule->setAttr(DLTIDialect::kDataLayoutAttrName, dataLayoutSpec);
+    
+    SymbolTable symbolTable(kernelModule);
+    symbolTable.insert(kernelFunc);
+
+    SmallVector<Operation *, 8> symbolDefWorklist = {kernelFunc};
+    while (!symbolDefWorklist.empty()) {
+      if (std::optional<SymbolTable::UseRange> symbolUses =
+              SymbolTable::getSymbolUses(symbolDefWorklist.pop_back_val())) {
+        for (SymbolTable::SymbolUse symbolUse : *symbolUses) {
+          StringRef symbolName =
+              cast<FlatSymbolRefAttr>(symbolUse.getSymbolRef()).getValue();
+          if (symbolTable.lookup(symbolName))
+            continue;
+
+          Operation *symbolDefClone =
+              parentSymbolTable.lookup(symbolName)->clone();
+          symbolDefWorklist.push_back(symbolDefClone);
+          symbolTable.insert(symbolDefClone);
+        }
+      }
+    }
+
+    return kernelModule;
+  }
+
+  gpu::GPUFuncOp createGPUFunc(func::FuncOp func) {
+    Location loc = func.getLoc();
+    OpBuilder builder(func.getContext());
+    // builder.setInsertionPoint(func);
+
+    SmallVector<Type, 4> kernelOperandTypes;
+    for (auto opType: func.getArgumentTypes()) {
+        kernelOperandTypes.push_back(opType);
+    }
+
+    FunctionType type = FunctionType::get(func.getContext(), kernelOperandTypes, {});
+    auto gpuFunc = builder.create<gpu::GPUFuncOp>(loc, func.getName(), type);
+    // Here, gpuFunc need not to know the blockDim, upper bound of scf.parallel is enough.
+
+    Region &funcFuncRegion = func.getBody();
+    Region &gpuFuncRegion = gpuFunc.getBody();
+    IRMapping map;
+    funcFuncRegion.cloneInto(&gpuFuncRegion, map);
+
+    // erase the useless entryBlock.
+    gpuFuncRegion.front().erase();
+
+    gpuFunc.walk([](func::ReturnOp funcReturnOp) {
+      OpBuilder builder(funcReturnOp);
+      builder.create<gpu::ReturnOp>(funcReturnOp.getLoc());
+      funcReturnOp.erase();
+    });
+    return gpuFunc;
+  }
+
+  void runOnOperation() override {
+    auto m = getOperation();
+    // get kernel function.
+    std::vector<func::FuncOp> kernelFuncs;
+    m->walk([&](func::FuncOp func) {
+      auto V = func->getAttr("polygeist.device_only_func");
+      if(!V)
+        return;
+      // if func name contain "devive_stub", it is not a kernel function.
+      if(func.getName().contains("device_stub"))
+        return;
+      // check if the function has body.
+      if(func.getBlocks().size() == 0) {
+        ICT_DEBUG("WrapAndReplaceBarrierPass::runOnOperation(): Function name: "
+                  << func.getName()
+                  << ". func.getBlocks().size() == 0! this function is empty, "
+                     "skip it.\n");
+        return;
+      }
+      kernelFuncs.push_back(func);
+    });
+
+
+    // Replace func.func to gpu.func
+    SymbolTable symbolTable(m);
+    for(auto func : kernelFuncs) {
+      // Create gpu.func
+      auto gpuFunc = createGPUFunc(func);
+      // Create gpuModule.
+      Block::iterator insertPt(func->getNextNode());
+      auto gpuModule = createKernelModule(gpuFunc, symbolTable);
+      symbolTable.insert(gpuModule, insertPt);
+
+      // TODO: Erase kernelFuncs
+    }
+  }
+};
+
 } // namespace
 
 std::unique_ptr<Pass> mlir::polygeist::createMergeGPUModulesPass() {
@@ -2413,4 +2639,12 @@ std::unique_ptr<Pass> mlir::polygeist::createConvertParallelToGPUPass2(
 }
 std::unique_ptr<Pass> mlir::polygeist::createGetGPUModulesPass() {
   return std::make_unique<GetGPUModulesPass>();
+}
+
+std::unique_ptr<Pass> mlir::polygeist::createWrapAndReplaceBarrierPass() {
+  return std::make_unique<WrapAndReplaceBarrierPass>();
+}
+
+std::unique_ptr<Pass> mlir::polygeist::createCreateGPUModulePass() {
+  return std::make_unique<CreateGPUModulePass>();
 }
