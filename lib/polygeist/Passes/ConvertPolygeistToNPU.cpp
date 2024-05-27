@@ -410,6 +410,44 @@ void ConvertPolygeistToNPUPass::convertScfParallelToScfFor(
     iv.replaceAllUsesWith(loop.getInductionVar());
     parallelOp.erase();
   });
+
+  // replace gpu.block_dim ops.
+  char *blockSizeStr = getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE");
+  if (!blockSizeStr) {
+    ICT_ERROR("ConvertPolygeistToNPUPass::convertScfParallelToScfFor: "
+              "POLYGEIST_GPU_KERNEL_BLOCK_SIZE is not set!\n");
+    exit(-1);
+  }
+  int blockSize = atoi(blockSizeStr);
+  std::vector<Operation *> toErase;
+  gpuFunc.walk([&](gpu::BlockDimOp gpuBlockDimOp) {
+    if (gpuBlockDimOp.getDimension() == gpu::Dimension::x) {
+      ICT_DEBUG("ConvertPolygeistToNPU:convertScfParallelToScfFor(): replace gpu.block_dim op with thread loop bound\n");
+      OpBuilder builder(gpuFunc);
+      builder.setInsertionPoint(gpuBlockDimOp);
+      auto loc = gpuBlockDimOp.getLoc();
+      Value blockDimIndex = builder.create<arith::ConstantIndexOp>(loc, blockSize);
+      gpuBlockDimOp.replaceAllUsesWith(blockDimIndex);
+      toErase.push_back(gpuBlockDimOp);
+    }
+  });
+
+  // replace gpu.grid_dim with npu.block_num
+  gpuFunc.walk([&](gpu::GridDimOp gpuGridDimOp) {
+    if (gpuGridDimOp.getDimension() == gpu::Dimension::x) {
+      ICT_DEBUG("ConvertPolygeistToNPU:convertScfParallelToScfFor(): replace gpu.grid_dim with npu.block_num\n");
+      OpBuilder builder(gpuFunc);
+      builder.setInsertionPoint(gpuGridDimOp);
+      auto loc = gpuGridDimOp.getLoc();
+      auto gridDimOp = builder.create<npu::BlockNumOp>(loc, builder.getI64Type());
+      gpuGridDimOp.replaceAllUsesWith(gridDimOp->getResults()[0]);
+      toErase.push_back(gpuGridDimOp);
+    }
+  });
+
+  for (Operation *op : llvm::reverse(toErase)) {
+    op->erase();
+  }
 }
 
 // Convert block dim to scf.for loop wrapper.
