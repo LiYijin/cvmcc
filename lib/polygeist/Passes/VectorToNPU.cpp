@@ -265,7 +265,7 @@ struct vectorBroadcastToNPULowering
     auto resVectorValue = broadcastOp.getVector();
     auto resVectorType = resVectorValue.getType();
     auto resVectorTypePtr = llvm::dyn_cast_if_present<VectorType>(resVectorType);
-    CHECK_NULLPTR(resVectorTypePtr);
+    if (!resVectorTypePtr) return success();
     if(resVectorTypePtr.getShape().size() != 1) {
       ICT_ERROR("vectorBroadcastToNPULowering: vector shape size is not 1\n");
       exit(-1);
@@ -296,8 +296,7 @@ struct ArithBinaryOpToNPULowering : public OpConversionPattern<SourceOp> {
     auto rhsType = rhsValue.getType();
     auto lhsVecType = llvm::dyn_cast_if_present<VectorType>(lhsType);
     auto rhsVecType = llvm::dyn_cast_if_present<VectorType>(rhsType);
-    CHECK_NULLPTR(lhsVecType);
-    CHECK_NULLPTR(rhsVecType);
+    if (!lhsVecType || !rhsVecType) return success();
     
     if(lhsVecType.getShape().size() != 1 || rhsVecType.getShape().size() != 1) {
       ICT_ERROR("ArithBinaryOpToNPULowering: vector shape size is not 1\n");
@@ -327,7 +326,7 @@ struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
     auto operandValue = unaryOp.getOperand();
     auto operandType = operandValue.getType();
     auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
-    CHECK_NULLPTR(operandVecType);
+    if (!operandVecType) return success();
 
     if (operandVecType.getShape().size() != 1) {
       ICT_ERROR("ArithUnaryOpToNPULowering: vector shape size is not 1\n");

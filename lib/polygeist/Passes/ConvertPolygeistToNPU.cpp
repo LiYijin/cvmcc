@@ -85,7 +85,7 @@ using namespace mlir;
 using namespace polygeist;
 using namespace vector;
 
-#define VECTOR_SIZE 8
+#define VECTOR_SIZE 1
 
 namespace {
 struct ConvertPolygeistToNPUPass
@@ -556,6 +556,90 @@ Type myConvertMemrefElementTypeForLLVMPointer(
   return converted;
 }
 
+namespace {
+/// Base class for patterns lowering memory access operations.
+template <typename OpTy>
+struct CLoadStoreOpLowering : public ConvertOpToLLVMPattern<OpTy> {
+protected:
+  using ConvertOpToLLVMPattern<OpTy>::ConvertOpToLLVMPattern;
+
+  /// Emits the IR that computes the address of the memory being accessed.
+  Value getAddress(OpTy op,
+                   typename ConvertOpToLLVMPattern<OpTy>::OpAdaptor adaptor,
+                   ConversionPatternRewriter &rewriter) const {
+    Location loc = op.getLoc();
+    MemRefType originalType = op.getMemRefType();
+    auto convertedType = dyn_cast_or_null<LLVM::LLVMPointerType>(
+        this->getTypeConverter()->convertType(originalType));
+    if (!convertedType) {
+      (void)rewriter.notifyMatchFailure(loc, "unsupported memref type");
+      return nullptr;
+    }
+
+    SmallVector<LLVM::GEPArg> args = llvm::to_vector(llvm::map_range(
+        adaptor.getIndices(), [](Value v) { return LLVM::GEPArg(v); }));
+    auto elTy = myConvertMemrefElementTypeForLLVMPointer(
+        originalType, *this->getTypeConverter());
+    if (!elTy) {
+      (void)rewriter.notifyMatchFailure(loc, "unsupported memref type");
+      return nullptr;
+    }
+    return rewriter.create<LLVM::GEPOp>(
+        loc,
+        LLVM::LLVMPointerType::get(op.getContext(),
+                                   originalType.getMemorySpaceAsInt()),
+        elTy, adaptor.getMemref(), args);
+  }
+};
+
+/// Pattern for lowering a memory load.
+struct CLoadOpLowering : public CLoadStoreOpLowering<memref::LoadOp> {
+public:
+  using CLoadStoreOpLowering<memref::LoadOp>::CLoadStoreOpLowering;
+
+  LogicalResult
+  matchAndRewrite(memref::LoadOp loadOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value address = getAddress(loadOp, adaptor, rewriter);
+    if (!address)
+      return failure();
+
+    rewriter.replaceOpWithNewOp<LLVM::LoadOp>(
+        loadOp,
+        typeConverter->convertType(loadOp.getMemRefType().getElementType()),
+        address);
+    return success();
+  }
+};
+
+/// Pattern for lowering a memory store.
+struct CStoreOpLowering : public CLoadStoreOpLowering<memref::StoreOp> {
+public:
+  using CLoadStoreOpLowering<memref::StoreOp>::CLoadStoreOpLowering;
+
+  LogicalResult
+  matchAndRewrite(memref::StoreOp storeOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value address = getAddress(storeOp, adaptor, rewriter);
+    if (!address)
+      return failure();
+
+    rewriter.replaceOpWithNewOp<LLVM::StoreOp>(storeOp, adaptor.getValue(),
+                                               address);
+    return success();
+  }
+};
+};
+
+/// Appends the patterns lowering operations from the Memref dialect to the LLVM
+/// dialect using the C-style type conversion, i.e. converting memrefs to
+/// pointer to arrays of arrays.
+static void
+populateCStyleMemRefLoweringPatterns(RewritePatternSet &patterns,
+                                     LLVMTypeConverter &typeConverter) {
+  patterns.add<CLoadOpLowering, CStoreOpLowering>(typeConverter);
+}
+
 void ConvertPolygeistToNPUPass::convertModule(ModuleOp m) {
   const auto &dataLayoutAnalysis = getAnalysis<DataLayoutAnalysis>();
   LowerToLLVMOptions options(&getContext(),
@@ -609,6 +693,7 @@ void ConvertPolygeistToNPUPass::convertModule(ModuleOp m) {
       return LLVM::LLVMPointerType::get(type.getContext(), 1);
     });
     
+    populateCStyleMemRefLoweringPatterns(patterns, gpuFuncConverter);
     populateGPUFuncToLLVMPatterns(patterns, gpuFuncConverter, "cuda");
     cf::populateControlFlowToLLVMConversionPatterns(gpuFuncConverter, patterns);
     arith::populateArithToLLVMConversionPatterns(gpuFuncConverter, patterns);
@@ -689,17 +774,19 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   /// Vectorize.
   // TODO:: 可以先跳过包含scf.if 的func，这样简化一些
   getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
-    std::vector<Operation *> toVectorizedOps;
-    gpuFunc.walk<WalkOrder::PreOrder>([&](Operation *op) {
-      toVectorizedOps.push_back(op);
-    });
-    for(Operation *op : toVectorizedOps) {
-      vectorizeOneOperation(op);
+    if (VECTOR_SIZE > 1) {
+      std::vector<Operation *> toVectorizedOps;
+      gpuFunc.walk<WalkOrder::PreOrder>([&](Operation *op) {
+        toVectorizedOps.push_back(op);
+      });
+      for(Operation *op : toVectorizedOps) {
+        vectorizeOneOperation(op);
+      }
+      for(Operation *op : toEraseOps) {
+        op->erase();
+      }
+      toEraseOps.clear();
     }
-    for(Operation *op : toEraseOps) {
-      op->erase();
-    }
-    toEraseOps.clear();
 
     // Now no inline and outline, so no need to convert scf.parallel to scf.for.
     // // Convert block dim to scf.for loop wrapper
