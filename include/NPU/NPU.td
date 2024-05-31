@@ -159,6 +159,15 @@ def NPU_BlockIdOp : NPU_Op<"block_id", [Pure]> {
   let results = (outs I64:$res);
 }
 
+def NPU_BlockNumOp : NPU_Op<"block_num", [Pure]> {
+  let summary = "Get block num";
+  let description = [{
+    The `npu.block_num` operation returns the block num.
+  }];
+
+  let results = (outs I64:$res);
+}
+
 def AtomicAddF32Op : NPU_Op<"atomic_add_f32", [MemoryEffects<[MemWrite, MemWrite]>]> {
   let summary = "Atomic add f32 operation";
   // NOTE: Is scalar atomic_add_f32 possible? Or only vector type?

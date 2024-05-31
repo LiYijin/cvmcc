@@ -352,6 +352,9 @@ public:
   void translateBlockIdOp(mlir::npu::BlockIdOp blockIdOp,
                           llvm::IRBuilderBase &builder,
                           LLVM::ModuleTranslation &moduleTranslation) const;
+  void translateBlockNumOp(mlir::npu::BlockNumOp blockNumOp,
+                           llvm::IRBuilderBase &builder,
+                           LLVM::ModuleTranslation &moduleTranslation) const;
   void
   translateAtomicAddF32Op(mlir::npu::AtomicAddF32Op atomicAddF32Op,
                           llvm::IRBuilderBase &builder,
@@ -463,6 +466,13 @@ public:
       blockIdOp.dump();
       translateBlockIdOp(blockIdOp, builder, moduleTranslation);
       ICT_DEBUG("BlockId intrinsic create over\n");
+      return success();
+    }
+    if (mlir::npu::BlockNumOp blockNumOp =
+            dyn_cast<mlir::npu::BlockNumOp>(opInst)) {
+      ICT_DEBUG("Found BlockNumOp\n");
+      translateBlockNumOp(blockNumOp, builder, moduleTranslation);
+      ICT_DEBUG("BlockNum intrinsic create over\n");
       return success();
     }
     if (mlir::npu::AtomicAddF32Op atomicAddF32Op =
@@ -665,7 +675,18 @@ void NPUDialectLLVMIRTranslationInterface::translateBlockIdOp(
   moduleTranslation.mapValue(blockIdOp.getRes()) = BlockIdInst;
   CHECK_NULLPTR(BlockIdInst);
 }
-
+void NPUDialectLLVMIRTranslationInterface::translateBlockNumOp(
+    mlir::npu::BlockNumOp blockNumOp, llvm::IRBuilderBase &builder,
+    LLVM::ModuleTranslation &moduleTranslation) const {
+  llvm::Module *module = builder.GetInsertBlock()->getModule();
+  llvm::Function *BlockNumFunc = llvm::Intrinsic::getDeclaration(
+      module, llvm::Intrinsic::hivm_GET_BLOCK_NUM);
+  ICT_DEBUG("BlockNum intrinsic create over\n");
+  llvm::CallInst *BlockNumInst = builder.CreateCall(BlockNumFunc, {});
+  ICT_DEBUG("translateBlockNumOp(): BlockBumInst: " << *BlockNumInst << "\n");
+  moduleTranslation.mapValue(blockNumOp.getRes()) = BlockNumInst;
+  CHECK_NULLPTR(blockNumOp);
+}
 void NPUDialectLLVMIRTranslationInterface::translateMOVEVF32Op(
     mlir::npu::MOVEVF32Op moveVF32Op, llvm::IRBuilderBase &builder,
     LLVM::ModuleTranslation &moduleTranslation) const {

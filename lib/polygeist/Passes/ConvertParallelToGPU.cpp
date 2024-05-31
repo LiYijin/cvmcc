@@ -2502,7 +2502,6 @@ struct WrapAndReplaceBarrierPass
         if(terminator == &op) {
           break;
         }
-
         // AllocOp of shared memory
         if (auto alloc = dyn_cast<memref::AllocaOp>(&op)) {
           unsigned memorySpace = alloc.getType().getMemorySpaceAsInt();
@@ -2514,7 +2513,6 @@ struct WrapAndReplaceBarrierPass
             continue;
           }
         }
-
         builder.clone(op, mapping);
       }
       // delete original operations.

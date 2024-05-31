@@ -384,7 +384,7 @@ struct vectorBroadcastToNPULowering
     auto resVectorValue = broadcastOp.getVector();
     auto resVectorType = resVectorValue.getType();
     auto resVectorTypePtr = llvm::dyn_cast_if_present<VectorType>(resVectorType);
-    CHECK_NULLPTR(resVectorTypePtr);
+    if (!resVectorTypePtr) return success();
     if(resVectorTypePtr.getShape().size() != 1) {
       ICT_ERROR("vectorBroadcastToNPULowering: vector shape size is not 1\n");
       exit(-1);
@@ -417,11 +417,15 @@ struct ArithBinaryOpToNPULowering : public OpConversionPattern<SourceOp> {
     auto rhsType = rhsValue.getType();
     auto lhsVecType = llvm::dyn_cast_if_present<VectorType>(lhsType);
     auto rhsVecType = llvm::dyn_cast_if_present<VectorType>(rhsType);
-    if(lhsVecType != rhsVecType) {
-      ICT_ERROR("ArithBinaryOpToNPULowering: lhsVectorType is not equal to rhsVectorType\n");
+    llvm::errs() << "got lhsVecType: \n";
+    if (!lhsVecType || !rhsVecType) return failure();
+    llvm::errs() << "after got lhsVecType: \n";
+    
+    if(lhsVecType.getShape().size() != 1 || rhsVecType.getShape().size() != 1) {
+      ICT_ERROR("ArithBinaryOpToNPULowering: vector shape size is not 1\n");
       exit(-1);
     }
-    if(lhsVecType && lhsVecType.getShape().size() == 1 && lhsVecType.getShape()[0] > 1) {
+    if(lhsVecType.getShape()[0] > 1) {
       // operation's operand are both vector value.
       // generate vectorized instructions such as npu.vadd_f32
       if(lhsVecType.getShape().size() != 1 || rhsVecType.getShape().size() != 1) {
@@ -439,7 +443,8 @@ struct ArithBinaryOpToNPULowering : public OpConversionPattern<SourceOp> {
       return success();
     } else {
       // The scalar process is not implemented here. It use the mlir's lowering path.
-      ICT_DEBUG("ArithBinaryOpToNPULowering: not vectorize operation, using scalar.\n");
+      ICT_ERROR("ArithBinaryOpToNPULowering: lhsVecType.getShape()[0] <= 1, check it.\n");
+      exit(-1);
     }
   }
 };
@@ -472,7 +477,7 @@ struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
     auto operandValue = unaryOp.getOperand();
     auto operandType = operandValue.getType();
     auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
-    CHECK_NULLPTR(operandVecType);
+    if (!operandVecType) return success();
 
     if (operandVecType.getShape().size() != 1) {
       ICT_ERROR("ArithUnaryOpToNPULowering: vector shape size is not 1\n");

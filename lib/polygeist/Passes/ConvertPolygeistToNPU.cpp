@@ -691,6 +691,44 @@ void ConvertPolygeistToNPUPass::convertScfParallelToScfFor(
     iv.replaceAllUsesWith(loop.getInductionVar());
     parallelOp.erase();
   });
+
+  // replace gpu.block_dim ops.
+  char *blockSizeStr = getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE");
+  if (!blockSizeStr) {
+    ICT_ERROR("ConvertPolygeistToNPUPass::convertScfParallelToScfFor: "
+              "POLYGEIST_GPU_KERNEL_BLOCK_SIZE is not set!\n");
+    exit(-1);
+  }
+  int blockSize = atoi(blockSizeStr);
+  std::vector<Operation *> toErase;
+  gpuFunc.walk([&](gpu::BlockDimOp gpuBlockDimOp) {
+    if (gpuBlockDimOp.getDimension() == gpu::Dimension::x) {
+      ICT_DEBUG("ConvertPolygeistToNPU:convertScfParallelToScfFor(): replace gpu.block_dim op with thread loop bound\n");
+      OpBuilder builder(gpuFunc);
+      builder.setInsertionPoint(gpuBlockDimOp);
+      auto loc = gpuBlockDimOp.getLoc();
+      Value blockDimIndex = builder.create<arith::ConstantIndexOp>(loc, blockSize);
+      gpuBlockDimOp.replaceAllUsesWith(blockDimIndex);
+      toErase.push_back(gpuBlockDimOp);
+    }
+  });
+
+  // replace gpu.grid_dim with npu.block_num
+  gpuFunc.walk([&](gpu::GridDimOp gpuGridDimOp) {
+    if (gpuGridDimOp.getDimension() == gpu::Dimension::x) {
+      ICT_DEBUG("ConvertPolygeistToNPU:convertScfParallelToScfFor(): replace gpu.grid_dim with npu.block_num\n");
+      OpBuilder builder(gpuFunc);
+      builder.setInsertionPoint(gpuGridDimOp);
+      auto loc = gpuGridDimOp.getLoc();
+      auto gridDimOp = builder.create<npu::BlockNumOp>(loc, builder.getI64Type());
+      gpuGridDimOp.replaceAllUsesWith(gridDimOp->getResults()[0]);
+      toErase.push_back(gpuGridDimOp);
+    }
+  });
+
+  for (Operation *op : llvm::reverse(toErase)) {
+    op->erase();
+  }
 }
 
 // Convert block dim to scf.for loop wrapper.
@@ -799,7 +837,6 @@ Type myConvertMemrefElementTypeForLLVMPointer(
   return converted;
 }
 
-// Copy from polygeist:fix, from xinyuan.
 namespace {
 /// Base class for patterns lowering memory access operations.
 template <typename OpTy>
@@ -890,7 +927,6 @@ populateCStyleMemRefLoweringPatterns(RewritePatternSet &patterns,
                                      LLVMTypeConverter &typeConverter) {
   patterns.add<CLoadOpLowering, CStoreOpLowering>(typeConverter);
 }
-
 
 void ConvertPolygeistToNPUPass::convertModule(ModuleOp m) {
   const auto &dataLayoutAnalysis = getAnalysis<DataLayoutAnalysis>();
@@ -1032,17 +1068,19 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   /// Vectorize.
   // TODO:: 可以先跳过包含scf.if 的func，这样简化一些
   getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
-    std::vector<Operation *> toVectorizedOps;
-    gpuFunc.walk<WalkOrder::PreOrder>([&](Operation *op) {
-      toVectorizedOps.push_back(op);
-    });
-    for(Operation *op : toVectorizedOps) {
-      vectorizeOneOperation(op);
+    if (VECTOR_SIZE > 1) {
+      std::vector<Operation *> toVectorizedOps;
+      gpuFunc.walk<WalkOrder::PreOrder>([&](Operation *op) {
+        toVectorizedOps.push_back(op);
+      });
+      for(Operation *op : toVectorizedOps) {
+        vectorizeOneOperation(op);
+      }
+      for(Operation *op : toEraseOps) {
+        op->erase();
+      }
+      toEraseOps.clear();
     }
-    for(Operation *op : toEraseOps) {
-      op->erase();
-    }
-    toEraseOps.clear();
 
     // Now no inline and outline, so no need to convert scf.parallel to scf.for.
     // // Convert block dim to scf.for loop wrapper
