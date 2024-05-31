@@ -2408,6 +2408,9 @@ struct GetGPUModulesPass
 struct WrapAndReplaceBarrierPass
     : public WrapAndReplaceBarrierPassBase<WrapAndReplaceBarrierPass> {
   void runOnOperation() override {
+    llvm::errs() << "WrapAndReplaceBarrierPass::runOnOperation(): before execute: \n";
+    getOperation()->dump();
+    llvm::errs() << "WrapAndReplaceBarrierPass::runOnOperation(): before execute: end\n";
     auto m = getOperation();
 
     // get kernel function.
@@ -2455,6 +2458,21 @@ struct WrapAndReplaceBarrierPass
 
     // wrap kernel function body with scf.parallel.
     for(auto func : kernelFuncs) {
+      // check if the function already has scf.parallel op. Because I judge if a
+      // segment of code should be vectorized through: if scf.parallel is inside
+      // the scf.for op, so we check if the function has scf.parallel op here,
+      // for safety. But, There is no evidence or case to prove that this check
+      // is necessary, just for I thinking.
+      bool hasScfParallel = false;
+      func.walk([&](mlir::scf::ParallelOp scfParallelOp) {
+        hasScfParallel = true;
+      });
+      if(hasScfParallel) {
+        ICT_ERROR("WrapAndReplaceBarrierPass::runOnOperation(): "
+                  "The function already has scf.parallel op, check it.\n");
+        exit(-1);
+      }
+
       // get kernel function body.
       Block *entryBlock = &(func.getBlocks().front());
       auto terminator = entryBlock->getTerminator();
@@ -2526,6 +2544,9 @@ struct WrapAndReplaceBarrierPass
             op, scfParallelOpBlock->getArguments());
       });
     }
+    llvm::errs() << "WrapAndReplaceBarrierPass::runOnOperation(): after execute: \n";
+    getOperation()->dump();
+    llvm::errs() << "WrapAndReplaceBarrierPass::runOnOperation(): after execute: end\n";
   }
 };
 

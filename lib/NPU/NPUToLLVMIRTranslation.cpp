@@ -394,6 +394,7 @@ public:
     if (mlir::npu::VAddF32Op vAddF32op =
             dyn_cast<mlir::npu::VAddF32Op>(opInst)) {
       ICT_DEBUG("Found VAddF32Op\n");
+      vAddF32op.dump();
       translateBinaryF32Op<mlir::npu::VAddF32Op>(vAddF32op,
                                                  llvm::Intrinsic::hivm_VADD_f32,
                                                  builder, moduleTranslation);
@@ -402,6 +403,7 @@ public:
     if (mlir::npu::VSubF32Op vSubF32op =
             dyn_cast<mlir::npu::VSubF32Op>(opInst)) {
       ICT_DEBUG("Found VSubF32Op\n");
+      vSubF32op.dump();
       translateBinaryF32Op<mlir::npu::VSubF32Op>(vSubF32op,
                                                  llvm::Intrinsic::hivm_VSUB_f32,
                                                  builder, moduleTranslation);
@@ -410,6 +412,7 @@ public:
     if (mlir::npu::VMulF32Op vMulF32op =
             dyn_cast<mlir::npu::VMulF32Op>(opInst)) {
       ICT_DEBUG("Found VMulF32Op\n");
+      vMulF32op.dump();
       translateBinaryF32Op<mlir::npu::VMulF32Op>(vMulF32op,
                                                  llvm::Intrinsic::hivm_VMUL_f32,
                                                  builder, moduleTranslation);
@@ -418,32 +421,46 @@ public:
     if (mlir::npu::VDivF32Op vDivF32op =
             dyn_cast<mlir::npu::VDivF32Op>(opInst)) {
       ICT_DEBUG("Found VDivF32Op\n");
+      vDivF32op.dump();
       translateBinaryF32Op<mlir::npu::VDivF32Op>(vDivF32op,
                                                  llvm::Intrinsic::hivm_VDIV_f32,
+                                                 builder, moduleTranslation);
+      return success();
+    }
+    if (mlir::npu::VMaxF32Op vMaxF32Op =
+            dyn_cast<mlir::npu::VMaxF32Op>(opInst)) {
+      ICT_DEBUG("Found VMaxF32Op\n");
+      vMaxF32Op.dump();
+      translateBinaryF32Op<mlir::npu::VMaxF32Op>(vMaxF32Op,
+                                                 llvm::Intrinsic::hivm_VMAX_f32,
                                                  builder, moduleTranslation);
       return success();
     }
     if (mlir::npu::VExpF32Op vExpF32op =
             dyn_cast<mlir::npu::VExpF32Op>(opInst)) {
       ICT_DEBUG("Found VExpF32Op\n");
+      vExpF32op.dump();
       translateVExpF32Op(vExpF32op, builder, moduleTranslation);
       return success();
     }
     if (mlir::npu::VTanhF32Op vTanhF32op =
             dyn_cast<mlir::npu::VTanhF32Op>(opInst)) {
       ICT_DEBUG("Found VTanhF32Op\n");
+      vTanhF32op.dump();
       translateVTanhF32Op(vTanhF32op, builder, moduleTranslation);
       return success();
     }
     if (mlir::npu::MOVEVF32Op moveVF32Op =
             dyn_cast<mlir::npu::MOVEVF32Op>(opInst)) {
       ICT_DEBUG("Found MOVEVF32Op\n");
+      moveVF32Op.dump();
       translateMOVEVF32Op(moveVF32Op, builder, moduleTranslation);
       return success();
     }
     if (mlir::npu::BlockIdOp blockIdOp =
             dyn_cast<mlir::npu::BlockIdOp>(opInst)) {
       ICT_DEBUG("Found BlockIdOp\n");
+      blockIdOp.dump();
       translateBlockIdOp(blockIdOp, builder, moduleTranslation);
       ICT_DEBUG("BlockId intrinsic create over\n");
       return success();
@@ -686,6 +703,11 @@ void NPUDialectLLVMIRTranslationInterface::translateMOVEVF32Op(
   CHECK_NULLPTR(MOVEVInst);
 }
 
+// The reson why we choose to directly translate npu.tanh to combination of LLVM
+// intrinsics, rather than convert npu.tanh to combination of npu.exp, npu.div,
+// and so on, then translate them to LLVM intrinsics, is that we want to contain
+// tanh as a normal operation in npu dialect: it just need to translate to
+// combination of exp and div on Ascend platform.
 void NPUDialectLLVMIRTranslationInterface::translateVTanhF32Op(
     mlir::npu::VTanhF32Op vTanhF32op, llvm::IRBuilderBase &builder,
     LLVM::ModuleTranslation &moduleTranslation) const {

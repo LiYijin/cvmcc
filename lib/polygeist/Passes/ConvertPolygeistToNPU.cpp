@@ -80,6 +80,7 @@
 #include "polygeist/Passes/VectorToNPU.h"
 #include "polygeist/Passes/GPUNPULowering.h"
 #include "NPU/MyDebug.h"
+#include <queue>
 
 using namespace mlir;
 using namespace polygeist;
@@ -106,6 +107,9 @@ struct ConvertPolygeistToNPUPass
   scf::ForOp replaceOldScfForWithNewIterArg(scf::ForOp oldForOp, Value newIterArg);
   void convertToLLVM();
   void convertModule(ModuleOp m);
+  bool shouldVectorize(Operation *op);
+  bool shouldVectorizeMemrefLoadOp(memref::LoadOp loadOp);
+  bool opARelatedWithValueB(Operation *opA, Value valueB) const;
 };
 } // namespace
 
@@ -125,7 +129,146 @@ void ConvertPolygeistToNPUPass::mapValuesToVectorizedValues(Operation *op,
   }
 }
 
+bool ConvertPolygeistToNPUPass::opARelatedWithValueB(Operation *opA,
+                                                     Value valueB) const {
+  bool opAIsRelated = false;
+  std::queue<Operation *> usersQueue;
+  for (auto user : valueB.getUsers()) {
+    usersQueue.push(user);
+  }
+  while (!usersQueue.empty()) {
+    auto user = usersQueue.front();
+    usersQueue.pop();
+    if (user == opA) {
+      opAIsRelated = true;
+      break;
+    }
+    for (auto user : user->getUsers()) {
+      usersQueue.push(user);
+    }
+  }
+  return opAIsRelated;
+}
+
+// Actually, I haven’t figured out how to generally identify the situation where
+// `memref.load` needs to be converted to `llvm.load` + ``vector.broadcast`. Now
+// it's in the form of pattern matching, for softmax's case:
+//    tid = threadIdx.x;
+//    lane = tid % 32;
+//    offset = tid - lane;
+//    index_offset = arith.index_cast(offset);
+//    memref.load %addr[%index_offset]
+// and in the above softmax case, the %addr is allocated by `memref.alloca`,
+// this feature is also part of pattern matching.
+bool ConvertPolygeistToNPUPass::shouldVectorizeMemrefLoadOp(
+    memref::LoadOp loadOp) {
+  // Check if the loadOp's offset is a arith.index_cast.
+  if (loadOp.getIndices().size() != 1) {
+    // Here report error, just because I haven't met this situation, I need to
+    // know and check the case if it exists.
+    ICT_ERROR("ConvertPolygeistToNPU:shouldVectorizeMemrefLoadOp(): "
+              "loadOp.getIndices().size() != 1\n");
+    exit(-1);
+  }
+  auto index = loadOp.getIndices()[0];
+  CHECK_NULLPTR(index);
+  auto indexOp = index.getDefiningOp();
+  if (!indexOp) {
+    // Index may be block argument, do not match the pattern, should vectorize,
+    // return true.
+    return true;
+  }
+  if (arith::IndexCastOp indexCastOp = dyn_cast<arith::IndexCastOp>(indexOp)) {
+    // Check if the indexCastOp's operand is result of arith.subi
+    if (arith::SubIOp subiOp =
+            dyn_cast<arith::SubIOp>(indexCastOp.getIn().getDefiningOp())) {
+      // Check if the subiOp's operands are both related with the scf.parallel's
+      // iv.
+      // Note: Now, we assume that the code segment in the program has only
+      // one layer of scf.parallel.
+      auto parentScfParallelOp = loadOp->getParentOfType<scf::ParallelOp>();
+      CHECK_NULLPTR(parentScfParallelOp);
+      auto grandParentScfParallelOp =
+          parentScfParallelOp->getParentOfType<scf::ParallelOp>();
+      if (grandParentScfParallelOp != nullptr) {
+        ICT_ERROR("ConvertPolygeistToNPU:shouldVectorizeMemrefLoadOp(): "
+                  "grandParentScfParallelOp != nullptr\n");
+        exit(-1);
+      }
+
+      // get subiOp's 2 operands.
+      auto subiOpLhs = subiOp.getLhs();
+      auto subiOpRhs = subiOp.getRhs();
+
+      auto lhsOp = subiOpLhs.getDefiningOp();
+      auto rhsOp = subiOpRhs.getDefiningOp();
+      CHECK_NULLPTR(lhsOp);
+      CHECK_NULLPTR(rhsOp);
+
+      // get parentScfParallelOp's iv.
+      auto parentScfParallelOpIvs = parentScfParallelOp.getInductionVars();
+      if (parentScfParallelOpIvs.size() != 1) {
+        // Now, we assume that the scf.parallel in the program has only one iv.
+        // i.e. there is no dependency between iterations of scf.parallel.
+        ICT_ERROR("ConvertPolygeistToNPU:shouldVectorizeMemrefLoadOp(): "
+                  "parentScfParallelOpIvs.size() != 1\n");
+        exit(-1);
+      }
+      auto parentScfParallelOpIv = parentScfParallelOpIvs[0];
+
+      // Check if the subiOp's operands are both related with the scf.parallel's
+      // iv.
+      if (opARelatedWithValueB(lhsOp, parentScfParallelOpIv) &&
+          opARelatedWithValueB(rhsOp, parentScfParallelOpIv)) {
+        // Match the pattern, return false: should not vectorize.
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 Operation *ConvertPolygeistToNPUPass::vectorizeMemrefLoad(memref::LoadOp loadOp) {
+  if (!shouldVectorize(loadOp)) {
+    // using scalar operation: remain memref.load
+    ICT_DEBUG("ConvertPolygeistToNPU:vectorizeMemrefLoad(): loadOp is in a "
+              "reduction pattern, should not vectorize.\n");
+    return loadOp;
+  }
+
+  ICT_DEBUG("ConvertPolygeistToNPU:vectorizeMemrefLoad(): process loadOp: \n");
+  loadOp.dump();
+  ICT_DEBUG(
+      "ConvertPolygeistToNPU:vectorizeMemrefLoad(): process loadOp: end\n");
+
+  bool shouldVec = shouldVectorizeMemrefLoadOp(loadOp);
+  if (!shouldVec) {
+    // memref.load
+    // ->
+    // memref.load + vector.broadcast
+    ICT_DEBUG("ConvertPolygeistToNPU:vectorizeMemrefLoad(): memref.load in a "
+              "vector is access the same address, should not vectorize.\n");
+    OpBuilder builder(loadOp);
+    builder.setInsertionPoint(loadOp);
+    auto loc = loadOp.getLoc();
+    auto memrefType = loadOp.getMemRefType();
+    auto elementType = memrefType.getElementType();
+    auto vectorType = VectorType::get({VECTOR_SIZE}, elementType);
+
+    // clone the loadop to newLoadOp.
+    // Because after clone, the replace of old loadOp will be easier.
+    auto newLoadOp = builder.create<memref::LoadOp>(loc, loadOp.getMemRef(),
+                                                    loadOp.getIndices());
+
+    auto vectorBroadcastOp = builder.create<vector::BroadcastOp>(
+        loc, vectorType, newLoadOp.getResult());
+    insertMap(loadOp, vectorBroadcastOp);
+    loadOp.replaceAllUsesWith(vectorBroadcastOp.getVector());
+    return vectorBroadcastOp;
+  }
+
+  // Process the memref.load vectorization.
+
   OpBuilder builder(loadOp);
   builder.setInsertionPoint(loadOp);
   MemRefType memrefType = loadOp.getMemRefType();
@@ -150,7 +293,17 @@ Operation *ConvertPolygeistToNPUPass::vectorizeMemrefLoad(memref::LoadOp loadOp)
 }
 
 Operation *ConvertPolygeistToNPUPass::vectorizeMemrefStore(memref::StoreOp storeOp) {
+  if(!shouldVectorize(storeOp)) {
+    ICT_DEBUG("ConvertPolygeistToNPU:vectorizeMemrefStore(): storeOp is in a "
+              "reduction pattern, should not vectorize.\n");
+    return storeOp;
+  }
   Value vectorValueToStore = vectorizeOperand(storeOp.getValueToStore());
+  if(!(vectorValueToStore.getType().isa<VectorType>())) {
+    ICT_ERROR("ConvertPolygeistToNPU:vectorizeMemrefStore(): "
+              "vectorValueToStore should be vector type!\n");
+    exit(-1);
+  }
   OpBuilder builder(storeOp);
   builder.setInsertionPoint(storeOp);
   MemRefType memrefType = storeOp.getMemRefType();
@@ -214,6 +367,9 @@ ConvertPolygeistToNPUPass::replaceOldScfForWithNewIterArg(scf::ForOp oldForOp,
   return newForOp;
 }
 
+// Note: This function may create a new for! Should care about other things
+// using the old for, such as some builder's insertion point: it may use the old
+// for's block.
 Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
   if(operand.getType().isa<VectorType>()) {
     return operand;
@@ -232,22 +388,44 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
         auto parentOp = block->getParentOp();
         CHECK_NULLPTR(parentOp);
 
-        auto scfForOp = dyn_cast<scf::ForOp>(parentOp);
-        CHECK_NULLPTR(scfForOp);
+        if(auto scfForOp = dyn_cast<scf::ForOp>(parentOp)) {
+          // is scf.for's block argument.
+          auto forthOperand = scfForOp->getOperand(3);
+          CHECK_NULLPTR(forthOperand);
+          mlir::Value vectorizedForthOperand;
+          if (!valueVectorMap.count(forthOperand)) {
+            vectorizedForthOperand = vectorizeOperand(forthOperand);
+          } else {
+            vectorizedForthOperand = valueVectorMap[forthOperand];
+          }
+          scf::ForOp newForOp =
+              replaceOldScfForWithNewIterArg(scfForOp, vectorizedForthOperand);
+          return newForOp.getRegionIterArg(0);
+        } else if(auto gpuFuncOp = dyn_cast<gpu::GPUFuncOp>(parentOp)) {
+          // is gpu.func's block argument, i.e. is function argument.
+          // TODO: Actually, the function argument has no relation with tid, so
+          // it does not need to be vectorized(i.e. can return the origin
+          // operand), but here we use a rough vectorization strategy. 
+          // broadcast the function argument to a vector.
+          ICT_DEBUG("ConvertPolygeistToNPUPass::vectorizeOperand(): "
+                    "block argument in gpu.func\n");
+          ICT_DEBUG("current operand: ");
+          operand.dump();
 
-        auto forthOperand = scfForOp->getOperand(3);
-        CHECK_NULLPTR(forthOperand);
-
-        if (!valueVectorMap.count(forthOperand)) {
+          OpBuilder builder(operand.getContext());
+          // set insert pointer to the gpuFuncOp's entry block.
+          builder.setInsertionPointToStart(&gpuFuncOp.getBody().front());
+          auto loc = operand.getLoc();
+          auto vectorType = VectorType::get({VECTOR_SIZE}, operand.getType());
+          auto broadCastOp = builder.create<vector::BroadcastOp>(loc, vectorType, operand);
+          valueVectorMap[operand] = broadCastOp->getResults()[0];
+          broadCastOp.dump();
+          return broadCastOp;
+        } else {
           ICT_ERROR("ConvertPolygeistToNPUPass::vectorizeOperand(): "
-                    "forthOperand not found in valueVectorMap\n");
+                    "block argument not in scf.for or gpu.func\n");
           exit(-1);
         }
-        auto vectorizedForthOperand = valueVectorMap[forthOperand];
-        scf::ForOp newForOp =
-            replaceOldScfForWithNewIterArg(scfForOp, vectorizedForthOperand);
-
-        return newForOp.getRegionIterArg(0);
       }
     }
     // if not block argument, and definingOp is null, then report error.
@@ -275,6 +453,11 @@ Operation *ConvertPolygeistToNPUPass::vectorGeneralOp(Operation *op) {
   ICT_DEBUG("ConvertPolygeistToNPU:vectorGeneralOp(): current operation:\n");
   op->dump();
   ICT_DEBUG("ConvertPolygeistToNPU:vectorGeneralOp(): current operation: end\n");
+  if(!shouldVectorize(op)) {
+    ICT_DEBUG("ConvertPolygeistToNPU:vectorGeneralOp(): op is in a "
+              "reduction pattern, should not vectorize.\n");
+    return op;
+  }
   SmallVector<Type, 8> vectorTypes;
   for (Value result : op->getResults())
     vectorTypes.push_back(
@@ -319,6 +502,11 @@ Operation *ConvertPolygeistToNPUPass::vectorFuncCallOp(func::CallOp funcCallOp) 
     SmallVector<Value, 8> vectorOperands;
     for (Value operand : funcCallOp.getOperands()) {
       Value vecOperand = vectorizeOperand(operand);
+      if (!(vecOperand.getType().isa<VectorType>())) {
+        ICT_ERROR("ConvertPolygeistToNPU:vectorFuncCallOp(): vecOperand should "
+                  "be vector type!\n");
+        exit(-1);
+      }
       vectorOperands.push_back(vecOperand);
     }
     // vectorize result type
@@ -330,13 +518,100 @@ Operation *ConvertPolygeistToNPUPass::vectorFuncCallOp(func::CallOp funcCallOp) 
     // build math.tanh() op
     auto mathTanhOp =
         builder.create<math::TanhOp>(loc, resultVectorTypes, vectorOperands);
+    CHECK_NULLPTR(mathTanhOp);
     insertMap(funcCallOp, mathTanhOp);
     funcCallOp->replaceAllUsesWith(mathTanhOp);
     return mathTanhOp;
+  } else if(funcName == "__nv_fmaxf") {
+    /// First of all, check if the __nv_fmaxf need to vectorize.
+    bool shouldVec = shouldVectorize(funcCallOp);
+    if(!shouldVec) {
+      ICT_DEBUG("ConvertPolygeistToNPU:vectorFuncCallOp(): funcCallOp is in a "
+                "reduction pattern, should not vectorize.\n");
+      /// In a reduction pattern, use scalar operation.
+      ///   call @__nv_fmaxf()
+      /// =>
+      ///   fcmp() + select()
+      // This is implemented in populateNVFmaxFToLLVMConversionPatterns().
+
+    } else {
+      // Not in a reduction pattern, vectorize the __nv_fmaxf.
+      // Convert fmax() to arith::MaxNumFOp
+      // vectorize operands
+      SmallVector<Value, 8> vectorOperands;
+      for (Value operand : funcCallOp.getOperands()) {
+        Value vecOperand = vectorizeOperand(operand);
+        if (!(vecOperand.getType().isa<VectorType>())) {
+          ICT_ERROR("ConvertPolygeistToNPU:vectorFuncCallOp(): vecOperand should "
+                    "be vector type!\n");
+          exit(-1);
+        }
+        vectorOperands.push_back(vecOperand);
+      }
+
+      // vectorize result type
+      SmallVector<Type, 8> resultVectorTypes;
+      for (Value result : funcCallOp.getResults()) {
+        resultVectorTypes.push_back(
+            VectorType::get({VECTOR_SIZE}, result.getType()));
+      }
+
+      // create builder.
+      OpBuilder builder(funcCallOp.getContext());
+      builder.setInsertionPoint(funcCallOp);
+      auto loc = funcCallOp.getLoc();
+
+      // build arith::MaxNumFOp() op
+      auto maxNumFOp =
+          builder.create<arith::MaxNumFOp>(loc, resultVectorTypes, vectorOperands);
+      CHECK_NULLPTR(maxNumFOp);
+
+      insertMap(funcCallOp, maxNumFOp);
+      funcCallOp->replaceAllUsesWith(maxNumFOp);
+
+      return maxNumFOp;
+    }
   } else {
     ICT_ERROR("ConvertPolygeistToNPU:vectorFuncCallOp(): funcName: "
               << funcName.str() << " not supported!\n");
     exit(-1);
+  }
+}
+
+/// Check if the `op` should vectorize.
+///    In reduction cases, such as reduce_max, need the max num of a vector,
+///    so should not to vectorize, use scalar fmax instead.
+
+// Check if the `op` is in a reduction pattern. Now, we think
+// `op` in the following pattern is a reduction pattern:
+//    scf.for() {
+//      scf.parallel() {
+//        funcCallOp
+//      }
+//    }
+// Why? Because in the current softmax case, the reduction part's
+// scf.parallel is interchanged inside the scf.for, through the polygeist's
+// barrier elim passes.
+bool ConvertPolygeistToNPUPass::shouldVectorize(Operation *op) {
+  // get op's scf.parallel op.
+  auto parentScfParallelOp = op->getParentOfType<scf::ParallelOp>();
+  CHECK_NULLPTR(parentScfParallelOp);
+  if(parentScfParallelOp->getAttr("reduction")) {
+    // This scf.parallel has already been marked as a reduction pattern.
+    return false;
+  }
+  // Check if parentScfParallelOp has a scf.for parent. If so, it is a
+  // reduction pattern.
+  auto parentScfForOp = parentScfParallelOp->getParentOfType<scf::ForOp>();
+  if(parentScfForOp != nullptr) {
+    ICT_DEBUG("ConvertPolygeistToNPU:shouldVectorize(): op is in a "
+              "reduction pattern, should not vectorize.\n");
+    // add a metadata to scf.parallel
+    OpBuilder builder(op->getContext());
+    parentScfParallelOp->setAttr("reduction", builder.getUnitAttr());
+    return false;
+  } else {
+    return true;
   }
 }
 
@@ -394,8 +669,14 @@ void ConvertPolygeistToNPUPass::convertScfParallelToScfFor(
     }
     Value lowerBound = lowerBounds[0];
     Value upperBound = upperBounds[0];
-    Value step = builder.create<arith::ConstantIndexOp>(loc, VECTOR_SIZE);
-    ;
+    Value step;
+    // Check if the scf.parallel has `reduction` attribute.
+    if(parallelOp->getAttr("reduction")) {
+      // In a reduction pattern, step is 1.
+      step = builder.create<arith::ConstantIndexOp>(loc, 1);
+    } else {
+      step = builder.create<arith::ConstantIndexOp>(loc, VECTOR_SIZE);
+    }
     auto iv = ivs[0];
 
     auto loop = builder.create<scf::ForOp>(loc, lowerBound, upperBound, step);
@@ -517,6 +798,99 @@ Type myConvertMemrefElementTypeForLLVMPointer(
   }
   return converted;
 }
+
+// Copy from polygeist:fix, from xinyuan.
+namespace {
+/// Base class for patterns lowering memory access operations.
+template <typename OpTy>
+struct CLoadStoreOpLowering : public ConvertOpToLLVMPattern<OpTy> {
+protected:
+  using ConvertOpToLLVMPattern<OpTy>::ConvertOpToLLVMPattern;
+
+  /// Emits the IR that computes the address of the memory being accessed.
+  Value getAddress(OpTy op,
+                   typename ConvertOpToLLVMPattern<OpTy>::OpAdaptor adaptor,
+                   ConversionPatternRewriter &rewriter) const {
+    Location loc = op.getLoc();
+    MemRefType originalType = op.getMemRefType();
+    auto convertedType = dyn_cast_or_null<LLVM::LLVMPointerType>(
+        this->getTypeConverter()->convertType(originalType));
+    if (!convertedType) {
+      (void)rewriter.notifyMatchFailure(loc, "unsupported memref type");
+      return nullptr;
+    }
+
+    SmallVector<LLVM::GEPArg> args = llvm::to_vector(llvm::map_range(
+        adaptor.getIndices(), [](Value v) { return LLVM::GEPArg(v); }));
+    auto elTy = myConvertMemrefElementTypeForLLVMPointer(
+        originalType, *this->getTypeConverter());
+    if (!elTy) {
+      (void)rewriter.notifyMatchFailure(loc, "unsupported memref type");
+      return nullptr;
+    }
+    // Set memory space: 
+    //    1 -> 1 (__gm__ -> __gm__)
+    //    5 -> 6 (__shared__ -> UB)
+    unsigned memorySpace = originalType.getMemorySpaceAsInt();
+    if(memorySpace == 5) {
+      memorySpace = 6;
+    }
+    return rewriter.create<LLVM::GEPOp>(
+        loc,
+        LLVM::LLVMPointerType::get(op.getContext(),
+                                   memorySpace),
+        elTy, adaptor.getMemref(), args);
+  }
+};
+
+/// Pattern for lowering a memory load.
+struct CLoadOpLowering : public CLoadStoreOpLowering<memref::LoadOp> {
+public:
+  using CLoadStoreOpLowering<memref::LoadOp>::CLoadStoreOpLowering;
+
+  LogicalResult
+  matchAndRewrite(memref::LoadOp loadOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value address = getAddress(loadOp, adaptor, rewriter);
+    if (!address)
+      return failure();
+
+    rewriter.replaceOpWithNewOp<LLVM::LoadOp>(
+        loadOp,
+        typeConverter->convertType(loadOp.getMemRefType().getElementType()),
+        address);
+    return success();
+  }
+};
+
+/// Pattern for lowering a memory store.
+struct CStoreOpLowering : public CLoadStoreOpLowering<memref::StoreOp> {
+public:
+  using CLoadStoreOpLowering<memref::StoreOp>::CLoadStoreOpLowering;
+
+  LogicalResult
+  matchAndRewrite(memref::StoreOp storeOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value address = getAddress(storeOp, adaptor, rewriter);
+    if (!address)
+      return failure();
+
+    rewriter.replaceOpWithNewOp<LLVM::StoreOp>(storeOp, adaptor.getValue(),
+                                               address);
+    return success();
+  }
+};
+};
+
+/// Appends the patterns lowering operations from the Memref dialect to the LLVM
+/// dialect using the C-style type conversion, i.e. converting memrefs to
+/// pointer to arrays of arrays.
+static void
+populateCStyleMemRefLoweringPatterns(RewritePatternSet &patterns,
+                                     LLVMTypeConverter &typeConverter) {
+  patterns.add<CLoadOpLowering, CStoreOpLowering>(typeConverter);
+}
+
 
 void ConvertPolygeistToNPUPass::convertModule(ModuleOp m) {
   const auto &dataLayoutAnalysis = getAnalysis<DataLayoutAnalysis>();

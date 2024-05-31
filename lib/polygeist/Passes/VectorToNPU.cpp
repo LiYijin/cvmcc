@@ -258,6 +258,8 @@ struct MemRefAtomicRMWToNPULowering
   LogicalResult
   matchAndRewrite(memref::AtomicRMWOp atomicRMWOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
+    ICT_DEBUG("MemRefAtomicRMWToNPULowering: process op: \n");
+    atomicRMWOp.dump();
     // Check if the atomicRMWOp is an addf operation.
     if (atomicRMWOp.getKind() != arith::AtomicRMWKind::addf) {
       ICT_ERROR(
@@ -376,7 +378,8 @@ struct vectorBroadcastToNPULowering
   LogicalResult
   matchAndRewrite(vector::BroadcastOp broadcastOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
-    ICT_DEBUG("vectorBroadcastToNPULowering\n");
+    ICT_DEBUG("vectorBroadcastToNPULowering: process op: \n");
+    broadcastOp.dump();
     auto sourceValue = broadcastOp.getSource();
     auto resVectorValue = broadcastOp.getVector();
     auto resVectorType = resVectorValue.getType();
@@ -406,23 +409,38 @@ struct ArithBinaryOpToNPULowering : public OpConversionPattern<SourceOp> {
   LogicalResult
   matchAndRewrite(SourceOp binaryOp, typename SourceOp::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
+    ICT_DEBUG("ArithBinaryOpToNPULowering: process op: \n");
+    binaryOp.dump();
     auto lhsValue = binaryOp.getLhs();
     auto rhsValue = binaryOp.getRhs();
     auto lhsType = lhsValue.getType();
     auto rhsType = rhsValue.getType();
     auto lhsVecType = llvm::dyn_cast_if_present<VectorType>(lhsType);
     auto rhsVecType = llvm::dyn_cast_if_present<VectorType>(rhsType);
-    CHECK_NULLPTR(lhsVecType);
-    CHECK_NULLPTR(rhsVecType);
-    
-    if(lhsVecType.getShape().size() != 1 || rhsVecType.getShape().size() != 1) {
-      ICT_ERROR("ArithBinaryOpToNPULowering: vector shape size is not 1\n");
+    if(lhsVecType != rhsVecType) {
+      ICT_ERROR("ArithBinaryOpToNPULowering: lhsVectorType is not equal to rhsVectorType\n");
       exit(-1);
     }
-    auto numElements = lhsVecType.getShape()[0];
-    rewriter.replaceOpWithNewOp<TargetOp>(
-        binaryOp, lhsValue, rhsValue, rewriter.getI32IntegerAttr(numElements));
-    return success();
+    if(lhsVecType && lhsVecType.getShape().size() == 1 && lhsVecType.getShape()[0] > 1) {
+      // operation's operand are both vector value.
+      // generate vectorized instructions such as npu.vadd_f32
+      if(lhsVecType.getShape().size() != 1 || rhsVecType.getShape().size() != 1) {
+        ICT_ERROR("ArithBinaryOpToNPULowering: vector shape size is not 1\n");
+        exit(-1);
+      }
+      if(lhsVecType.getShape()[0] < 8) {
+        // For npu, the vector size should be at least 8.
+        ICT_ERROR("ArithBinaryOpToNPULowering: vector shape size is less than 8\n");
+        exit(-1);
+      }
+      auto numElements = lhsVecType.getShape()[0];
+      rewriter.replaceOpWithNewOp<TargetOp>(
+          binaryOp, lhsValue, rhsValue, rewriter.getI32IntegerAttr(numElements));
+      return success();
+    } else {
+      // The scalar process is not implemented here. It use the mlir's lowering path.
+      ICT_DEBUG("ArithBinaryOpToNPULowering: not vectorize operation, using scalar.\n");
+    }
   }
 };
 
@@ -430,6 +448,15 @@ using ArithAddFToNPULowering = ArithBinaryOpToNPULowering<arith::AddFOp, npu::VA
 using ArithSubFToNPULowering = ArithBinaryOpToNPULowering<arith::SubFOp, npu::VSubF32Op>;
 using ArithMulFToNPULowering = ArithBinaryOpToNPULowering<arith::MulFOp, npu::VMulF32Op>;
 using ArithDivFToNPULowering = ArithBinaryOpToNPULowering<arith::DivFOp, npu::VDivF32Op>;
+using ArithMaxNumFToNPULowering = ArithBinaryOpToNPULowering<arith::MaxNumFOp, npu::VMaxF32Op>;
+
+// TODO: About Whether to vectorize and the degree of vectorization(vectorize to
+// vadd_f32, or vadds_f32, here can be optimized, such as following codes.)
+// The reson why we don't use the following codes is that we can optimiza the
+// whole logic later. Now use a rough vectorization strategy: using npu.vadd_f32
+// or llvm::fadd.
+// In fact, we can use vector-scalar instructions in some cases, such as
+// npu::VAddSF32Op.
 
 template <typename SourceOp, typename TargetOp>
 struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
@@ -440,6 +467,8 @@ struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
   LogicalResult
   matchAndRewrite(SourceOp unaryOp, typename SourceOp::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
+    ICT_DEBUG("ArithUnaryOpToNPULowering: process op: \n");
+    unaryOp.dump();
     auto operandValue = unaryOp.getOperand();
     auto operandType = operandValue.getType();
     auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
@@ -468,6 +497,8 @@ struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
   LogicalResult
   matchAndRewrite(gpu::BlockIdOp blockIdOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
+    ICT_DEBUG("GPUBlockIdToNPULowering: process op: \n");
+    blockIdOp.dump();
     if(blockIdOp.getDimension() != gpu::Dimension::x) {
       ICT_ERROR("GPUBlockIdToNPULowering: block id dimension is not x\n");
       exit(-1);
@@ -490,6 +521,7 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                ArithSubFToNPULowering,
                ArithMulFToNPULowering,
                ArithDivFToNPULowering,
+               ArithMaxNumFToNPULowering,
                MathExpToNPULowering,
                MathTanhToNPULowering,
                GPUBlockIdToNPULowering,

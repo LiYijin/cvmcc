@@ -92,6 +92,50 @@ def VExpF32Op : NPU_Op<"vexp_f32", [Pure]> {
   ];
 }
 
+def VMaxF32Op : NPU_Op<"vmax_f32", [Pure]> {
+  let summary = "Vector float32 max operation";
+  let description = [{
+    The `vmax_f32` operation compute max value of input vector element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$lhs, AnyVector:$rhs, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
+  ];
+}
+
+// Note: Now VAddSF32Op and VMulSF32Op are not used in the codebase, 
+// waiting for further optimization.
+def VAddSF32Op : NPU_Op<"vadds_f32", [Pure]> {
+  let summary = "Vector float32 add scalar operation";
+  let description = [{
+    The `vadds_f32` operation adds a scalar to a vector element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$lhs, F32:$rhs, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
+  ];
+}
+
+def VMulSF32Op : NPU_Op<"vmuls_f32", [Pure]> {
+  let summary = "Vector float32 mul scalar operation";
+  let description = [{
+    The `vmuls_f32` operation muls a scalar to a vector element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$lhs, F32:$rhs, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
+  ];
+}
+
 def VTanhF32Op : NPU_Op<"vtanh_f32", [Pure]> {
   let summary = "Vector float32 tanh operation";
   let description = [{

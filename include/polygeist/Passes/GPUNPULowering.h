@@ -20,6 +20,10 @@ class Pass;
 void populateGPUFuncToLLVMPatterns(RewritePatternSet &patterns, LLVMTypeConverter &typeConverter,
                                     std::string gpuTarget);
 
+
+void populateNVFmaxFToLLVMConversionPatterns(LLVMTypeConverter &typeConverter,
+                                             RewritePatternSet &patterns);
+
 } // namespace mlir
 
 #endif // POLYGEIST_PASSES_GPUNPULOWERGING_H

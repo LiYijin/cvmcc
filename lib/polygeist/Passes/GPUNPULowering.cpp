@@ -161,6 +161,37 @@ public:
   }
 };
 
+// src operation: a = call @nvvm.fmax.f32(b, c)
+// ->
+// dst operation: 
+//    i = fcmp ogt float b, c
+//    a = select i, b, c
+struct myNVFmaxFOpLowering : public ConvertOpToLLVMPattern<func::CallOp> {
+  using ConvertOpToLLVMPattern<func::CallOp>::ConvertOpToLLVMPattern;
+
+  LogicalResult 
+  matchAndRewrite(func::CallOp callOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if(callOp.getCallee() != "__nv_fmaxf") {
+      // In theory, there should be only call to __nv_fmaxf in the function.
+      ICT_ERROR("myNVFmaxFOpLowering::matchAndRewrite() failed to match the "
+                "__nv_fmaxfOp");
+      exit(-1);
+      // return success();
+    }
+    Location loc = callOp.getLoc();
+
+    auto operands = adaptor.getOperands();
+    Value b = operands[0];
+    Value c = operands[1];
+    
+    Value i = rewriter.create<LLVM::FCmpOp>(loc, LLVM::FCmpPredicate::ogt, b, c);
+    Value result = rewriter.create<LLVM::SelectOp>(loc, i, b, c);
+    rewriter.replaceOp(callOp, result);
+    return success();
+  }
+};
+
 
 void mlir::populateGPUFuncToLLVMPatterns(RewritePatternSet &patterns,
                                          LLVMTypeConverter &typeConverter,
@@ -170,4 +201,9 @@ void mlir::populateGPUFuncToLLVMPatterns(RewritePatternSet &patterns,
       /*allocaAddrSpace=*/0,
       StringAttr::get(&typeConverter.getContext(),
                       NVVM::NVVMDialect::getKernelFuncAttrName()));
+}
+
+void mlir::populateNVFmaxFToLLVMConversionPatterns(
+    LLVMTypeConverter &typeConverter, RewritePatternSet &patterns) {
+  patterns.add<myNVFmaxFOpLowering>(typeConverter);
 }
