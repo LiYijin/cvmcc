@@ -565,12 +565,19 @@ void ConvertPolygeistToNPUPass::convertModule(ModuleOp m) {
         return Type();
       }
 
-      // NPU func(Here represent as GPU func) ptr arguments' memory space is 1(i.e.__gm__)
-      // return LLVM::LLVMPointerType::get(type.getContext(), elementType, 1);
-      // Function arguments' memory space is 1(i.e.__gm__)
-      return LLVM::LLVMPointerType::get(type.getContext(), 1);
+      // addrspace: 
+      //    1 -> 1 (__gm__ -> __gm__)
+      //    5 -> 6 (__shared__ -> UB)
+      if(type.getMemorySpaceAsInt() == 5) {
+        return LLVM::LLVMPointerType::get(type.getContext(), 6);
+      }
+      else {
+        return LLVM::LLVMPointerType::get(type.getContext(), 1);
+      }
     });
-    
+
+    populateNVFmaxFToLLVMConversionPatterns(converter, patterns);
+    populateCStyleMemRefLoweringPatterns(patterns, gpuFuncConverter);
     populateGPUFuncToLLVMPatterns(patterns, gpuFuncConverter, "cuda");
     cf::populateControlFlowToLLVMConversionPatterns(gpuFuncConverter, patterns);
     arith::populateArithToLLVMConversionPatterns(gpuFuncConverter, patterns);
@@ -674,6 +681,42 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   getOperation()->dump();
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After vectorize: end\n");
 
+  // Replace memref.alloca with addrspace 0(default) with addrspace 6(UB).
+  // the memref.allocas with addrspace 0 are used to store the variables that
+  // life time across the __syncthreads(), these variables are stored in the
+  // default memory space by memref.alloca, but in the NPU, we need to store
+  // them in the shared memory space(i.e. 5). Then the shared memory space will
+  // be convert to UB space(i.e. 6), in the later procecssing.
+  {
+    getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
+      std::vector<memref::AllocaOp> waitProcessedMemrefAllocaOps;
+      gpuFunc.walk([&](memref::AllocaOp allocaOp) {
+        if(allocaOp.getType().getMemorySpaceAsInt() == 0) {
+          waitProcessedMemrefAllocaOps.push_back(allocaOp);
+        }
+      });
+      for(memref::AllocaOp allocaOp : waitProcessedMemrefAllocaOps) {
+        OpBuilder builder(allocaOp);
+        auto loc = allocaOp.getLoc();
+        auto memrefType = allocaOp.getType();
+        auto newMemrefType = MemRefType::get(
+            memrefType.getShape(), memrefType.getElementType(),
+            memrefType.getLayout(),
+            mlir::IntegerAttr::get(builder.getIntegerType(64), 5));
+        auto newAllocaOp = builder.create<memref::AllocaOp>(loc, newMemrefType, allocaOp.getOperands());
+        allocaOp.replaceAllUsesWith(newAllocaOp.getMemref());
+        allocaOp.erase();
+      }
+      waitProcessedMemrefAllocaOps.clear();
+    });
+  }
+
+  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After replace "
+            "memref.alloca with addrspace 0 with addrspace 5:\n");
+  getOperation()->dump();
+  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After replace "
+            "memref.alloca with addrspace 0 with addrspace 5: end\n");
+
   {
     getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
       // Convert vector operations to NPU operations.
@@ -686,7 +729,20 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
             if (!elementType) {
               return Type();
             }
-            return LLVM::LLVMPointerType::get(type.getContext(), 1);
+            if(type.getMemorySpaceAsInt() == 0)
+              return LLVM::LLVMPointerType::get(type.getContext(), 1);
+            if(type.getMemorySpaceAsInt() == 5)
+              return LLVM::LLVMPointerType::get(type.getContext(), 6);
+            else if(type.getMemorySpaceAsInt() == 6)
+              return LLVM::LLVMPointerType::get(type.getContext(), 6);
+            else {
+              ICT_ERROR("ConvertPolygeistToNPU:runOnOperation(): "
+                        "type.getMemorySpaceAsInt() != 0, 5 or 6\n");
+              ICT_ERROR("type.getMemorySpaceAsInt(): " << type.getMemorySpaceAsInt() << "\n");
+              exit(-1);
+            }
+
+            // return LLVM::LLVMPointerType::get(type.getContext(), 1);
           });
 
       populateVectorToNPUPatterns(patterns, getContext(), TransferConverter);
@@ -697,6 +753,7 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
 
       target.addIllegalDialect<mlir::vector::VectorDialect>();
       target.addIllegalOp<mlir::gpu::BlockIdOp, mlir::gpu::ThreadIdOp>();
+      target.addIllegalOp<mlir::memref::AllocaOp>();
 
       if (failed(
               applyPartialConversion(gpuFunc, target, std::move(patterns)))) {

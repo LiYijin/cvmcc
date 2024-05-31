@@ -1,5 +1,8 @@
 //===- VectorToNPU.cpp - Convert Vector to NPU Dialect --------===//
 //
+// Update: This file now implements the conversion of the other dialects ops to
+// the NPU dialect ops.
+//
 // This file implements the conversion of the Vector dialect ops to the NPU
 // dialect ops.
 //
@@ -22,6 +25,7 @@
 
 using namespace mlir;
 
+/****** The following is Vector dialect convert to NPU dialect******/
 struct VectorTransferWriteToNPULowering
     : public OpConversionPattern<vector::TransferWriteOp> {
 
@@ -32,14 +36,24 @@ struct VectorTransferWriteToNPULowering
   LogicalResult matchAndRewrite(vector::TransferWriteOp writeOp,
                                 OpAdaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const final {
+    ICT_DEBUG("VectorTransferWriteToNPULowering: process op: \n");
+    writeOp.dump();
     if(!llvm::isa<MemRefType>(writeOp.getSource().getType())) {
       ICT_ERROR("VectorTransferWriteToNPULowering: source type is not a memref type");
       exit(-1);
     }
     
+    // get adaptor.getSource()'s addrspace.
+    auto sourcePtrType = llvm::dyn_cast<LLVM::LLVMPointerType>(adaptor.getSource().getType());
+    CHECK_NULLPTR(sourcePtrType);
+    unsigned srcPtrAddrspace = sourcePtrType.getAddressSpace();
+    llvm::errs() << "VectorTransferWriteToNPULowering: "
+                    "sourcePtrType->getAddressSpace(): "
+                 << srcPtrAddrspace << "\n";
+
     // Create gep instruction.
     LLVM::GEPOp gepOp = rewriter.create<mlir::LLVM::GEPOp>(
-        writeOp.getLoc(), mlir::LLVM::LLVMPointerType::get(writeOp.getContext(), 1),
+        writeOp.getLoc(), mlir::LLVM::LLVMPointerType::get(writeOp.getContext(), srcPtrAddrspace),
         writeOp.getSource().getType().getElementType(), adaptor.getSource(),
         adaptor.getIndices());
 
@@ -54,8 +68,22 @@ struct VectorTransferWriteToNPULowering
     }
     auto numElements = vecValue.getType().getShape()[0];
 
-    rewriter.replaceOpWithNewOp<mlir::npu::MovUBToOutOp>(
-        writeOp, gepOp, writeOp.getVector(), numElements);
+    if (srcPtrAddrspace == 1) {
+      // If the source pointer's addrspace is 1, we should use npu.mov_ub_to_out
+      // to move the data from UB to global memory.
+      rewriter.replaceOpWithNewOp<mlir::npu::MovUBToOutOp>(
+          writeOp, gepOp, vecValue, numElements);
+    } else if (srcPtrAddrspace == 6) {
+      // If the source pointer's addrspace is 6, we should use
+      // npu.mov_ub_to_ub_write to move the data from UB(vector) to UB(ptr)
+      // write.
+      rewriter.replaceOpWithNewOp<mlir::npu::MovUBToUBWriteOp>(
+          writeOp, gepOp, vecValue, numElements);
+    } else {
+      ICT_ERROR("VectorTransferWriteToNPULowering: "
+                "sourcePtrType->getAddressSpace() is not 1 or 6\n");
+      exit(-1);
+    }
     return success();
   }
 };
@@ -107,39 +135,25 @@ struct VectorTransferReadToNPULowering
   LogicalResult matchAndRewrite(vector::TransferReadOp readOp,
                                 OpAdaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const final {
+    ICT_DEBUG("VectorTransferReadToNPULowering: process op: \n");
+    readOp.dump();
     if(!llvm::isa<MemRefType>(readOp.getSource().getType()))
       return failure();
     
-    /// readOp's offset is related with outmost scf.for's loop induction variable?
-    /// If not, we can't vectorize the readOp.
-    // get the outmost scf.for's loop induction variable.
-
-    // Find all users() and user chains in the outermost scf.for InductionVar to
-    // see if there is an offset for this readOp.
-    scf::ForOp outMostForOp = getOutMostScfForOpOfOp(readOp);
-    CHECK_NULLPTR(outMostForOp);
-    auto outMostInductionVar = outMostForOp.getInductionVar();
-
-    // get readOp's offset. show codes:
-    auto offsets = readOp.getIndices();
-    if(offsets.size() != 1) {
-      ICT_ERROR("VectorTransferReadToNPULowering: offsets size is not 1\n");
-      exit(-1);
-    }
-    auto offset = offsets[0];
-    llvm::errs() << "VectorTransferReadToNPULowering: offset: \n";
-    offset.dump();
-    llvm::errs() << "VectorTransferReadToNPULowering: offset: end\n";
-
-    // Recursively search all users() and user chains of readOp to see if there
-    // is inductionVar of outMostForOp.
-    bool readOpIsRelated = opARelatedWithValueB(readOp, outMostInductionVar);
+    // get adaptor.getSource()'s addrspace.
+    auto sourcePtrType =
+        llvm::dyn_cast<LLVM::LLVMPointerType>(adaptor.getSource().getType());
+    CHECK_NULLPTR(sourcePtrType);
+    unsigned srcPtrAddrspace = sourcePtrType.getAddressSpace();
+    llvm::errs() << "VectorTransferReadToNPULowering: "
+                    "sourcePtrType->getAddressSpace(): "
+                 << srcPtrAddrspace << "\n";
 
     
     // translate the readOp to npu.mov_out_to_ub
     // Create gep instruction.
     LLVM::GEPOp gepOp = rewriter.create<mlir::LLVM::GEPOp>(
-        readOp.getLoc(), mlir::LLVM::LLVMPointerType::get(readOp.getContext(), 1),
+        readOp.getLoc(), mlir::LLVM::LLVMPointerType::get(readOp.getContext(), srcPtrAddrspace),
         readOp.getSource().getType().getElementType(), adaptor.getSource(),
         adaptor.getIndices());
 
@@ -156,36 +170,84 @@ struct VectorTransferReadToNPULowering
     auto numElements = vecValue.getType().getShape()[0];
 
     OpBuilder builder(readOp);
+
+    /// readOp's offset is related with outmost scf.for's loop induction
+    /// variable? If not(i.e. the `threads` in a vector need the same value), we
+    /// can't vectorize the readOp.
+    // get the outmost scf.for's loop induction variable.
+    // Find all users() and user chains in the outermost scf.for InductionVar to
+    // see if there is an offset for this readOp.
+    scf::ForOp outMostForOp = getOutMostScfForOpOfOp(readOp);
+    CHECK_NULLPTR(outMostForOp);
+    auto outMostInductionVar = outMostForOp.getInductionVar();
+
+    // Recursively search all users() and user chains of readOp to see if there
+    // is inductionVar of outMostForOp.
+    bool readOpIsRelated = opARelatedWithValueB(readOp, outMostInductionVar);
+
     // If the readOp should not be vectorized, i.e. the offset is not related
-    // with thread_id, we should use the same value.
+    // with thread_id(the `threads` in a vector access the same value), we
+    // should use the same value. 
     // For this case, we translate the vectorized readOp to:
-    //  1. npu.mov_out_to_ub
+    //  1. npu.mov_out_to_ub or npu.mov_ub_to_ub_read
     //  2. load float from ub
     //  3. npu.movevf32
     // Create npu.mov_out_to_ub
-    npu::MovOutToUBOp movOutToUBOp = builder.create<mlir::npu::MovOutToUBOp>(
-        readOp.getLoc(), vecValue.getType(), gepOp, numElements);
+    npu::MovOutToUBOp movOutToUBOp;
+    npu::MovUBToUBReadOp movUBToUBReadOp;
+    if(srcPtrAddrspace == 1) {
+      movOutToUBOp = builder.create<mlir::npu::MovOutToUBOp>(
+          readOp.getLoc(), vecValue.getType(), gepOp, numElements);
+    } else if(srcPtrAddrspace == 6) {
+      movUBToUBReadOp = builder.create<mlir::npu::MovUBToUBReadOp>(
+          readOp.getLoc(), vecValue.getType(), gepOp, numElements);
+    } else {
+      ICT_ERROR("VectorTransferReadToNPULowering: sourcePtrType->getAddressSpace() is not 1 or 6\n");
+      exit(-1);
+    }
+    
 
     if(!readOpIsRelated) {
       ICT_DEBUG("VectorTransferReadToNPULowering: readOp is not "
                 "related with outMostInductionVar\n");
       // add `load` float from ub and `npu.movevf32`
       // 1. load float from ub
-      npu::LoadF32Op loadF32Op = builder.create<mlir::npu::LoadF32Op>(
-          readOp.getLoc(), vecValue.getType().getElementType(),
-          movOutToUBOp.getRes());
+      npu::LoadF32Op loadF32Op;
+      if(srcPtrAddrspace == 1) {
+        loadF32Op = builder.create<mlir::npu::LoadF32Op>(
+            readOp.getLoc(), vecValue.getType().getElementType(),
+            movOutToUBOp.getRes());
+      } else if(srcPtrAddrspace == 6) {
+        loadF32Op = builder.create<mlir::npu::LoadF32Op>(
+            readOp.getLoc(), vecValue.getType().getElementType(),
+            movUBToUBReadOp.getRes());
+      } else {
+        ICT_ERROR("VectorTransferReadToNPULowering: "
+                  "sourcePtrType->getAddressSpace() is not 1 or 6\n");
+        exit(-1);
+      }
       // 2. npu.movevf32
       npu::MOVEVF32Op moveVF32Op = builder.create<mlir::npu::MOVEVF32Op>(
           readOp.getLoc(), vecValue.getType(), loadF32Op.getRes(),
           rewriter.getI32IntegerAttr(numElements));
       rewriter.replaceOp(readOp, moveVF32Op);
     } else {
-      rewriter.replaceOp(readOp, movOutToUBOp);
+      if(srcPtrAddrspace == 1) {
+        rewriter.replaceOp(readOp, movOutToUBOp);
+      } else if(srcPtrAddrspace == 6) {
+        rewriter.replaceOp(readOp, movUBToUBReadOp);
+      } else {
+        ICT_ERROR("VectorTransferReadToNPULowering: "
+                  "sourcePtrType->getAddressSpace() is not 1 or 6\n");
+        exit(-1);
+      }
+      // rewriter.replaceOp(readOp, movOutToUBOp);
     }
     return success();
   }
 };
 
+/****** The following is MemRef dialect convert to NPU dialect******/
 struct MemRefAtomicRMWToNPULowering
     : public OpConversionPattern<memref::AtomicRMWOp> {
   using OpConversionPattern<memref::AtomicRMWOp>::OpConversionPattern;
@@ -251,6 +313,60 @@ struct MemRefAtomicRMWToNPULowering
   }
 };
 
+struct MemRefAllocaToNPULowering : public OpConversionPattern<memref::AllocaOp> {
+  using OpConversionPattern<memref::AllocaOp>::OpConversionPattern;
+  MemRefAllocaToNPULowering(const LLVMTypeConverter &typeConverter, MLIRContext *ctx)
+    : OpConversionPattern<memref::AllocaOp>(typeConverter, ctx) {}
+
+  LogicalResult
+  matchAndRewrite(memref::AllocaOp allocaOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    ICT_DEBUG("MemRefAllocaToNPULowering: process op: \n");
+    allocaOp.dump();
+    // check addrspace, if is not 5, ICT_ERROR.
+    MemRefType memrefType = allocaOp.getType();
+    CHECK_NULLPTR(memrefType);
+    if(memrefType.getMemorySpaceAsInt() != 5) {
+      ICT_ERROR("MemRefAllocaToNPULowering: memory space is not 5\n");
+      exit(-1);
+    } else {
+      ICT_DEBUG("MemRefAllocaToNPULowering: memory space is 5\n");
+    }
+    
+    // create npu.alloca
+    // // create memrefType
+    // // Note: now, the layout of memrefType is empty.
+    // auto npuMemRefType = MemRefType::get(memrefType.getShape(), memrefType.getElementType(), {}, 6);
+    // // auto newAllocaOp = rewriter.replaceOpWithNewOp<mlir::npu::AllocaOp>(allocaOp, npuMemRefType);
+    // auto newAllocaOp = rewriter.replaceOpWithNewOp<mlir::npu::AllocaOp>(allocaOp, npuMemRefType);
+
+    // create llvm ptr: with addrspace 6.
+    auto llvmPtrType = LLVM::LLVMPointerType::get(allocaOp.getContext(), 6);
+    auto newAllocaOp = rewriter.replaceOpWithNewOp<npu::AllocaOp>(
+        allocaOp, llvmPtrType,
+        rewriter.getI32IntegerAttr(memrefType.getNumElements()));
+
+    CHECK_NULLPTR(newAllocaOp);
+
+    llvm::errs() << "MemRefAllocaToNPULowering: newAllocaOp: \n";
+    newAllocaOp.dump();
+
+    llvm::errs() << "MemRefAllocaToNPULowering: old allocaOp: \n";
+    allocaOp.dump();
+
+    // print the allocaOp's module.
+    auto module = allocaOp->getParentOfType<ModuleOp>();
+    CHECK_NULLPTR(module);
+    llvm::errs() << "MemRefAllocaToNPULowering: module: \n";
+    module.dump();
+    llvm::errs() << "MemRefAllocaToNPULowering: module: end\n";
+
+    return success();
+  }
+};
+    
+
+// TODO: Mov `vectorBroadcastToNPULowering` to above Vector dialect segment.
 struct vectorBroadcastToNPULowering
     : public OpConversionPattern<vector::BroadcastOp> {
   using OpConversionPattern<vector::BroadcastOp>::OpConversionPattern;
@@ -366,7 +482,8 @@ struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
 // convert MemRef type to llvm.ptr with addrspace 1.
 void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                                         MLIRContext &ctx, const LLVMTypeConverter &typeConverter) {
-  patterns.add<VectorTransferReadToNPULowering,
+  patterns.add<MemRefAllocaToNPULowering,
+               VectorTransferReadToNPULowering,
                VectorTransferWriteToNPULowering,
                vectorBroadcastToNPULowering,
                ArithAddFToNPULowering, 

@@ -2484,6 +2484,19 @@ struct WrapAndReplaceBarrierPass
         if(terminator == &op) {
           break;
         }
+
+        // AllocOp of shared memory
+        if (auto alloc = dyn_cast<memref::AllocaOp>(&op)) {
+          unsigned memorySpace = alloc.getType().getMemorySpaceAsInt();
+          if (memorySpace == 5) {
+            auto ip = builder.saveInsertionPoint();
+            builder.setInsertionPoint(scfParallelOp);
+            builder.clone(op, mapping);
+            builder.restoreInsertionPoint(ip);
+            continue;
+          }
+        }
+
         builder.clone(op, mapping);
       }
       // delete original operations.

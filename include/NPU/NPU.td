@@ -149,6 +149,46 @@ def NPU_MOVEVF32Op : NPU_Op<"movev_f32", [Pure]> {
   let results = (outs AnyVector:$res);
 }
 
+def AllocaOp : NPU_Op<"alloca", [MemoryEffects<[MemAlloc]>]> {
+  let summary = "Allocate memory on ub";
+  let description = [{
+    The `alloca` operation allocates memory on ub.
+  }];
+
+  let arguments = (ins I32Attr:$numElems);
+  let results = (outs Res<LLVM_AnyPointer, "", [MemAlloc<AutomaticAllocationScopeResource>]>:$addrPtr);
+}
+
+// The reason why there are 2 types `mov_ub_to_ub`, is that at the beginning, 
+// the ub variable in NPU dialect is in the form of vector, after introducing
+// shared memory, the ub has another form: pointer, so design 2 `move_ub_to_ub`
+// to move data between these 2 forms ub.
+def MovUBToUBReadOp : NPU_Op<"mov_ub_to_ub_read", [MemoryEffects<[MemRead]>]> {
+  let summary = "Move/Read data from ub(ptr) to ub(vector)";
+  let description = [{
+    The `npu.mov_ub_to_ub_read` op represents moving data from ub memory to ub vector.
+  }];
+
+  let arguments = (ins 
+    Arg<LLVM_AnyPointer, "the ub address to move data from", [MemRead]>:$srcAddr, 
+    I32Attr:$numElems
+  );
+  let results = (outs AnyVector:$res);
+}
+
+def MovUBToUBWriteOp : NPU_Op<"mov_ub_to_ub_write", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Move/Write data from ub(vector) to ub(ptr)";
+  let description = [{
+    The `npu.mov_ub_to_ub_write` op represents moving data from ub vector to ub memory.
+  }];
+
+  let arguments = (ins 
+    Arg<LLVM_AnyPointer, "the ub address to move data to", [MemWrite]>:$dstAddr,
+    AnyVector:$valueToStore,
+    I32Attr:$numElems
+  );
+}
+
 
 def MovOutToUBOp : NPU_Op<"mov_out_to_ub", [MemoryEffects<[MemRead]>]> {
   let summary = "Move data from main memory to UB";

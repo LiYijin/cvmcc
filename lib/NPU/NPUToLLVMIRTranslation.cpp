@@ -359,6 +359,20 @@ public:
   void translateNPULoadF32Op(mlir::npu::LoadF32Op loadF32Op,
                              llvm::IRBuilderBase &builder,
                              LLVM::ModuleTranslation &moduleTranslation) const;
+  void translateAllocaOp(mlir::npu::AllocaOp allocaOp,
+                         llvm::IRBuilderBase &builder,
+                         LLVM::ModuleTranslation &moduleTranslation) const;
+  void
+  translateMovUBToUBReadOp(mlir::npu::MovUBToUBReadOp movUBToUBReadOp,
+                           llvm::IRBuilderBase &builder,
+                           LLVM::ModuleTranslation &moduleTranslation) const;
+  void
+  translateMovUBToUBWriteOp(mlir::npu::MovUBToUBWriteOp movUBToUBWriteOp,
+                            llvm::IRBuilderBase &builder,
+                            LLVM::ModuleTranslation &moduleTranslation) const;
+
+  llvm::PHINode *replaceVectorPHINodeWithPtrPHINode(llvm::PHINode *oldPHINode,
+                                                    llvm::Type *ptrType) const;
 
   /// Translates the given operation to LLVM IR using the provided IR
   /// builder and saving the state in `moduleTranslation`.
@@ -437,19 +451,66 @@ public:
     if (mlir::npu::AtomicAddF32Op atomicAddF32Op =
             dyn_cast<mlir::npu::AtomicAddF32Op>(opInst)) {
       ICT_DEBUG("Found AtomicAddF32Op\n");
+      atomicAddF32Op.dump();
       translateAtomicAddF32Op(atomicAddF32Op, builder, moduleTranslation);
       return success();
     }
     if (mlir::npu::LoadF32Op loadF32Op =
             dyn_cast<mlir::npu::LoadF32Op>(opInst)) {
       ICT_DEBUG("Found LoadF32Op\n");
+      loadF32Op.dump();
       translateNPULoadF32Op(loadF32Op, builder, moduleTranslation);
+      return success();
+    }
+    if (mlir::npu::AllocaOp allocaOp =
+            dyn_cast<mlir::npu::AllocaOp>(opInst)) {
+      ICT_DEBUG("Found AllocaOp\n");
+      allocaOp.dump();
+      translateAllocaOp(allocaOp, builder, moduleTranslation);
+      return success();
+    }
+    if (mlir::npu::MovUBToUBReadOp movUBToUBReadOp =
+            dyn_cast<mlir::npu::MovUBToUBReadOp>(opInst)) {
+      ICT_DEBUG("Found MovUBToUBReadOp\n");
+      movUBToUBReadOp.dump();
+      translateMovUBToUBReadOp(movUBToUBReadOp, builder, moduleTranslation);
+      return success();
+    }
+    if (mlir::npu::MovUBToUBWriteOp movUBToUBWriteOp =
+            dyn_cast<mlir::npu::MovUBToUBWriteOp>(opInst)) {
+      ICT_DEBUG("Found MovUBToUBWriteOp\n");
+      movUBToUBWriteOp.dump();
+      translateMovUBToUBWriteOp(movUBToUBWriteOp, builder, moduleTranslation);
       return success();
     }
 
     return failure();
   }
 };
+
+// npu.alloca -> llvm.hivm.GET.ADDR
+void NPUDialectLLVMIRTranslationInterface::translateAllocaOp(
+    mlir::npu::AllocaOp allocaOp, llvm::IRBuilderBase &builder,
+    LLVM::ModuleTranslation &moduleTranslation) const {
+  llvm::Module *module = builder.GetInsertBlock()->getModule();
+
+  // Get addrspace
+  unsigned addrspace = allocaOp.getAddrPtr().getType().getAddressSpace();
+
+  // Get pointer type
+  LLVMContext &context = module->getContext();
+  llvm::Type *ubPtrType = llvm::PointerType::get(context, addrspace);
+  CHECK_NULLPTR(ubPtrType);
+
+  // Get number of elements
+  unsigned sharedMemNumElements = allocaOp.getNumElems();
+  ICT_DEBUG("translateAllocaOp(): sharedMemNumElements: " << sharedMemNumElements << "\n");
+
+  llvm::CallInst *Get_ADDRInst =
+      createGetAddrInstCall(builder, module, ubPtrType, sharedMemNumElements);
+  CHECK_NULLPTR(Get_ADDRInst);
+  moduleTranslation.mapValue(allocaOp.getAddrPtr()) = Get_ADDRInst;
+}
 
 // NOTE: I don't know if a vadd directive is needed here: before mov.ub.to.out.
 // But now, it runs OK that there is no vadd directive.
@@ -514,36 +575,24 @@ void NPUDialectLLVMIRTranslationInterface::translateAtomicAddF32Op(
       ICT_ERROR("oldMapedSrc not found in moduleTranslation's map\n");
       exit(-1);
     }
-    // if src's type is block argument, create a pointer type PHI node.
-    // Create new PHINode.
-    llvm::Type *floatPtrType = llvm::PointerType::get(builder.getFloatTy(), 6);
-    llvm::PHINode *oldMapedSrcInst = dyn_cast<llvm::PHINode>(oldMapedSrc);
-    CHECK_NULLPTR(oldMapedSrcInst);
-    llvm::PHINode *newMapedSrcPhi = llvm::PHINode::Create(
-        floatPtrType, oldMapedSrcInst->getNumIncomingValues());
-    newMapedSrcPhi->insertAfter(oldMapedSrcInst);
-
-    // 然后：1.replace掉所有srcAddr的use；2.改掉moduleTranslation
-    // map中src的map值；加到我的map中
-    // oldMapedSrc->replaceAllUsesWith(newMapedSrcPhi);
-    if (!(oldMapedSrc->users().empty())) {
-      ICT_ERROR("oldMapedSrc's users is not empty!\n");
+    if (isa<llvm::PointerType>(oldMapedSrc->getType()) &&
+        oldMapedSrc->getType()->getPointerAddressSpace() == 6) {
+      ICT_DEBUG("oldMapedSrc's address space is 6, use the origin mapped value.\n");
+      srcAddr = oldMapedSrc;
+    } else {
+      // oldMapedSrc is not pointer type, or its address space is not 6.
+      // if src's type is block argument, create a pointer type PHI node.
+      // Create new PHINode.
+      llvm::Type *floatPtrType = llvm::PointerType::get(builder.getFloatTy(), 6);
+      llvm::PHINode *oldMapedSrcInst = dyn_cast<llvm::PHINode>(oldMapedSrc);
+      CHECK_NULLPTR(oldMapedSrcInst);
+      llvm::PHINode *newMapedSrcPhi =
+          replaceVectorPHINodeWithPtrPHINode(oldMapedSrcInst, floatPtrType);
+      mlirValueToLLVMValueMap[src] = newMapedSrcPhi;
+      moduleTranslation.mapValueAgain(src) = newMapedSrcPhi;
+      srcAddr = newMapedSrcPhi;
     }
-    oldMapedSrcInst->eraseFromParent();
 
-    // Note: We'd better replace moduleTranslation's `valueMapping`, but we
-    // can't: moduleTranslation's `valueMapping` is private, and through api, we
-    // can't map a value that is already mapped.
-
-    // But in fact, even if we can't modify `valueMapping`, it's not a big
-    // problem, because the variables we need to modify are all variables we
-    // will use ourselves, and when we search the value we used, the priority of
-    // the map we defined is higher than `valueMapping`. The priority is high,
-    // so in theory as long as it maps its own map, it is enough.
-    moduleTranslation.mapValue(src, newMapedSrcPhi);
-    mlirValueToLLVMValueMap[src] = newMapedSrcPhi;
-    moduleTranslation.mapValue(src) = newMapedSrcPhi;
-    srcAddr = newMapedSrcPhi;
   } else {
     srcAddr = mlirValueToLLVMValueMap[src];
   }
@@ -925,6 +974,130 @@ void NPUDialectLLVMIRTranslationInterface::translateBinaryF32Op(
   VBinaryArgs.push_back(rhsValue);
   VBinaryArgs.push_back(VBinaryConfigValue);
   builder.CreateCall(VBinary_f32Func, VBinaryArgs);
+}
+
+void NPUDialectLLVMIRTranslationInterface::translateMovUBToUBReadOp(
+    mlir::npu::MovUBToUBReadOp movUBToUBReadOp, llvm::IRBuilderBase &builder,
+    LLVM::ModuleTranslation &moduleTranslation) const {
+  llvm::Module *module = builder.GetInsertBlock()->getModule();
+  llvm::Function *MOV_UB_TO_UBFunc = llvm::Intrinsic::getDeclaration(
+      module, llvm::Intrinsic::hivm_MOV_UB_TO_UB, {});
+  ICT_DEBUG("translateMovUBToUBReadOp(): MOV_UB_TO_UB intrinsic create over\n");
+
+  /// Get i8src: addrspace 6
+  // Get llvm ptr corresponding to the dialect's src address
+  llvm::Value *i8src = moduleTranslation.lookupValue(movUBToUBReadOp.getSrcAddr());
+  CHECK_NULLPTR(i8src);
+  if (i8src->getType()->getPointerAddressSpace() != 6) {
+    ICT_DEBUG("translateMovUBToUBReadOp(): "
+              "i8src->getType()->getPointerAddressSpace() != 6\n");
+    exit(-1);
+  }
+
+  // Get i8dst: addrspace 6
+  LLVMContext &context = module->getContext();
+  llvm::Type *ubDstPtrType = llvm::PointerType::get(context, 6);
+  CHECK_NULLPTR(ubDstPtrType);
+  unsigned numElements = movUBToUBReadOp.getNumElems();
+  checkNumElements(numElements);
+  llvm::CallInst *Get_ADDRInst =
+      createGetAddrInstCall(builder, module, ubDstPtrType, numElements);
+  CHECK_NULLPTR(Get_ADDRInst);
+
+  llvm::Value *i8dst = Get_ADDRInst;
+  mlirValueToLLVMValueMap[movUBToUBReadOp.getRes()] = i8dst;
+  moduleTranslation.mapValue(movUBToUBReadOp.getRes()) = i8dst;
+
+  /// Get config
+  int64_t config = GetMovConfig();
+  ConstantInt *configValue = ConstantInt::get(builder.getInt64Ty(), config);
+
+  /// Create MOV_UB_TO_UB intrinsic call.
+  MOV_UB_TO_UBFunc->setDoesNotThrow();
+  SmallVector<llvm::Value *, 3> MOV_UB_TO_UBArgs;
+  MOV_UB_TO_UBArgs.push_back(i8dst);
+  MOV_UB_TO_UBArgs.push_back(i8src);
+  MOV_UB_TO_UBArgs.push_back(configValue);
+  builder.CreateCall(MOV_UB_TO_UBFunc, MOV_UB_TO_UBArgs);
+}
+
+void NPUDialectLLVMIRTranslationInterface::translateMovUBToUBWriteOp(
+    mlir::npu::MovUBToUBWriteOp movUBToUBWriteOp, llvm::IRBuilderBase &builder,
+    LLVM::ModuleTranslation &moduleTranslation) const {
+  llvm::Module *module = builder.GetInsertBlock()->getModule();
+  llvm::Function *MOV_UB_TO_UBFunc = llvm::Intrinsic::getDeclaration(
+      module, llvm::Intrinsic::hivm_MOV_UB_TO_UB, {});
+  ICT_DEBUG("translateMovUBToUBWriteOp(): MOV_UB_TO_UB intrinsic create over\n");
+
+  /// Get i8dst: addrspace 6
+  // Get llvm ptr corresponding to the dialect's src address
+  llvm::Value *i8dst = moduleTranslation.lookupValue(movUBToUBWriteOp.getDstAddr());
+  CHECK_NULLPTR(i8dst);
+  if (i8dst->getType()->getPointerAddressSpace() != 6) {
+    ICT_ERROR("translateMovUBToUBWriteOp(): "
+              "i8dst->getType()->getPointerAddressSpace() != 6\n");
+    exit(-1);
+  }
+  /// Get i8src: addrspace 6
+  mlir::Value src = movUBToUBWriteOp.getValueToStore();
+  // Here can also find in moduleTranslation's map.
+  if(moduleTranslation.lookupValue(src) == nullptr) {
+    ICT_ERROR("translateMovUBToUBWriteOp(): src not found in moduleTranslation's map\n");
+    exit(-1);
+  }
+  llvm::Value *i8src = nullptr;
+  llvm::Value *oldSrc = moduleTranslation.lookupValue(src);
+  CHECK_NULLPTR(oldSrc);
+
+  if (isa<llvm::PointerType>(oldSrc->getType()) &&
+      oldSrc->getType()->getPointerAddressSpace() == 6) {
+    i8src = oldSrc;
+  } else {
+    // oldSrc is not pointer type, or its address space is not 6.
+    // if src's type is block argument, create a pointer type PHI node.
+    // Create new PHINode.
+    llvm::Type *floatPtrType = llvm::PointerType::get(builder.getFloatTy(), 6);
+    llvm::PHINode *oldSrcPhiInst = dyn_cast<llvm::PHINode>(oldSrc);
+    CHECK_NULLPTR(oldSrcPhiInst);
+
+    llvm::PHINode *newSrcPhi =
+        replaceVectorPHINodeWithPtrPHINode(oldSrcPhiInst, floatPtrType);
+    mlirValueToLLVMValueMap[src] = newSrcPhi;
+    moduleTranslation.mapValueAgain(src) = newSrcPhi;
+    i8src = newSrcPhi;
+  }
+
+  /// Get config
+  int64_t config = GetMovConfig();
+  ConstantInt *configValue = ConstantInt::get(builder.getInt64Ty(), config);
+
+  /// Create MOV_UB_TO_UB intrinsic call.
+  MOV_UB_TO_UBFunc->setDoesNotThrow();
+  SmallVector<llvm::Value *, 3> MOV_UB_TO_UBArgs;
+  MOV_UB_TO_UBArgs.push_back(i8dst);
+  MOV_UB_TO_UBArgs.push_back(i8src);
+  MOV_UB_TO_UBArgs.push_back(configValue);
+  builder.CreateCall(MOV_UB_TO_UBFunc, MOV_UB_TO_UBArgs);
+}
+
+llvm::PHINode *
+NPUDialectLLVMIRTranslationInterface::replaceVectorPHINodeWithPtrPHINode(
+    llvm::PHINode *oldPHINode, llvm::Type *ptrType) const {
+  /// Create new PHINode.
+  llvm::PHINode *newPHINode =
+      llvm::PHINode::Create(ptrType, oldPHINode->getNumIncomingValues());
+  CHECK_NULLPTR(newPHINode);
+  newPHINode->insertAfter(oldPHINode);
+  /// Replace and erase.
+  // Check if there is user of oldSrc, if so, replace all oldSrc's use with
+  // newPHINode. But it should has no uses of it. Because: before I process the
+  // block argument(PHINode), there should be no use of PHINode.
+  if (!(oldPHINode->users().empty())) {
+    ICT_ERROR("translateMovUBToUBWriteOp(): oldSrc's users is not empty!\n");
+    exit(-1);
+  }
+  oldPHINode->eraseFromParent();
+  return newPHINode;
 }
 
 void NPUDialectLLVMIRTranslationInterface::translateMovOutToUBOp(
