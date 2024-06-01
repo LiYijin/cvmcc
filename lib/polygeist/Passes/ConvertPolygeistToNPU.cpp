@@ -532,7 +532,7 @@ Operation *ConvertPolygeistToNPUPass::vectorFuncCallOp(func::CallOp funcCallOp) 
       ///   call @__nv_fmaxf()
       /// =>
       ///   fcmp() + select()
-      // This is implemented in populateNVFmaxFToLLVMConversionPatterns().
+      // This is implemented in populateNVLibCallToLLVMConversionPatterns().
 
     } else {
       // Not in a reduction pattern, vectorize the __nv_fmaxf.
@@ -986,7 +986,7 @@ void ConvertPolygeistToNPUPass::convertModule(ModuleOp m) {
       }
     });
 
-    populateNVFmaxFToLLVMConversionPatterns(converter, patterns);
+    populateNVLibCallToLLVMConversionPatterns(converter, patterns);
     populateCStyleMemRefLoweringPatterns(patterns, gpuFuncConverter);
     populateGPUFuncToLLVMPatterns(patterns, gpuFuncConverter, "cuda");
     cf::populateControlFlowToLLVMConversionPatterns(gpuFuncConverter, patterns);

@@ -477,7 +477,7 @@ struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
     auto operandValue = unaryOp.getOperand();
     auto operandType = operandValue.getType();
     auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
-    if (!operandVecType) return success();
+    if (!operandVecType) return failure();
 
     if (operandVecType.getShape().size() != 1) {
       ICT_ERROR("ArithUnaryOpToNPULowering: vector shape size is not 1\n");

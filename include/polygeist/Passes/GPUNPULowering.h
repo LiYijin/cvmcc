@@ -21,7 +21,7 @@ void populateGPUFuncToLLVMPatterns(RewritePatternSet &patterns, LLVMTypeConverte
                                     std::string gpuTarget);
 
 
-void populateNVFmaxFToLLVMConversionPatterns(LLVMTypeConverter &typeConverter,
+void populateNVLibCallToLLVMConversionPatterns(LLVMTypeConverter &typeConverter,
                                              RewritePatternSet &patterns);
 
 } // namespace mlir

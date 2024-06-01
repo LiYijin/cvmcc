@@ -166,30 +166,53 @@ public:
 // dst operation: 
 //    i = fcmp ogt float b, c
 //    a = select i, b, c
-struct myNVFmaxFOpLowering : public ConvertOpToLLVMPattern<func::CallOp> {
+struct myNVLibCallOpLowering : public ConvertOpToLLVMPattern<func::CallOp> {
   using ConvertOpToLLVMPattern<func::CallOp>::ConvertOpToLLVMPattern;
 
   LogicalResult 
   matchAndRewrite(func::CallOp callOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if(callOp.getCallee() != "__nv_fmaxf") {
-      // In theory, there should be only call to __nv_fmaxf in the function.
-      ICT_ERROR("myNVFmaxFOpLowering::matchAndRewrite() failed to match the "
-                "__nv_fmaxfOp");
-      exit(-1);
-      // return success();
-    }
-    Location loc = callOp.getLoc();
+    // In now cases, there should be only call to __nv_fmaxf, __nv_rsqrtf in the function.
+    if(callOp.getCallee() == "__nv_fmaxf") {
+      
+      ICT_DEBUG(
+          "myNVLibCallOpLowering::matchAndRewrite() match the __nv_fmaxfOp");
+      Location loc = callOp.getLoc();
 
-    auto operands = adaptor.getOperands();
-    Value b = operands[0];
-    Value c = operands[1];
-    
-    Value i = rewriter.create<LLVM::FCmpOp>(loc, LLVM::FCmpPredicate::ogt, b, c);
-    Value result = rewriter.create<LLVM::SelectOp>(loc, i, b, c);
-    rewriter.replaceOp(callOp, result);
-    return success();
-  }
+      auto operands = adaptor.getOperands();
+      Value b = operands[0];
+      Value c = operands[1];
+      
+      Value i = rewriter.create<LLVM::FCmpOp>(loc, LLVM::FCmpPredicate::ogt, b, c);
+      Value result = rewriter.create<LLVM::SelectOp>(loc, i, b, c);
+      rewriter.replaceOp(callOp, result);
+      return success();
+    } else if(callOp.getCallee() == "__nv_rsqrtf") {
+      ICT_DEBUG(
+          "myNVLibCallOpLowering::matchAndRewrite() match the __nv_rsqrtfOp");
+      // Ascend scalar support sqrt operation, so we can lowering the
+      // __nv_rsqrtf to the following llvm intrinsics and instrucitons:
+      // a = __nv_rsqrtf(b)
+      //  ->
+      //    c = llvm.intr.sqrt(b)
+      //    a = fdiv(1.0, c)
+      //
+      Location loc = callOp.getLoc();
+      auto operands = adaptor.getOperands();
+      Value b = operands[0];
+      Value c = rewriter.create<LLVM::SqrtOp>(loc, b);
+      Value one = rewriter.create<LLVM::ConstantOp>(
+          loc, rewriter.getF32Type(), rewriter.getF32FloatAttr(1.0));
+      Value result = rewriter.create<LLVM::FDivOp>(loc, one, c);
+      rewriter.replaceOp(callOp, result);
+      return success();
+    } else {
+      ICT_ERROR("myNVLibCallOpLowering::matchAndRewrite() match the unknown "
+                "operation: __nv_fmaxf, __nv_rsqrtf, the callee is: ");
+      ICT_DEBUG(callOp.getCallee());
+      exit(-1);
+    }
+  } 
 };
 
 
@@ -203,7 +226,7 @@ void mlir::populateGPUFuncToLLVMPatterns(RewritePatternSet &patterns,
                       NVVM::NVVMDialect::getKernelFuncAttrName()));
 }
 
-void mlir::populateNVFmaxFToLLVMConversionPatterns(
+void mlir::populateNVLibCallToLLVMConversionPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns) {
-  patterns.add<myNVFmaxFOpLowering>(typeConverter);
+  patterns.add<myNVLibCallOpLowering>(typeConverter);
 }
