@@ -989,6 +989,23 @@ int main(int argc, char **argv) {
 
     /** Add my pass here.**/
     if(UseMyPass) {
+      // Get vectorizeSize from "POLYGEIST_VECTORIZE_SIZE" environment variable.
+      char *vectorizeSizeStr = std::getenv("POLYGEIST_VECTORIZE_SIZE");
+      if (vectorizeSizeStr == NULL) {
+        ICT_ERROR(
+            "driver.cc: Cannot get vectorizeSize from environment variable.");
+        exit(-1);
+      }
+      unsigned vectorizeSize = std::stoi(vectorizeSizeStr);
+      // The vectorizeSize should be 1 or multiple of 8.
+      if (vectorizeSize == 1 || (vectorizeSize > 0 && vectorizeSize % 8 == 0)) {
+        ICT_DEBUG("driver.cc: vectorizeSize = " << vectorizeSize << "\n");
+      } else {
+        ICT_ERROR("driver.cc: vectorizeSize = " << vectorizeSize
+                                                << " is invalid.\n");
+        exit(-1);
+      }
+
       mlir::PassManager mypm(&context);
       enablePrinting(mypm);
       // Note: because we do not need inline into host codes and outline, so we
@@ -1004,7 +1021,7 @@ int main(int argc, char **argv) {
       mypm.addPass(mlir::createSymbolDCEPass());
       mypm.addPass(mlir::createCSEPass());
 
-      mypm.addPass(mlir::polygeist::createConvertPolygeistToNPUPass());
+      mypm.addPass(mlir::polygeist::createConvertPolygeistToNPUPass(vectorizeSize));
 
       mypm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
@@ -1025,7 +1042,7 @@ int main(int argc, char **argv) {
 
       mlir::PassManager mypm2(&context);
       enablePrinting(mypm2);
-      mypm2.addPass(mlir::npu::createTranslateNPUToLLVMPass(NPUIRDumpFile));
+      mypm2.addPass(mlir::npu::createTranslateNPUToLLVMPass(NPUIRDumpFile, vectorizeSize));
 
       mypm2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));

@@ -168,6 +168,11 @@ def ConvertPolygeistToNPU : Pass<"convert-polygeist-to-npu", "mlir::ModuleOp"> {
     "gpu::GPUDialect",
     "cf::ControlFlowDialect"
   ];
+  let options = [
+    Option<"vectorizeSize", "vectorize-size", "unsigned",
+           /*vectorize size default=*/"1",
+           "The vectorize size, should be 1(scalar mode) or multiples of 8">
+  ];
 }
 
 def SCFBarrierRemovalContinuation : InterfacePass<"barrier-removal-continuation", "FunctionOpInterface"> {

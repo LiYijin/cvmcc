@@ -13,7 +13,10 @@ def TranslateNPUToLLVM : Pass<"translate-npu-to-llvm", "mlir::ModuleOp"> {
   ];
   let options = [
     Option<"npuIRDumpFile", "npuIRDumpFile", "std::string", 
-            /*default=*/"\"ascend-file.ll\"", "dump NPU IR to this file">
+            /*default=*/"\"ascend-file.ll\"", "dump NPU IR to this file">,
+    Option<"vectorizeSize", "vectorize-size", "unsigned",
+           /*vectorize size default=1*/"1",
+           "The vectorize size, 1 or multiples of 8">
   ];
 }
 

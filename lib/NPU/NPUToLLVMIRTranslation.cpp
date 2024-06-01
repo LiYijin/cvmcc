@@ -18,12 +18,16 @@ using namespace mlir;
 using namespace mlir::LLVM;
 using namespace llvm;
 
-// BURST_LEN * 32(bytes) / sizeof(float) = 8 is element_once, i.e. copy 8
-// elements once.
-// BURST_LEN * 8 = VECTOR_SIZE
-#define BURST_LEN 1
-
 namespace TranslateNPUToLLVMSpace{
+  // nameSpaceBurstLen * 8 = vectorizeSize
+  // For example, if nameSpaceBurstLen = 1, then
+  // nameSpaceBurstLen * 32(bytes) / sizeof(float) = 8 is element_once, 
+  // i.e. copy 8 elements once.
+  // nameSpaceBurstLen is 1 by default. In fact, the vectorizeSize = 1 by 
+  // default, i.e. in scalar mode, the reson why we set nameSpaceBurstLen = 1 
+  // when vectorizeSize = 1 has been explained in TranslateNPUToLLVMPass::
+  // TranslateNPUToLLVMPass().
+  unsigned nameSpaceBurstLen = 1;
   unsigned ub_var_id = 0;
   unsigned namespaceNumElements = 0;
   llvm::DenseMap<mlir::Value, llvm::Value *> mlirValueToLLVMValueMap;
@@ -142,7 +146,7 @@ namespace TranslateNPUToLLVMSpace{
   // Compute config value by BurstNum, BurstLen, DstStride, SrcStride
   int64_t GetMovConfig() {
     uint16_t BurstNum = 1;
-    uint16_t BurstLen = BURST_LEN;
+    uint16_t BurstLen = nameSpaceBurstLen;
     uint16_t SrcStride = 0;
     uint16_t DstStride = 0;
     const uint32_t POS_NBURST = 4;
@@ -1008,7 +1012,7 @@ void NPUDialectLLVMIRTranslationInterface::translateBinaryF32Op(
       ConstantInt::get(builder.getInt64Ty(), VBinaryConfig);
 
   // Emit MoveMask instructions.
-  EmitMoveMask(builder, BURST_LEN * 8);
+  EmitMoveMask(builder, nameSpaceBurstLen * 8);
 
   /// Create VBinary intrinsic call.
   SmallVector<llvm::Value *, 4> VBinaryArgs;

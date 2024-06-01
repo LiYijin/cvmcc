@@ -86,11 +86,10 @@ using namespace mlir;
 using namespace polygeist;
 using namespace vector;
 
-#define VECTOR_SIZE 8
-
 namespace {
 struct ConvertPolygeistToNPUPass
     : public ConvertPolygeistToNPUBase<ConvertPolygeistToNPUPass> {
+  ConvertPolygeistToNPUPass(unsigned vectorizeSize) {this->vectorizeSize = vectorizeSize;}
   DenseMap<Value, Value> valueVectorMap;
   std::vector<Operation *> toEraseOps;
   void runOnOperation() override;
@@ -253,7 +252,7 @@ Operation *ConvertPolygeistToNPUPass::vectorizeMemrefLoad(memref::LoadOp loadOp)
     auto loc = loadOp.getLoc();
     auto memrefType = loadOp.getMemRefType();
     auto elementType = memrefType.getElementType();
-    auto vectorType = VectorType::get({VECTOR_SIZE}, elementType);
+    auto vectorType = VectorType::get({vectorizeSize}, elementType);
 
     // clone the loadop to newLoadOp.
     // Because after clone, the replace of old loadOp will be easier.
@@ -276,7 +275,7 @@ Operation *ConvertPolygeistToNPUPass::vectorizeMemrefLoad(memref::LoadOp loadOp)
   // Check if the memref type is already a vector type, if not, convert it.
   if (!elementType.isa<VectorType>()) {
     // Assuming single element vectorization for simplicity.
-    auto vectorType = VectorType::get({VECTOR_SIZE}, elementType);
+    auto vectorType = VectorType::get({vectorizeSize}, elementType);
     auto permutationMap = AffineMap::getMultiDimIdentityMap(
         loadOp.getIndices().size(), builder.getContext());
     auto newLoadOp = builder.create<vector::TransferReadOp>(
@@ -311,7 +310,7 @@ Operation *ConvertPolygeistToNPUPass::vectorizeMemrefStore(memref::StoreOp store
   // Check if the memref type is already a vector type, if not, convert it.
   if (!elementType.isa<VectorType>()) {
     // Assuming single element vectorization for simplicity.
-    // auto vectorType = VectorType::get({VECTOR_SIZE}, elementType);
+    // auto vectorType = VectorType::get({vectorizeSize}, elementType);
     auto permutationMap = AffineMap::getMultiDimIdentityMap(
         storeOp.getIndices().size(), builder.getContext());
     auto newStoreOp = builder.create<vector::TransferWriteOp>(
@@ -416,7 +415,7 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
           // set insert pointer to the gpuFuncOp's entry block.
           builder.setInsertionPointToStart(&gpuFuncOp.getBody().front());
           auto loc = operand.getLoc();
-          auto vectorType = VectorType::get({VECTOR_SIZE}, operand.getType());
+          auto vectorType = VectorType::get({vectorizeSize}, operand.getType());
           auto broadCastOp = builder.create<vector::BroadcastOp>(loc, vectorType, operand);
           valueVectorMap[operand] = broadCastOp->getResults()[0];
           broadCastOp.dump();
@@ -435,7 +434,7 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
       OpBuilder builder(definingOp);
       builder.setInsertionPointAfter(definingOp);
       auto loc = definingOp->getLoc();
-      auto vectorType = VectorType::get({VECTOR_SIZE}, operand.getType());
+      auto vectorType = VectorType::get({vectorizeSize}, operand.getType());
       auto broadCastOp = builder.create<vector::BroadcastOp>(loc, vectorType, operand);
       // insert to velueVectorMap.
       mapValuesToVectorizedValues(definingOp, broadCastOp);
@@ -461,7 +460,7 @@ Operation *ConvertPolygeistToNPUPass::vectorGeneralOp(Operation *op) {
   SmallVector<Type, 8> vectorTypes;
   for (Value result : op->getResults())
     vectorTypes.push_back(
-        VectorType::get({VECTOR_SIZE}, result.getType()));
+        VectorType::get({vectorizeSize}, result.getType()));
 
   SmallVector<Value, 8> vectorOperands;
   for (Value operand : op->getOperands()) {
@@ -513,7 +512,7 @@ Operation *ConvertPolygeistToNPUPass::vectorFuncCallOp(func::CallOp funcCallOp) 
     SmallVector<Type, 8> resultVectorTypes;
     for (Value result : funcCallOp.getResults()) {
       resultVectorTypes.push_back(
-          VectorType::get({VECTOR_SIZE}, result.getType()));
+          VectorType::get({vectorizeSize}, result.getType()));
     }
     // build math.tanh() op
     auto mathTanhOp =
@@ -553,7 +552,7 @@ Operation *ConvertPolygeistToNPUPass::vectorFuncCallOp(func::CallOp funcCallOp) 
       SmallVector<Type, 8> resultVectorTypes;
       for (Value result : funcCallOp.getResults()) {
         resultVectorTypes.push_back(
-            VectorType::get({VECTOR_SIZE}, result.getType()));
+            VectorType::get({vectorizeSize}, result.getType()));
       }
 
       // create builder.
@@ -675,7 +674,7 @@ void ConvertPolygeistToNPUPass::convertScfParallelToScfFor(
       // In a reduction pattern, step is 1.
       step = builder.create<arith::ConstantIndexOp>(loc, 1);
     } else {
-      step = builder.create<arith::ConstantIndexOp>(loc, VECTOR_SIZE);
+      step = builder.create<arith::ConstantIndexOp>(loc, vectorizeSize);
     }
     auto iv = ivs[0];
 
@@ -758,7 +757,7 @@ void ConvertPolygeistToNPUPass::wrapvectoriedBlockWithScfFor(gpu::GPUFuncOp gpuF
   auto loc = entryBlock->front().getLoc();
   Value lowerBound = builder.create<arith::ConstantIndexOp>(loc, 0);
   Value upperBound = builder.create<arith::ConstantIndexOp>(loc, blockDimX.value());
-  Value step = builder.create<arith::ConstantIndexOp>(loc, VECTOR_SIZE);
+  Value step = builder.create<arith::ConstantIndexOp>(loc, vectorizeSize);
   auto forOp = builder.create<scf::ForOp>(loc, lowerBound, upperBound, step);
   builder.clone(*terminator);
   builder.setInsertionPointToStart(forOp.getBody());
@@ -1068,7 +1067,7 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   /// Vectorize.
   // TODO:: 可以先跳过包含scf.if 的func，这样简化一些
   getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
-    if (VECTOR_SIZE > 1) {
+    if (vectorizeSize > 1) {
       std::vector<Operation *> toVectorizedOps;
       gpuFunc.walk<WalkOrder::PreOrder>([&](Operation *op) {
         toVectorizedOps.push_back(op);
@@ -1191,6 +1190,6 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   
 }
 
-std::unique_ptr<Pass> mlir::polygeist::createConvertPolygeistToNPUPass() {
-  return std::make_unique<ConvertPolygeistToNPUPass>();
+std::unique_ptr<Pass> mlir::polygeist::createConvertPolygeistToNPUPass(unsigned vectorizeSize) {
+  return std::make_unique<ConvertPolygeistToNPUPass>(vectorizeSize);
 }

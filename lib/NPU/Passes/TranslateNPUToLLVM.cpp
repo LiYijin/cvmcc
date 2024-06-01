@@ -37,9 +37,30 @@ using namespace npu;
 namespace TranslateNPUToLLVMSpace{
   void clearMLIRValueToLLVMValueMap();
   void replacePHIPtr(llvm::Function *F);
+  extern unsigned nameSpaceBurstLen;
 
   struct TranslateNPUToLLVMPass : public TranslateNPUToLLVMBase<TranslateNPUToLLVMPass> {
-    TranslateNPUToLLVMPass(std::string npuIRDumpFile) {this->npuIRDumpFile = npuIRDumpFile;}
+    TranslateNPUToLLVMPass(std::string npuIRDumpFile, unsigned vectorizeSize) {
+      this->npuIRDumpFile = npuIRDumpFile;
+      this->vectorizeSize = vectorizeSize;
+      if(vectorizeSize == 1) {
+        // If vectorizeSize is 1, it means we use scalar unit to compute, but we
+        // still need vector unit to execute some compute which scalar unit do
+        // not support(such as expf), in such case, we load a scalar value from
+        // GM -> broadcast to a minimized veector(i.e. element number is 8) ->
+        // execute vector compute -> load scalar value from vector -> store
+        // scalar value to GM. So when vectorizeSize is 1, we set
+        // nameSpaceBurstLen = 1.
+        nameSpaceBurstLen = 1;
+      } else {
+        nameSpaceBurstLen = vectorizeSize / 8;
+        if(vectorizeSize % 8 != 0) {
+          ICT_ERROR("Error! TranslateNPUToLLVMPass::TranslateNPUToLLVMPass(): "
+                    "vectorizeSize should be multiple of 8, but got: " << vectorizeSize);
+          exit(-1);
+        }
+      }
+    }
     void runOnOperation() override;
     void processMetadatas(llvm::Function *F);
     void callOtherPasses(llvm::Function *F);
@@ -244,6 +265,8 @@ void TranslateNPUToLLVMPass::runOnOperation() {
   }
 }
 
-std::unique_ptr<mlir::Pass> mlir::npu::createTranslateNPUToLLVMPass(std::string npuIRDumpFile) {
-  return std::make_unique<TranslateNPUToLLVMPass>(npuIRDumpFile);
+std::unique_ptr<mlir::Pass>
+mlir::npu::createTranslateNPUToLLVMPass(std::string npuIRDumpFile,
+                                        unsigned vectorizeSize) {
+  return std::make_unique<TranslateNPUToLLVMPass>(npuIRDumpFile, vectorizeSize);
 }
