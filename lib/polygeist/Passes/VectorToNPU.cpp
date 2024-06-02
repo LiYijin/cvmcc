@@ -335,7 +335,7 @@ struct MemRefAllocaToNPULowering : public OpConversionPattern<memref::AllocaOp> 
       ICT_DEBUG("MemRefAllocaToNPULowering: memory space is 5\n");
     }
     
-    // create npu.alloca
+    /// create npu.alloca
     // // create memrefType
     // // Note: now, the layout of memrefType is empty.
     // auto npuMemRefType = MemRefType::get(memrefType.getShape(), memrefType.getElementType(), {}, 6);
@@ -344,9 +344,17 @@ struct MemRefAllocaToNPULowering : public OpConversionPattern<memref::AllocaOp> 
 
     // create llvm ptr: with addrspace 6.
     auto llvmPtrType = LLVM::LLVMPointerType::get(allocaOp.getContext(), 6);
+    CHECK_NULLPTR(llvmPtrType);
+    // get numElements
+    // If the allocaOp's size is not multiple of 32(bytes), we should round up
+    // it. For Example: 1 -> 32, 16 -> 32, 33 -> 64, and so on.
+    unsigned numElements = memrefType.getNumElements();
+    if (numElements % 32 != 0) {
+      numElements = (numElements / 32 + 1) * 32;
+    }
+
     auto newAllocaOp = rewriter.replaceOpWithNewOp<npu::AllocaOp>(
-        allocaOp, llvmPtrType,
-        rewriter.getI32IntegerAttr(memrefType.getNumElements()));
+        allocaOp, llvmPtrType, rewriter.getI32IntegerAttr(numElements));
 
     CHECK_NULLPTR(newAllocaOp);
 
