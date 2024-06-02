@@ -1847,6 +1847,39 @@ MLIRScanner::EmitBuiltinOps(clang::CallExpr *expr) {
                           /*isReference*/ false),
             true);
       }
+      // add max
+      if (sr->getDecl()->getIdentifier() && sr->getDecl()->getName() == "max") {
+        std::vector<mlir::Value> args;
+        for (auto a : expr->arguments()) {
+          args.push_back(Visit(a).getValue(loc, builder));
+        }
+        return make_pair(ValueCategory(builder.create<mlir::arith::MaxNumFOp>(
+                                           loc, args[0], args[1]),
+                                       /*isReference*/ false),
+                         true);
+      }
+      // add rsqrtf
+      if (sr->getDecl()->getIdentifier() && sr->getDecl()->getName() == "rsqrtf") {
+        std::vector<mlir::Value> args;
+        for (auto a : expr->arguments()) {
+          args.push_back(Visit(a).getValue(loc, builder));
+        }
+        return make_pair(
+            ValueCategory(builder.create<mlir::math::RsqrtOp>(loc, args[0]),
+                          /*isReference*/ false),
+            true);
+      }
+      // add sqrtf
+      if (sr->getDecl()->getIdentifier() && sr->getDecl()->getName() == "sqrtf") {
+        std::vector<mlir::Value> args;
+        for (auto a : expr->arguments()) {
+          args.push_back(Visit(a).getValue(loc, builder));
+        }
+        return make_pair(
+            ValueCategory(builder.create<mlir::math::SqrtOp>(loc, args[0]),
+                          /*isReference*/ false),
+            true);
+      }
       if (sr->getDecl()->getIdentifier() && sr->getDecl()->getName() == "sin") {
         std::vector<mlir::Value> args;
         for (auto a : expr->arguments()) {

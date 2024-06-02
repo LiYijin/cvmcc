@@ -92,6 +92,34 @@ def VExpF32Op : NPU_Op<"vexp_f32", [Pure]> {
   ];
 }
 
+def VRsqrtF32Op : NPU_Op<"vrsqrt_f32", [Pure]> {
+  let summary = "Vector float32 rsqrt operation";
+  let description = [{
+    The `vrsqrt_f32` operation compute rsqrt value of input vector element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$operand, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$operand, "IntegerAttr":$numElems)>
+  ];
+}
+
+def VSqrtF32Op : NPU_Op<"vsqrt_f32", [Pure]> {
+  let summary = "Vector float32 sqrt operation";
+  let description = [{
+    The `vsqrt_f32` operation compute sqrt value of input vector element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$operand, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$operand, "IntegerAttr":$numElems)>
+  ];
+}
+
 def VMaxF32Op : NPU_Op<"vmax_f32", [Pure]> {
   let summary = "Vector float32 max operation";
   let description = [{

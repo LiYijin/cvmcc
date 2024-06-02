@@ -21,9 +21,6 @@ void populateGPUFuncToLLVMPatterns(RewritePatternSet &patterns, LLVMTypeConverte
                                     std::string gpuTarget);
 
 
-void populateNVLibCallToLLVMConversionPatterns(LLVMTypeConverter &typeConverter,
-                                             RewritePatternSet &patterns);
-
 } // namespace mlir
 
 #endif // POLYGEIST_PASSES_GPUNPULOWERGING_H

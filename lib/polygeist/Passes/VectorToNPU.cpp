@@ -400,6 +400,14 @@ struct vectorBroadcastToNPULowering
 
 /****** The following is Arith dialect convert to NPU dialect******/
 
+// Which ops can use this template class? Those that meet these conditions:
+//    1. The ***NPU dialect*** has corresponding vector binary instruction, can
+//    replace directly.
+//    2. The scalar unit has corresponding binary instruction, can be lowered
+//    automatically by MLIR's builtin passes.
+// Such as: arith.addf, arith.subf, arith.mulf, arith.divf;
+// The other binary instructions should translate separately, such as:
+// arith.maxnumf(there is no Ascend scalar unit instruction directly support).
 template <typename SourceOp, typename TargetOp>
 struct ArithBinaryOpToNPULowering : public OpConversionPattern<SourceOp> {
   using OpConversionPattern<SourceOp>::OpConversionPattern;
@@ -417,9 +425,7 @@ struct ArithBinaryOpToNPULowering : public OpConversionPattern<SourceOp> {
     auto rhsType = rhsValue.getType();
     auto lhsVecType = llvm::dyn_cast_if_present<VectorType>(lhsType);
     auto rhsVecType = llvm::dyn_cast_if_present<VectorType>(rhsType);
-    llvm::errs() << "got lhsVecType: \n";
     if (!lhsVecType || !rhsVecType) return failure();
-    llvm::errs() << "after got lhsVecType: \n";
     
     if(lhsVecType.getShape().size() != 1 || rhsVecType.getShape().size() != 1) {
       ICT_ERROR("ArithBinaryOpToNPULowering: vector shape size is not 1\n");
@@ -449,11 +455,72 @@ struct ArithBinaryOpToNPULowering : public OpConversionPattern<SourceOp> {
   }
 };
 
+// Scalar unit support add, sub, mul, div, so these 4 operations can use the template.
+// Scalar unit do not support maxnum, so maxnum should be processed separately.
 using ArithAddFToNPULowering = ArithBinaryOpToNPULowering<arith::AddFOp, npu::VAddF32Op>;
 using ArithSubFToNPULowering = ArithBinaryOpToNPULowering<arith::SubFOp, npu::VSubF32Op>;
 using ArithMulFToNPULowering = ArithBinaryOpToNPULowering<arith::MulFOp, npu::VMulF32Op>;
 using ArithDivFToNPULowering = ArithBinaryOpToNPULowering<arith::DivFOp, npu::VDivF32Op>;
-using ArithMaxNumFToNPULowering = ArithBinaryOpToNPULowering<arith::MaxNumFOp, npu::VMaxF32Op>;
+
+
+struct ArithMaxNumFToNPULowering : public OpConversionPattern<arith::MaxNumFOp> {
+  using OpConversionPattern<arith::MaxNumFOp>::OpConversionPattern;
+  // ArithBinaryOpToNPULowering(const LLVMTypeConverter &typeConverter, MLIRContext *ctx)
+  //   : OpConversionPattern<SourceOp>(typeConverter, ctx) {}
+
+  LogicalResult
+  matchAndRewrite(arith::MaxNumFOp maxNumFOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    ICT_DEBUG("ArithMaxNumFToNPULowering: process op: \n");
+    maxNumFOp.dump();
+    auto lhsValue = adaptor.getLhs();
+    auto rhsValue = adaptor.getRhs();
+    auto lhsType = lhsValue.getType();
+    auto rhsType = rhsValue.getType();
+    auto lhsVecType = llvm::dyn_cast_if_present<VectorType>(lhsType);
+    auto rhsVecType = llvm::dyn_cast_if_present<VectorType>(rhsType);
+    if (!lhsVecType || !rhsVecType) {
+      // scalar mode. arith.maxnumf -> llvm.fcmp + select
+      if(lhsType != rhsType) {
+        ICT_ERROR("ArithMaxNumFToNPULowering: scalar mode, but lhsType != rhsType\n");
+        exit(-1);
+      }
+      auto loc = maxNumFOp.getLoc();
+      auto fcmpOp = rewriter.create<LLVM::FCmpOp>(
+          loc, LLVM::FCmpPredicate::ogt, lhsValue, rhsValue);
+      auto selectOp = rewriter.create<LLVM::SelectOp>(loc, fcmpOp, lhsValue, rhsValue);
+      rewriter.replaceOp(maxNumFOp, selectOp);
+      return success();
+    }
+    // Normally vector mode.
+    
+    if(lhsVecType.getShape().size() != 1 || rhsVecType.getShape().size() != 1) {
+      ICT_ERROR("ArithMaxNumFToNPULowering: vector shape size is not 1\n");
+      exit(-1);
+    }
+    if(lhsVecType.getShape()[0] > 1) {
+      // operation's operand are both vector value.
+      // generate vectorized instructions such as npu.vadd_f32
+      if(lhsVecType.getShape().size() != 1 || rhsVecType.getShape().size() != 1) {
+        ICT_ERROR("ArithMaxNumFToNPULowering: vector shape size is not 1\n");
+        exit(-1);
+      }
+      if(lhsVecType.getShape()[0] < 8) {
+        // For npu, the vector size should be at least 8.
+        ICT_ERROR("ArithMaxNumFToNPULowering: vector shape size is less than 8\n");
+        exit(-1);
+      }
+      auto numElements = lhsVecType.getShape()[0];
+      rewriter.replaceOpWithNewOp<npu::VMaxF32Op>(
+          maxNumFOp, lhsValue, rhsValue, rewriter.getI32IntegerAttr(numElements));
+      return success();
+    } else {
+      ICT_ERROR("ArithMaxNumFToNPULowering: lhsVecType.getShape()[0] <= 1, check it.\n");
+      exit(-1);
+    }
+  }
+};
+
 
 // TODO: About Whether to vectorize and the degree of vectorization(vectorize to
 // vadd_f32, or vadds_f32, here can be optimized, such as following codes.)
@@ -462,7 +529,16 @@ using ArithMaxNumFToNPULowering = ArithBinaryOpToNPULowering<arith::MaxNumFOp, n
 // or llvm::fadd.
 // In fact, we can use vector-scalar instructions in some cases, such as
 // npu::VAddSF32Op.
+// But the above is later optimization, now we do not consider it temporarily.
 
+// Which ops can use this template class? Those that meet these conditions:
+//    1. The ***NPU dialect*** has corresponding vector unary instruction, can
+//    replace directly.
+//    2. The scalar unit has **not** corresponding unary instruction, need
+//    broadcast to vector -> vector unit process -> load to scalar.
+// Such as: math.exp, math.tanh
+// The other unary instructions should translate separately, such as:
+// math.sqrt(there is Ascend scalar instruction for sqrt).
 template <typename SourceOp, typename TargetOp>
 struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
   using OpConversionPattern<SourceOp>::OpConversionPattern;
@@ -515,6 +591,97 @@ struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
 using MathExpToNPULowering = ArithUnaryOpToNPULowering<math::ExpOp, npu::VExpF32Op>;
 using MathTanhToNPULowering = ArithUnaryOpToNPULowering<math::TanhOp, npu::VTanhF32Op>;
 
+// For math.rsqrt 's scalar mode, we choose to use llvm.sqrt and llvm.fdiv, i.e.
+// use scalar unit compute sqrt, then div(1.0, sqrt_result), because this is
+// more accurate(than using vector unit to compute rsqrt directly). So we
+// process it separately, not using the template
+// class(ArithUnaryOpToNPULowering).
+struct MathRsqrtToNPULowering : public OpConversionPattern<math::RsqrtOp> {
+  using OpConversionPattern<math::RsqrtOp>::OpConversionPattern;
+  MathRsqrtToNPULowering(const LLVMTypeConverter &typeConverter,
+                            MLIRContext *ctx)
+      : OpConversionPattern<math::RsqrtOp>(typeConverter, ctx) {}
+  LogicalResult
+  matchAndRewrite(math::RsqrtOp rsqrtOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    ICT_DEBUG("MathRsqrtToNPULowering: process op: \n");
+    rsqrtOp.dump();
+    // QUESTION: Here should use adaptor.getOperand() or rsqrtOp.getOperand()?
+    auto operandValue = rsqrtOp.getOperand();
+    auto operandType = operandValue.getType();
+    auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
+    // using scalar mode.
+    if (!operandVecType) {
+      ICT_DEBUG("MathRsqrtToNPULowering: met scalar rsqrt op, need vector help process.\n");
+      // processing scalar rsqrt op. i.e.:
+      //    a = math.rsqrt(b);
+      // ->
+      //    c = llvm.sqrt(b);
+      //    a = divf(1.0, c);
+      Location loc = rsqrtOp.getLoc();
+      auto llvmSqrtF32Op =
+          rewriter.create<mlir::LLVM::SqrtOp>(loc, operandType, operandValue);
+      auto oneValue = rewriter.create<mlir::LLVM::ConstantOp>(
+          loc, rewriter.getF32Type(), rewriter.getF32FloatAttr(1.0));
+      auto divfOp = rewriter.create<mlir::LLVM::FDivOp>(
+          loc, rewriter.getF32Type(), oneValue, llvmSqrtF32Op);
+      rewriter.replaceOp(rsqrtOp, divfOp);
+      return success();
+    }
+
+    // Normally process vector unary op.
+    if (operandVecType.getShape().size() != 1) {
+      ICT_ERROR("MathRsqrtToNPULowering: vector shape size is not 1\n");
+      exit(-1);
+    }
+    auto numElements = operandVecType.getShape()[0];
+    rewriter.replaceOpWithNewOp<npu::VRsqrtF32Op>(
+        rsqrtOp, operandValue, rewriter.getI32IntegerAttr(numElements));
+    return success();
+  }
+};
+
+struct MathSqrtToNPULowering : public OpConversionPattern<math::SqrtOp> {
+  using OpConversionPattern<math::SqrtOp>::OpConversionPattern;
+  MathSqrtToNPULowering(const LLVMTypeConverter &typeConverter,
+                            MLIRContext *ctx)
+      : OpConversionPattern<math::SqrtOp>(typeConverter, ctx) {}
+  LogicalResult
+  matchAndRewrite(math::SqrtOp sqrtOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    ICT_DEBUG("MathSqrtToNPULowering: process op: \n");
+    sqrtOp.dump();
+    // QUESTION: Here should use adaptor.getOperand() or sqrtOp.getOperand()?
+    auto operandValue = sqrtOp.getOperand();
+    auto operandType = operandValue.getType();
+    auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
+    // using scalar mode.
+    if (!operandVecType) {
+      ICT_DEBUG("MathSqrtToNPULowering: met scalar sqrt op, scalar unit can process it.\n");
+      // scalar unit has sqrt_f32 instruction, so using llvm.intr.sqrt.f32 is OK.
+      //    a = math.sqrt(b);
+      // ->
+      //    b = llvm.intr.sqrt.f32(b);
+      Location loc = sqrtOp.getLoc();
+      auto llvmSqrtF32Op =
+          rewriter.create<mlir::LLVM::SqrtOp>(loc, operandType, operandValue);
+      rewriter.replaceOp(sqrtOp, llvmSqrtF32Op);
+      return success();
+    }
+
+    // Normally process vector unary op.
+    if (operandVecType.getShape().size() != 1) {
+      ICT_ERROR("MathSqrtToNPULowering: vector shape size is not 1\n");
+      exit(-1);
+    }
+    auto numElements = operandVecType.getShape()[0];
+    rewriter.replaceOpWithNewOp<npu::VSqrtF32Op>(
+        sqrtOp, operandValue, rewriter.getI32IntegerAttr(numElements));
+    return success();
+  }
+};
+
+
 /****** The following is GPU dialect convert to NPU dialect******/
 struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
   using OpConversionPattern<gpu::BlockIdOp>::OpConversionPattern;
@@ -551,6 +718,8 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                ArithMaxNumFToNPULowering,
                MathExpToNPULowering,
                MathTanhToNPULowering,
+               MathRsqrtToNPULowering,
+               MathSqrtToNPULowering,
                GPUBlockIdToNPULowering,
                MemRefAtomicRMWToNPULowering
               >(typeConverter, &ctx);

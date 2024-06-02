@@ -340,10 +340,15 @@ public:
                             llvm::Intrinsic::HIVMIntrinsics npuIntrinsic,
                             llvm::IRBuilderBase &builder,
                             LLVM::ModuleTranslation &moduleTranslation) const;
-  void translateVExpF32Op(mlir::npu::VExpF32Op vExpF32op,
-                          llvm::IRBuilderBase &builder,
-                          LLVM::ModuleTranslation &moduleTranslation) const;
+  template <typename SrcNPUOp>
+  void translateUnaryF32Op(SrcNPUOp op,
+                            llvm::Intrinsic::HIVMIntrinsics npuIntrinsic,
+                            llvm::IRBuilderBase &builder,
+                            LLVM::ModuleTranslation &moduleTranslation) const;
   void translateVTanhF32Op(mlir::npu::VTanhF32Op vTanhF32op,
+                           llvm::IRBuilderBase &builder,
+                           LLVM::ModuleTranslation &moduleTranslation) const;
+  void translateVSqrtF32Op(mlir::npu::VSqrtF32Op vSqrtF32Op,
                            llvm::IRBuilderBase &builder,
                            LLVM::ModuleTranslation &moduleTranslation) const;
   llvm::CallInst *createGetAddrInstCall(llvm::IRBuilderBase &builder,
@@ -447,7 +452,25 @@ public:
             dyn_cast<mlir::npu::VExpF32Op>(opInst)) {
       ICT_DEBUG("Found VExpF32Op\n");
       vExpF32op.dump();
-      translateVExpF32Op(vExpF32op, builder, moduleTranslation);
+      // translateVExpF32Op(vExpF32op, builder, moduleTranslation);
+      translateUnaryF32Op<mlir::npu::VExpF32Op>(vExpF32op,
+                                               llvm::Intrinsic::hivm_VEXP_f32,
+                                               builder, moduleTranslation);
+      return success();
+    }
+    if (mlir::npu::VRsqrtF32Op vRsqrtF32op =
+            dyn_cast<mlir::npu::VRsqrtF32Op>(opInst)) {
+      ICT_DEBUG("Found VRsqrtF32Op\n");
+      vRsqrtF32op.dump();
+      translateUnaryF32Op<mlir::npu::VRsqrtF32Op>(
+          vRsqrtF32op, llvm::Intrinsic::hivm_VRSQRT_f32, builder,
+          moduleTranslation);
+      return success();
+    }
+    if(mlir::npu::VSqrtF32Op vSqrtF32Op = dyn_cast<mlir::npu::VSqrtF32Op>(opInst)) {
+      ICT_DEBUG("Found VSqrtF32Op\n");
+      vSqrtF32Op.dump();
+      translateVSqrtF32Op(vSqrtF32Op, builder, moduleTranslation);
       return success();
     }
     if (mlir::npu::VTanhF32Op vTanhF32op =
@@ -921,16 +944,98 @@ llvm::CallInst *NPUDialectLLVMIRTranslationInterface::createGetAddrInstCall(
   return Get_ADDRInst;
 }
 
-void NPUDialectLLVMIRTranslationInterface::translateVExpF32Op(
-    mlir::npu::VExpF32Op vExpF32op, llvm::IRBuilderBase &builder,
+// Because the VSqrtF32Op need convert to rsqrt + rec, so we implement it separately.
+void NPUDialectLLVMIRTranslationInterface::translateVSqrtF32Op(
+    mlir::npu::VSqrtF32Op vSqrtF32op, llvm::IRBuilderBase &builder,
     LLVM::ModuleTranslation &moduleTranslation) const {
   llvm::Module *module = builder.GetInsertBlock()->getModule();
-  llvm::Function *VEXP_f32Func = llvm::Intrinsic::getDeclaration(
-      module, llvm::Intrinsic::hivm_VEXP_f32, {});
-  ICT_DEBUG("VEXP_f32Func intrinsic create over\n");
+  llvm::Function *VRSQRT_f32Func = llvm::Intrinsic::getDeclaration(
+      module, llvm::Intrinsic::hivm_VRSQRT_f32, {});
+  llvm::Function *VREC_f32Func = llvm::Intrinsic::getDeclaration(
+      module, llvm::Intrinsic::hivm_VREC_f32, {});
+  ICT_DEBUG("hivm_VRSQRT_f32 and hivm_VREC_f32 intrinsic create over\n");
 
-  mlir::Value res = vExpF32op.getRes();
-  mlir::Value operand = vExpF32op.getOperand();
+  mlir::Value res = vSqrtF32op.getRes();
+  mlir::Value operand = vSqrtF32op.getOperand();
+
+  if (mlirValueToLLVMValueMap.find(operand) == mlirValueToLLVMValueMap.end()) {
+    ICT_ERROR("operand not found in mlirValueToLLVMValueMap\n");
+    exit(-1);
+  }
+  if (mlirValueToLLVMValueMap.find(res) != mlirValueToLLVMValueMap.end()) {
+    ICT_ERROR("res found in mlirValueToLLVMValueMap\n");
+    exit(-1);
+  }
+
+  /// Create dst address ptrs: addrspace 6
+  llvm::Type *ubDstFloatPtrType =
+      llvm::PointerType::get(builder.getFloatTy(), 6);
+  unsigned numElements = vSqrtF32op.getNumElems();
+  checkNumElements(numElements);
+  llvm::CallInst *RSQRT_Get_ADDRInst =
+      createGetAddrInstCall(builder, module, ubDstFloatPtrType, numElements);
+  CHECK_NULLPTR(RSQRT_Get_ADDRInst);
+  // REC_Get_ADDRInst is the real result of VSqrtF32Op.
+  llvm::CallInst *REC_Get_ADDRInst =
+      createGetAddrInstCall(builder, module, ubDstFloatPtrType, numElements);
+
+  mlirValueToLLVMValueMap[res] = REC_Get_ADDRInst;
+  moduleTranslation.mapValue(res) = REC_Get_ADDRInst;
+
+  /// Generate VRSQRT.
+  // Get operand: addrspace 6
+  llvm::Value *operandValue = mlirValueToLLVMValueMap[operand];
+
+  // Get VRSQRT's config
+  // TODO: config value's arguments should be variable.
+  int64_t VRSQRTF32Config = GetUnaryConfig(1, 1, 1, 8, 8);
+  llvm::Value *VRSQRTF32ConfigValue =
+      ConstantInt::get(builder.getInt64Ty(), VRSQRTF32Config);
+
+  // Emit MoveMask instructions.
+  EmitMoveMask(builder, nameSpaceBurstLen * 8);
+
+  // Create VRSQRT intrinsic call.
+  SmallVector<llvm::Value *, 3> VRSQRTF32Args;
+  VRSQRTF32Args.push_back(RSQRT_Get_ADDRInst);
+  VRSQRTF32Args.push_back(operandValue);
+  VRSQRTF32Args.push_back(VRSQRTF32ConfigValue);
+  builder.CreateCall(VRSQRT_f32Func, VRSQRTF32Args);
+
+  /// Generate VREC.
+  // Get VREC's config
+  // share the same config with VRSQRT.
+  llvm::Value *VRECF32ConfigValue =
+      ConstantInt::get(builder.getInt64Ty(), VRSQRTF32Config);
+  
+  // Emit MoveMask instructions.
+  EmitMoveMask(builder, nameSpaceBurstLen * 8);
+
+  // Create VREC intrinsic call.
+  SmallVector<llvm::Value *, 3> VRECF32Args;
+  VRECF32Args.push_back(REC_Get_ADDRInst);
+  VRECF32Args.push_back(RSQRT_Get_ADDRInst);
+  VRECF32Args.push_back(VRECF32ConfigValue);
+  builder.CreateCall(VREC_f32Func, VRECF32Args);
+}
+
+// Which ops can use this template class? Those that meet these conditions:
+//    --> The vector unit has corresponding unary float32 instruction.
+// Such as: exp, rsqrt, relu
+// The other unary float32 instructions, such as: tanh, sqrt, need to be
+// processed separately.
+template <typename SrcNPUOp>
+void NPUDialectLLVMIRTranslationInterface::translateUnaryF32Op(
+    SrcNPUOp unaryF32op, llvm::Intrinsic::HIVMIntrinsics npuIntrinsic,
+    llvm::IRBuilderBase &builder,
+    LLVM::ModuleTranslation &moduleTranslation) const {
+  llvm::Module *module = builder.GetInsertBlock()->getModule();
+  llvm::Function *VUnary_f32Func = llvm::Intrinsic::getDeclaration(
+      module, npuIntrinsic, {});
+  ICT_DEBUG("VUnary_f32Func intrinsic create over\n");
+
+  mlir::Value res = unaryF32op.getRes();
+  mlir::Value operand = unaryF32op.getOperand();
 
   if (mlirValueToLLVMValueMap.find(operand) == mlirValueToLLVMValueMap.end()) {
     ICT_ERROR("operand not found in mlirValueToLLVMValueMap\n");
@@ -944,44 +1049,39 @@ void NPUDialectLLVMIRTranslationInterface::translateVExpF32Op(
   /// Get i8dst: addrspace 6
   llvm::Type *ubDstFloatPtrType =
       llvm::PointerType::get(builder.getFloatTy(), 6);
-  Function *Callee = llvm::Intrinsic::getDeclaration(
-      module, llvm::Intrinsic::hivm_GET_ADDR, ubDstFloatPtrType);
-  unsigned numElements = vExpF32op.getNumElems();
+  unsigned numElements = unaryF32op.getNumElems();
   checkNumElements(numElements);
-  llvm::Value *sizeValue =
-      llvm::ConstantInt::get(builder.getInt64Ty(), numElements * sizeof(float));
-  llvm::Value *IDValue =
-      llvm::ConstantInt::get(builder.getInt64Ty(), ub_var_id++);
-  SmallVector<llvm::Value *, 2> Args;
-  Args.push_back(sizeValue);
-  Args.push_back(IDValue);
-  llvm::CallInst *Get_ADDRInst = builder.CreateCall(Callee, Args);
+  llvm::CallInst *Get_ADDRInst =
+      createGetAddrInstCall(builder, module, ubDstFloatPtrType, numElements);
   CHECK_NULLPTR(Get_ADDRInst);
-  // TODO:: other codes can also delete this line.
-  // BitCast is useless, because llvm ptr has no type info.
+
   mlirValueToLLVMValueMap[res] = Get_ADDRInst;
   moduleTranslation.mapValue(res) = Get_ADDRInst;
 
   /// Get operand: addrspace 6
   llvm::Value *operandValue = mlirValueToLLVMValueMap[operand];
 
-  /// Get VEXP's config
+  /// Get VUnary's config
   // TODO: config value's arguments should be variable.
-  int64_t VEXPF32Config = GetUnaryConfig(1, 1, 1, 8, 8);
-  llvm::Value *VEXPF32ConfigValue =
-      ConstantInt::get(builder.getInt64Ty(), VEXPF32Config);
+  int64_t VUnaryF32Config = GetUnaryConfig(1, 1, 1, 8, 8);
+  llvm::Value *VUnaryF32ConfigValue =
+      ConstantInt::get(builder.getInt64Ty(), VUnaryF32Config);
 
   // Emit MoveMask instructions.
   EmitMoveMask(builder, nameSpaceBurstLen * 8);
 
-  /// Create VEXP intrinsic call.
-  SmallVector<llvm::Value *, 4> VEXPF32Args;
-  VEXPF32Args.push_back(Get_ADDRInst);
-  VEXPF32Args.push_back(operandValue);
-  VEXPF32Args.push_back(VEXPF32ConfigValue);
-  builder.CreateCall(VEXP_f32Func, VEXPF32Args);
+  /// Create VUnary intrinsic call.
+  SmallVector<llvm::Value *, 3> VUnaryF32Args;
+  VUnaryF32Args.push_back(Get_ADDRInst);
+  VUnaryF32Args.push_back(operandValue);
+  VUnaryF32Args.push_back(VUnaryF32ConfigValue);
+  builder.CreateCall(VUnary_f32Func, VUnaryF32Args);
 }
 
+// Which ops can use this template class? Those that meet these conditions:
+//    --> The vector unit has corresponding binary float32 instruction.
+// Such as: vadd, vsub, vmul, vdiv, vmax
+// The other binary float32 instructions need to be processed separately.
 template <typename SrcNPUOp>
 void NPUDialectLLVMIRTranslationInterface::translateBinaryF32Op(
     SrcNPUOp op, llvm::Intrinsic::HIVMIntrinsics npuIntrinsic,

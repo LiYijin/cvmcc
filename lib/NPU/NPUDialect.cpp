@@ -81,6 +81,26 @@ void VExpF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
   VExpF32Op::build(builder, state, resType, operand, numElements);
 }
 
+//===----------------------------------------------------------------------===//
+// VRsqrtF32Op
+//===----------------------------------------------------------------------===//
+
+void VRsqrtF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
+                      Value operand, IntegerAttr numElements) {
+  auto resType = operand.getType();
+  VRsqrtF32Op::build(builder, state, resType, operand, numElements);
+}
+
+//===----------------------------------------------------------------------===//
+// VSqrtF32Op
+//===----------------------------------------------------------------------===//
+
+void VSqrtF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
+                      Value operand, IntegerAttr numElements) {
+  auto resType = operand.getType();
+  VSqrtF32Op::build(builder, state, resType, operand, numElements);
+}
+
 void VMaxF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
                       Value lhs, Value rhs, IntegerAttr numElements) {
   auto resType = lhs.getType();

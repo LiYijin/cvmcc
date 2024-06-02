@@ -489,63 +489,12 @@ Operation *ConvertPolygeistToNPUPass::vectorGeneralOp(Operation *op) {
 
 Operation *ConvertPolygeistToNPUPass::vectorFuncCallOp(func::CallOp funcCallOp) {
   llvm::StringRef funcName = funcCallOp.getCallee();
-  ICT_DEBUG("ConvertPolygeistToNPU:vectorFuncCallOp(): funcName: "
-            << funcName.str() << "\n");
-
-  if(funcName == "__nv_fmaxf") {
-    /// First of all, check if the __nv_fmaxf need to vectorize.
-    bool shouldVec = shouldVectorize(funcCallOp);
-    if(!shouldVec) {
-      ICT_DEBUG("ConvertPolygeistToNPU:vectorFuncCallOp(): funcCallOp is in a "
-                "reduction pattern, should not vectorize.\n");
-      /// In a reduction pattern, use scalar operation.
-      ///   call @__nv_fmaxf()
-      /// =>
-      ///   fcmp() + select()
-      // This is implemented in populateNVLibCallToLLVMConversionPatterns().
-
-    } else {
-      // Not in a reduction pattern, vectorize the __nv_fmaxf.
-      // Convert fmax() to arith::MaxNumFOp
-      // vectorize operands
-      SmallVector<Value, 8> vectorOperands;
-      for (Value operand : funcCallOp.getOperands()) {
-        Value vecOperand = vectorizeOperand(operand);
-        if (!(vecOperand.getType().isa<VectorType>())) {
-          ICT_ERROR("ConvertPolygeistToNPU:vectorFuncCallOp(): vecOperand should "
-                    "be vector type!\n");
-          exit(-1);
-        }
-        vectorOperands.push_back(vecOperand);
-      }
-
-      // vectorize result type
-      SmallVector<Type, 8> resultVectorTypes;
-      for (Value result : funcCallOp.getResults()) {
-        resultVectorTypes.push_back(
-            VectorType::get({vectorizeSize}, result.getType()));
-      }
-
-      // create builder.
-      OpBuilder builder(funcCallOp.getContext());
-      builder.setInsertionPoint(funcCallOp);
-      auto loc = funcCallOp.getLoc();
-
-      // build arith::MaxNumFOp() op
-      auto maxNumFOp =
-          builder.create<arith::MaxNumFOp>(loc, resultVectorTypes, vectorOperands);
-      CHECK_NULLPTR(maxNumFOp);
-
-      insertMap(funcCallOp, maxNumFOp);
-      funcCallOp->replaceAllUsesWith(maxNumFOp);
-
-      return maxNumFOp;
-    }
-  } else {
-    ICT_ERROR("ConvertPolygeistToNPU:vectorFuncCallOp(): funcName: "
-              << funcName.str() << " not supported!\n");
-    exit(-1);
-  }
+  // Now, here should have no func call. If there is, report error, check it.
+  // (Most likely it's because of an CUDA math API call that hasn't been
+  // processed yet.)
+  ICT_ERROR("ConvertPolygeistToNPU:vectorFuncCallOp(): there is a func call! Check it: \n");
+  funcCallOp.dump();
+  exit(-1);
 }
 
 /// Check if the `op` should vectorize.
@@ -608,8 +557,14 @@ Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
     return vectorGeneralOp(expOp);
   if (auto tanhOp = dyn_cast<math::TanhOp>(op))
     return vectorGeneralOp(tanhOp);
+  if (auto maxNumFOp = dyn_cast<arith::MaxNumFOp>(op))
+    return vectorGeneralOp(maxNumFOp);
+  if (auto rsqrtOp = dyn_cast<math::RsqrtOp>(op))
+    return vectorGeneralOp(rsqrtOp);
+  if (auto sqrtOp = dyn_cast<math::SqrtOp>(op))
+    return vectorGeneralOp(sqrtOp);
   if (auto funcCallOp = dyn_cast<func::CallOp>(op))
-    return vectorFuncCallOp(funcCallOp);   // tanh() ConvertTo math.tanh()
+    return vectorFuncCallOp(funcCallOp);   // Now, should not reach here.
   return nullptr;
 }
 
@@ -958,18 +913,6 @@ void ConvertPolygeistToNPUPass::convertModule(ModuleOp m) {
       }
     });
 
-    // some __nv_xxx() lib call processed here, such as __nv_fmaxf, __nv_rsqrtf,
-    // others are processed in patterns inside VectorToNPU.cpp, called by
-    // populateVectorToNPUPatterns(). Why separate them? Beacuse such as
-    // __nv_fmaxf, __nv_rsqrtf, the scalar unit can process them, so we can
-    // convert them to llvm instructions or llvm-builtin intrinsics, such as
-    // llvm.intr.xxx, so we process them here, in
-    // convertToLLVM()->convertModule(). But for other lib calls, such as
-    // __nv_tanhf, __nv_expf, the scalar unit can not process them, so we need
-    // to process them by load -> broadcast -> vectorized op(npu dialect) ->
-    // store, so we process them in patterns inside VectorToNPU.cpp, patterns in
-    // VectorToNPU.cpp convert ops to npu dialect.
-    populateNVLibCallToLLVMConversionPatterns(converter, patterns);
     populateCStyleMemRefLoweringPatterns(patterns, gpuFuncConverter);
     populateGPUFuncToLLVMPatterns(patterns, gpuFuncConverter, "cuda");
     cf::populateControlFlowToLLVMConversionPatterns(gpuFuncConverter, patterns);
