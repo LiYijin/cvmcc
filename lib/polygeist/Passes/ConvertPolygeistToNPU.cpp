@@ -492,36 +492,7 @@ Operation *ConvertPolygeistToNPUPass::vectorFuncCallOp(func::CallOp funcCallOp) 
   ICT_DEBUG("ConvertPolygeistToNPU:vectorFuncCallOp(): funcName: "
             << funcName.str() << "\n");
 
-  if(funcName == "__nv_tanhf") {
-    // Convert tanh() to math.tanh()
-    OpBuilder builder(funcCallOp);
-    builder.setInsertionPoint(funcCallOp);
-    auto loc = funcCallOp.getLoc();
-    // vectorize operands
-    SmallVector<Value, 8> vectorOperands;
-    for (Value operand : funcCallOp.getOperands()) {
-      Value vecOperand = vectorizeOperand(operand);
-      if (!(vecOperand.getType().isa<VectorType>())) {
-        ICT_ERROR("ConvertPolygeistToNPU:vectorFuncCallOp(): vecOperand should "
-                  "be vector type!\n");
-        exit(-1);
-      }
-      vectorOperands.push_back(vecOperand);
-    }
-    // vectorize result type
-    SmallVector<Type, 8> resultVectorTypes;
-    for (Value result : funcCallOp.getResults()) {
-      resultVectorTypes.push_back(
-          VectorType::get({vectorizeSize}, result.getType()));
-    }
-    // build math.tanh() op
-    auto mathTanhOp =
-        builder.create<math::TanhOp>(loc, resultVectorTypes, vectorOperands);
-    CHECK_NULLPTR(mathTanhOp);
-    insertMap(funcCallOp, mathTanhOp);
-    funcCallOp->replaceAllUsesWith(mathTanhOp);
-    return mathTanhOp;
-  } else if(funcName == "__nv_fmaxf") {
+  if(funcName == "__nv_fmaxf") {
     /// First of all, check if the __nv_fmaxf need to vectorize.
     bool shouldVec = shouldVectorize(funcCallOp);
     if(!shouldVec) {
@@ -635,6 +606,8 @@ Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
     return vectorGeneralOp(divOp);
   if (auto expOp = dyn_cast<math::ExpOp>(op))
     return vectorGeneralOp(expOp);
+  if (auto tanhOp = dyn_cast<math::TanhOp>(op))
+    return vectorGeneralOp(tanhOp);
   if (auto funcCallOp = dyn_cast<func::CallOp>(op))
     return vectorFuncCallOp(funcCallOp);   // tanh() ConvertTo math.tanh()
   return nullptr;
@@ -985,6 +958,17 @@ void ConvertPolygeistToNPUPass::convertModule(ModuleOp m) {
       }
     });
 
+    // some __nv_xxx() lib call processed here, such as __nv_fmaxf, __nv_rsqrtf,
+    // others are processed in patterns inside VectorToNPU.cpp, called by
+    // populateVectorToNPUPatterns(). Why separate them? Beacuse such as
+    // __nv_fmaxf, __nv_rsqrtf, the scalar unit can process them, so we can
+    // convert them to llvm instructions or llvm-builtin intrinsics, such as
+    // llvm.intr.xxx, so we process them here, in
+    // convertToLLVM()->convertModule(). But for other lib calls, such as
+    // __nv_tanhf, __nv_expf, the scalar unit can not process them, so we need
+    // to process them by load -> broadcast -> vectorized op(npu dialect) ->
+    // store, so we process them in patterns inside VectorToNPU.cpp, patterns in
+    // VectorToNPU.cpp convert ops to npu dialect.
     populateNVLibCallToLLVMConversionPatterns(converter, patterns);
     populateCStyleMemRefLoweringPatterns(patterns, gpuFuncConverter);
     populateGPUFuncToLLVMPatterns(patterns, gpuFuncConverter, "cuda");

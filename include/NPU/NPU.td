@@ -185,7 +185,7 @@ def AtomicAddF32Op : NPU_Op<"atomic_add_f32", [MemoryEffects<[MemWrite, MemWrite
 def LoadF32Op : NPU_Op<"load_f32", [MemoryEffects<[MemRead]>]> {
   let summary = "Load float32 from vector(ub memory)";
   let description = [{
-    The `load_f32` operation loads a scalar float32 value from vector(ub memory).
+    The `load_f32` operation loads vector(ub memory)'s first scalar float32 value.
   }];
 
   let arguments = (ins AnyVector:$srcVector);

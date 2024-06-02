@@ -718,6 +718,9 @@ void NPUDialectLLVMIRTranslationInterface::translateMOVEVF32Op(
   mlirValueToLLVMValueMap[res] = Get_ADDRInst;
   moduleTranslation.mapValue(res) = Get_ADDRInst;
 
+  // Emit MoveMask instructions.
+  EmitMoveMask(builder, nameSpaceBurstLen * 8);
+
   llvm::Value *movevConfig = llvm::ConstantInt::get(
       builder.getInt64Ty(), GetVecdupConfig(1, 1, 0, 8, 0));
   SmallVector<llvm::Value *, 4> MOVEVArgs;
@@ -780,6 +783,9 @@ void NPUDialectLLVMIRTranslationInterface::translateVTanhF32Op(
       createGetAddrInstCall(builder, module, ubDstFloatPtrType, numElements);
   CHECK_NULLPTR(vEXPXDstPtrGetADDRInst);
 
+  // Emit MoveMask instructions.
+  EmitMoveMask(builder, nameSpaceBurstLen * 8);
+
   SmallVector<llvm::Value *, 4> VEXPF32Args;
   VEXPF32Args.push_back(vEXPXDstPtrGetADDRInst);
   VEXPF32Args.push_back(operandValue);
@@ -796,6 +802,9 @@ void NPUDialectLLVMIRTranslationInterface::translateVTanhF32Op(
   CHECK_NULLPTR(zeroUBGetAddrInst);
 
   llvm::Value *zeroValue = llvm::ConstantFP::get(builder.getFloatTy(), 0);
+
+  // Emit MoveMask instructions.
+  EmitMoveMask(builder, nameSpaceBurstLen * 8);
 
   llvm::Value *movevConfig = llvm::ConstantInt::get(
       builder.getInt64Ty(), GetVecdupConfig(1, 1, 0, 8, 0));
@@ -817,6 +826,9 @@ void NPUDialectLLVMIRTranslationInterface::translateVTanhF32Op(
   llvm::Value *VBinaryF32ConfigValue =
       llvm::ConstantInt::get(builder.getInt64Ty(), VBinaryF32Config);
 
+  // Emit MoveMask instructions.
+  EmitMoveMask(builder, nameSpaceBurstLen * 8);
+
   SmallVector<llvm::Value *, 4> VSUBF32Args;
   VSUBF32Args.push_back(zeroMinusXUBGetAddrInst);
   VSUBF32Args.push_back(zeroUBGetAddrInst);
@@ -830,6 +842,9 @@ void NPUDialectLLVMIRTranslationInterface::translateVTanhF32Op(
       createGetAddrInstCall(builder, module, ubDstFloatPtrType, numElements);
   CHECK_NULLPTR(vEXPNegXDstPtrGetADDRInst);
 
+  // Emit MoveMask instructions.
+  EmitMoveMask(builder, nameSpaceBurstLen * 8);
+
   SmallVector<llvm::Value *, 4> VEXPNegXF32Args;
   VEXPNegXF32Args.push_back(vEXPNegXDstPtrGetADDRInst);
   VEXPNegXF32Args.push_back(zeroMinusXUBGetAddrInst);
@@ -842,6 +857,9 @@ void NPUDialectLLVMIRTranslationInterface::translateVTanhF32Op(
   llvm::CallInst *expXMinusEXPNegXUBGetAddrInst =
       createGetAddrInstCall(builder, module, ubDstFloatPtrType, numElements);
   CHECK_NULLPTR(expXMinusEXPNegXUBGetAddrInst);
+
+  // Emit MoveMask instructions.
+  EmitMoveMask(builder, nameSpaceBurstLen * 8);
 
   SmallVector<llvm::Value *, 4> VSUBF32EXPXMinusEXPNegXArgs;
   VSUBF32EXPXMinusEXPNegXArgs.push_back(expXMinusEXPNegXUBGetAddrInst);
@@ -859,6 +877,9 @@ void NPUDialectLLVMIRTranslationInterface::translateVTanhF32Op(
       createGetAddrInstCall(builder, module, ubDstFloatPtrType, numElements);
   CHECK_NULLPTR(expXPlusEXPNegXUBGetAddrInst);
 
+  // Emit MoveMask instructions.
+  EmitMoveMask(builder, nameSpaceBurstLen * 8);
+
   SmallVector<llvm::Value *, 4> VADDF32EXPXPlusEXPNegXArgs;
   VADDF32EXPXPlusEXPNegXArgs.push_back(expXPlusEXPNegXUBGetAddrInst);
   VADDF32EXPXPlusEXPNegXArgs.push_back(vEXPXDstPtrGetADDRInst);
@@ -867,6 +888,9 @@ void NPUDialectLLVMIRTranslationInterface::translateVTanhF32Op(
   llvm::CallInst *VADDF32EXPXPlusEXPNegXInst =
       builder.CreateCall(VADDFunc, VADDF32EXPXPlusEXPNegXArgs);
   CHECK_NULLPTR(VADDF32EXPXPlusEXPNegXInst);
+
+  // Emit MoveMask instructions.
+  EmitMoveMask(builder, nameSpaceBurstLen * 8);
 
   // get (exp(x) - exp(-x)) / (exp(x) + exp(-x))
   llvm::Function *VDIVFunc =
@@ -946,6 +970,9 @@ void NPUDialectLLVMIRTranslationInterface::translateVExpF32Op(
   int64_t VEXPF32Config = GetUnaryConfig(1, 1, 1, 8, 8);
   llvm::Value *VEXPF32ConfigValue =
       ConstantInt::get(builder.getInt64Ty(), VEXPF32Config);
+
+  // Emit MoveMask instructions.
+  EmitMoveMask(builder, nameSpaceBurstLen * 8);
 
   /// Create VEXP intrinsic call.
   SmallVector<llvm::Value *, 4> VEXPF32Args;

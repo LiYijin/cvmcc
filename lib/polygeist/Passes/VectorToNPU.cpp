@@ -474,11 +474,33 @@ struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
                   ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("ArithUnaryOpToNPULowering: process op: \n");
     unaryOp.dump();
+    // QUESTION: Here should use adaptor.getOperand() or unaryOp.getOperand()?
     auto operandValue = unaryOp.getOperand();
     auto operandType = operandValue.getType();
     auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
-    if (!operandVecType) return failure();
+    if (!operandVecType) {
+      ICT_DEBUG("ArithUnaryOpToNPULowering: met scalar unary op, need vector help process.\n");
+      // using vector unit to help processing scalar unary op.
+      // For example:
+      //    a = math.exp(b);
+      // ->
+      //    b_ub = npu.movevf32(b);
+      //    a_ub = npu.vexp_f32(b_ub);
+      //    a = npu.loadf32 a_ub[0];
+      Location loc = unaryOp.getLoc();
+      // Using least vector size: 8.
+      Type vectorType = VectorType::get({8}, operandType);
+      auto movevF32Op = rewriter.create<mlir::npu::MOVEVF32Op>(
+          loc, vectorType, operandValue, rewriter.getI32IntegerAttr(8));
+      auto vecComputeOp = rewriter.create<TargetOp>(
+          loc, movevF32Op.getRes(), rewriter.getI32IntegerAttr(8));
+      auto scalar = rewriter.create<mlir::npu::LoadF32Op>(
+          loc, operandType, vecComputeOp.getRes());
+      rewriter.replaceOp(unaryOp, scalar);
+      return success();
+    }
 
+    // Normally process vector unary op.
     if (operandVecType.getShape().size() != 1) {
       ICT_ERROR("ArithUnaryOpToNPULowering: vector shape size is not 1\n");
       exit(-1);
