@@ -351,6 +351,9 @@ public:
   void translateVSqrtF32Op(mlir::npu::VSqrtF32Op vSqrtF32Op,
                            llvm::IRBuilderBase &builder,
                            LLVM::ModuleTranslation &moduleTranslation) const;
+  void translateSSQRTF32Op(mlir::npu::SSQRTF32Op sSqrtF32Op,
+                           llvm::IRBuilderBase &builder,
+                           LLVM::ModuleTranslation &moduleTranslation) const;
   llvm::CallInst *createGetAddrInstCall(llvm::IRBuilderBase &builder,
                                         llvm::Module *module,
                                         llvm::Type *ubPtrType,
@@ -478,6 +481,12 @@ public:
       ICT_DEBUG("Found VTanhF32Op\n");
       vTanhF32op.dump();
       translateVTanhF32Op(vTanhF32op, builder, moduleTranslation);
+      return success();
+    }
+    if(mlir::npu::SSQRTF32Op sSqrtF32Op = dyn_cast<mlir::npu::SSQRTF32Op>(opInst)) {
+      ICT_DEBUG("Found SSQRTF32Op\n");
+      sSqrtF32Op.dump();
+      translateSSQRTF32Op(sSqrtF32Op, builder, moduleTranslation);
       return success();
     }
     if (mlir::npu::MOVEVF32Op moveVF32Op =
@@ -943,6 +952,35 @@ llvm::CallInst *NPUDialectLLVMIRTranslationInterface::createGetAddrInstCall(
   llvm::CallInst *Get_ADDRInst = builder.CreateCall(Callee, Args);
   return Get_ADDRInst;
 }
+
+void NPUDialectLLVMIRTranslationInterface::translateSSQRTF32Op(
+  mlir::npu::SSQRTF32Op sSqrtF32Op, llvm::IRBuilderBase &builder,
+  LLVM::ModuleTranslation &moduleTranslation) const {
+  llvm::Module *module = builder.GetInsertBlock()->getModule();
+  llvm::Function *SSQRT_f32Func = llvm::Intrinsic::getDeclaration(
+      module, llvm::Intrinsic::hivm_SQRT_f32, {});
+  ICT_DEBUG("SSQRT_f32Func intrinsic create over\n");
+  mlir::Value res = sSqrtF32Op.getRes();
+  mlir::Value operand = sSqrtF32Op.getOperand();
+  if (mlirValueToLLVMValueMap.find(operand) != mlirValueToLLVMValueMap.end()) {
+    ICT_ERROR("operand found in mlirValueToLLVMValueMap! It's a scalar, should not vectorization.\n");
+    exit(-1);
+  }
+  if (mlirValueToLLVMValueMap.find(res) != mlirValueToLLVMValueMap.end()) {
+    ICT_ERROR("res found in mlirValueToLLVMValueMap! It's a scalar, should not vectorization.\n");
+    exit(-1);
+  }
+
+  llvm::Value *operandValue = moduleTranslation.lookupValue(operand);
+  CHECK_NULLPTR(operandValue);
+
+  // Create VRSQRT intrinsic call.
+  SmallVector<llvm::Value *, 1> SSQRTF32Args;
+  SSQRTF32Args.push_back(operandValue);
+  auto inst = builder.CreateCall(SSQRT_f32Func, SSQRTF32Args);
+  moduleTranslation.mapValue(res) = inst;
+}
+
 
 // Because the VSqrtF32Op need convert to rsqrt + rec, so we implement it separately.
 void NPUDialectLLVMIRTranslationInterface::translateVSqrtF32Op(

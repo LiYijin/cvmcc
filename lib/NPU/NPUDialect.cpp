@@ -101,6 +101,16 @@ void VSqrtF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
   VSqrtF32Op::build(builder, state, resType, operand, numElements);
 }
 
+//===----------------------------------------------------------------------===//
+// SSQRTF32Op
+//===----------------------------------------------------------------------===//
+
+void SSQRTF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
+                      Value operand) {
+  auto resType = operand.getType();
+  SSQRTF32Op::build(builder, state, resType, operand);
+}
+
 void VMaxF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
                       Value lhs, Value rhs, IntegerAttr numElements) {
   auto resType = lhs.getType();

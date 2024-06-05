@@ -120,6 +120,20 @@ def VSqrtF32Op : NPU_Op<"vsqrt_f32", [Pure]> {
   ];
 }
 
+def SSQRTF32Op : NPU_Op<"ssqrt_f32", [Pure]> {
+  let summary = "Scalar float32 sqrt operation";
+  let description = [{
+    The `ssqrt_f32` operation compute sqrt value of input scalar.
+  }];
+
+  let arguments = (ins F32:$operand);
+  let results = (outs F32:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$operand)>
+  ];
+}
+
 def VMaxF32Op : NPU_Op<"vmax_f32", [Pure]> {
   let summary = "Vector float32 max operation";
   let description = [{
