@@ -20,6 +20,8 @@ class Pass;
 void populateGPUFuncToLLVMPatterns(RewritePatternSet &patterns, LLVMTypeConverter &typeConverter,
                                     std::string gpuTarget);
 
+void populatePartPolygeistToLLVMPatterns(RewritePatternSet &patterns,
+                                         LLVMTypeConverter &typeConverter);
 
 } // namespace mlir
 

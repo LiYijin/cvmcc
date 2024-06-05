@@ -7,6 +7,8 @@
 
 #include "polygeist/Passes/GPUNPULowering.h"
 #include "NPU/NPUDialect.h"
+#include "polygeist/Dialect.h"
+#include "polygeist/Ops.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/Support/Casting.h"
@@ -130,6 +132,7 @@ public:
   LogicalResult 
   matchAndRewrite(gpu::GPUFuncOp gpuFuncOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    ICT_DEBUG("lalalalalalalalalalalala \n");
     ICT_DEBUG("myGPUFuncOpLowering::matchAndRewrite() entering, the gpuFuncOp: ");
     gpuFuncOp.dump();
     ICT_DEBUG("myGPUFuncOpLowering::matchAndRewrite() entering, the gpuFuncOp: end");
@@ -161,6 +164,184 @@ public:
   }
 };
 
+Type myMYMYMYConvertMemrefElementTypeForLLVMPointer(
+    MemRefType type, const LLVMTypeConverter &converter) {
+  Type converted = converter.convertType(type.getElementType());
+  if (!converted)
+    return Type();
+
+  if (type.getRank() == 0) {
+    return converted;
+  }
+
+  // Only the leading dimension can be dynamic.
+  if (llvm::any_of(type.getShape().drop_front(), ShapedType::isDynamic))
+    return Type();
+
+  // Only identity layout is supported.
+  // TODO: detect the strided layout that is equivalent to identity
+  // given the static part of the shape.
+  if (!type.getLayout().isIdentity())
+    return Type();
+
+  if (type.getRank() > 0) {
+    for (int64_t size : llvm::reverse(type.getShape().drop_front()))
+      converted = LLVM::LLVMArrayType::get(converted, size);
+  }
+  return converted;
+}
+
+
+struct MySubIndexOpLowering : public ConvertOpToLLVMPattern<mlir::polygeist::SubIndexOp> {
+  using ConvertOpToLLVMPattern<mlir::polygeist::SubIndexOp>::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(mlir::polygeist::SubIndexOp subViewOp, OpAdaptor transformed,
+                  ConversionPatternRewriter &rewriter) const override {
+    ICT_DEBUG("GPUNPULowering.cpp::MySubIndexOpLowering::matchAndRewrite(): enter.\n");
+    auto loc = subViewOp.getLoc();
+
+    if (!subViewOp.getSource().getType().isa<MemRefType>()) {
+      llvm::errs() << " func: " << subViewOp->getParentOfType<func::FuncOp>()
+                   << "\n";
+      llvm::errs() << " sub: " << subViewOp << " - " << subViewOp.getSource()
+                   << "\n";
+    }
+    auto sourceMemRefType = subViewOp.getSource().getType().cast<MemRefType>();
+
+    auto viewMemRefType = subViewOp.getType().cast<MemRefType>();
+
+    if (transformed.getSource().getType().isa<LLVM::LLVMPointerType>()) {
+      SmallVector<Value, 2> indices = {transformed.getIndex()};
+      auto t = transformed.getSource().getType().cast<LLVM::LLVMPointerType>();
+      auto elTy = myMYMYMYConvertMemrefElementTypeForLLVMPointer(
+          subViewOp.getSource().getType(), *getTypeConverter());
+      if (viewMemRefType.getShape().size() !=
+          sourceMemRefType.getShape().size()) {
+        auto zero = rewriter.create<arith::ConstantIntOp>(loc, 0, 64);
+        indices.push_back(zero);
+      }
+      assert(t.isOpaque());
+      if (!elTy.isa<LLVM::LLVMArrayType, LLVM::LLVMStructType>())
+        assert(indices.size() == 1);
+      auto ptr = rewriter.create<LLVM::GEPOp>(loc, t, elTy,
+                                              transformed.getSource(), indices);
+      std::vector ptrs = {ptr.getResult()};
+      rewriter.replaceOpWithNewOp<LLVM::BitcastOp>(
+          subViewOp, LLVM::LLVMPointerType::get(subViewOp.getContext(), 6),
+          ptrs);
+      llvm::errs() << "GPUNPULowering.cpp::MySubIndexOpLowering::matchAndRewrite(): run OK.\n";
+      return success();
+    }
+
+    MemRefDescriptor targetMemRef(transformed.getSource());
+    Value prev = targetMemRef.alignedPtr(rewriter, loc);
+    Value idxs[] = {transformed.getIndex()};
+
+    llvm::errs() << "GPUNPULowering.cpp::MySubIndexOpLowering::matchAndRewrite(): not 1. run OK.\n";
+
+    SmallVector<Value, 4> sizes;
+    SmallVector<Value, 4> strides;
+
+    if (sourceMemRefType.getShape().size() !=
+        viewMemRefType.getShape().size()) {
+      if (sourceMemRefType.getShape().size() !=
+          viewMemRefType.getShape().size() + 1) {
+        return failure();
+      }
+      size_t sz = 1;
+      for (size_t i = 1; i < sourceMemRefType.getShape().size(); i++) {
+        if (sourceMemRefType.getShape()[i] == ShapedType::kDynamic)
+          return failure();
+        sz *= sourceMemRefType.getShape()[i];
+      }
+      Value cop = rewriter.create<LLVM::ConstantOp>(
+          loc, idxs[0].getType(),
+          rewriter.getIntegerAttr(idxs[0].getType(), sz));
+      idxs[0] = rewriter.create<LLVM::MulOp>(loc, idxs[0], cop);
+      for (size_t i = 1; i < sourceMemRefType.getShape().size(); i++) {
+        sizes.push_back(targetMemRef.size(rewriter, loc, i));
+        strides.push_back(targetMemRef.stride(rewriter, loc, i));
+      }
+    } else {
+      for (size_t i = 0; i < sourceMemRefType.getShape().size(); i++) {
+        sizes.push_back(targetMemRef.size(rewriter, loc, i));
+        strides.push_back(targetMemRef.stride(rewriter, loc, i));
+      }
+    }
+
+    // nexRef.setOffset(targetMemRef.offset());
+    // nexRef.setSize(targetMemRef.size());
+    // nexRef.setStride(targetMemRef.stride());
+
+    if (false) {
+      Value baseOffset = targetMemRef.offset(rewriter, loc);
+      Value stride = targetMemRef.stride(rewriter, loc, 0);
+      Value offset = transformed.getIndex();
+      Value mul = rewriter.create<LLVM::MulOp>(loc, offset, stride);
+      baseOffset = rewriter.create<LLVM::AddOp>(loc, baseOffset, mul);
+      targetMemRef.setOffset(rewriter, loc, baseOffset);
+    }
+
+    MemRefDescriptor nexRef = createMemRefDescriptor(
+        loc, subViewOp.getType(), targetMemRef.allocatedPtr(rewriter, loc),
+        rewriter.create<LLVM::GEPOp>(loc, prev.getType(), prev, idxs), sizes,
+        strides, rewriter);
+
+    rewriter.replaceOp(subViewOp, {nexRef});
+    llvm::errs() << "GPUNPULowering.cpp::MySubIndexOpLowering::matchAndRewrite(): not 2. run OK.\n";
+    return success();
+  }
+};
+
+struct MyMemref2PointerOpLowering
+    : public ConvertOpToLLVMPattern<mlir::polygeist::Memref2PointerOp> {
+  using ConvertOpToLLVMPattern<mlir::polygeist::Memref2PointerOp>::ConvertOpToLLVMPattern;
+
+  MyMemref2PointerOpLowering(LLVMTypeConverter &converter)
+      : ConvertOpToLLVMPattern<mlir::polygeist::Memref2PointerOp>(converter) {}
+
+  LogicalResult
+  matchAndRewrite(mlir::polygeist::Memref2PointerOp op, OpAdaptor transformed,
+                  ConversionPatternRewriter &rewriter) const override {
+    ICT_DEBUG("GPUNPULowering.cpp::MyMemref2PointerOpLowering::matchAndRewrite(): enter.\n");
+    auto loc = op.getLoc();
+
+    auto LPT = op.getType().cast<LLVM::LLVMPointerType>();
+    auto space0 = op.getSource().getType().dyn_cast<MemRefType>().getMemorySpaceAsInt();
+    if (transformed.getSource().getType().isa<LLVM::LLVMPointerType>()) {
+      mlir::Value ptr = rewriter.create<LLVM::BitcastOp>(
+          loc, LLVM::LLVMPointerType::get(op.getContext(), 6),
+          transformed.getSource());
+      if (6 != LPT.getAddressSpace())
+        ptr = rewriter.create<LLVM::AddrSpaceCastOp>(loc, LPT, ptr);
+      rewriter.replaceOp(op, {ptr});
+      llvm::errs() << "GPUNPULowering.cpp::MyMemref2PointerOpLowering::matchAndRewrite(): run OK.\n";
+      return success();
+    }
+
+    // MemRefDescriptor sourceMemRef(operands.front());
+    MemRefDescriptor targetMemRef(
+        transformed.getSource()); // MemRefDescriptor::undef(rewriter, loc,
+                                  // targetDescTy);
+
+    // Offset.
+    Value baseOffset = targetMemRef.offset(rewriter, loc);
+    Value ptr = targetMemRef.alignedPtr(rewriter, loc);
+    Value idxs[] = {baseOffset};
+    ptr = rewriter.create<LLVM::GEPOp>(loc, ptr.getType(), ptr, idxs);
+    ptr = rewriter.create<LLVM::BitcastOp>(
+        loc, LLVM::LLVMPointerType::get(op.getContext(), space0), ptr);
+    if (space0 != LPT.getAddressSpace())
+      ptr = rewriter.create<LLVM::AddrSpaceCastOp>(loc, LPT, ptr);
+  
+    llvm::errs() << "GPUNPULowering.cpp::MyMemref2PointerOpLowering::matchAndRewrite(): not run OK.\n";
+
+    rewriter.replaceOp(op, {ptr});
+    return success();
+  }
+};
+
 
 void mlir::populateGPUFuncToLLVMPatterns(RewritePatternSet &patterns,
                                          LLVMTypeConverter &typeConverter,
@@ -170,4 +351,9 @@ void mlir::populateGPUFuncToLLVMPatterns(RewritePatternSet &patterns,
       /*allocaAddrSpace=*/0,
       StringAttr::get(&typeConverter.getContext(),
                       NVVM::NVVMDialect::getKernelFuncAttrName()));
+}
+
+void mlir::populatePartPolygeistToLLVMPatterns(RewritePatternSet &patterns,
+                                         LLVMTypeConverter &typeConverter) {
+  patterns.add<MySubIndexOpLowering, MyMemref2PointerOpLowering>(typeConverter);
 }

@@ -913,7 +913,28 @@ void ConvertPolygeistToNPUPass::convertModule(ModuleOp m) {
       }
     });
 
+    LLVMTypeConverter partPolygeistConverter(&getContext());
+    partPolygeistConverter.addConversion([&](MemRefType type) -> std::optional<Type> {
+      auto elementType = myConvertMemrefElementTypeForLLVMPointer(type, gpuFuncConverter);
+      if (!elementType) {
+        return Type();
+      }
+      if(type.getMemorySpaceAsInt() == 0)
+        return LLVM::LLVMPointerType::get(type.getContext(), 6);
+      if(type.getMemorySpaceAsInt() == 5)
+        return LLVM::LLVMPointerType::get(type.getContext(), 6);
+      else if(type.getMemorySpaceAsInt() == 6)
+        return LLVM::LLVMPointerType::get(type.getContext(), 6);
+      else {
+        ICT_ERROR("ConvertPolygeistToNPU:runOnOperation(): "
+                  "type.getMemorySpaceAsInt() != 0, 5 or 6\n");
+        ICT_ERROR("type.getMemorySpaceAsInt(): " << type.getMemorySpaceAsInt() << "\n");
+        exit(-1);
+      }
+    });
+
     populateCStyleMemRefLoweringPatterns(patterns, gpuFuncConverter);
+    populatePartPolygeistToLLVMPatterns(patterns, partPolygeistConverter);
     populateGPUFuncToLLVMPatterns(patterns, gpuFuncConverter, "cuda");
     cf::populateControlFlowToLLVMConversionPatterns(gpuFuncConverter, patterns);
     arith::populateArithToLLVMConversionPatterns(gpuFuncConverter, patterns);
