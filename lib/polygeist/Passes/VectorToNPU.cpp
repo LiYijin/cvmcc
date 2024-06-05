@@ -10,6 +10,7 @@
 
 #include "polygeist/Passes/VectorToNPU.h"
 #include "NPU/NPUDialect.h"
+#include "polygeist/Dialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/Support/Casting.h"
@@ -598,56 +599,64 @@ struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
 
 using MathExpToNPULowering = ArithUnaryOpToNPULowering<math::ExpOp, npu::VExpF32Op>;
 using MathTanhToNPULowering = ArithUnaryOpToNPULowering<math::TanhOp, npu::VTanhF32Op>;
+using MathRsqrtToNPULowering = ArithUnaryOpToNPULowering<math::RsqrtOp, npu::VRsqrtF32Op>;
 
-// For math.rsqrt 's scalar mode, we choose to use llvm.sqrt and llvm.fdiv, i.e.
-// use scalar unit compute sqrt, then div(1.0, sqrt_result), because this is
-// more accurate(than using vector unit to compute rsqrt directly). So we
-// process it separately, not using the template
-// class(ArithUnaryOpToNPULowering).
-struct MathRsqrtToNPULowering : public OpConversionPattern<math::RsqrtOp> {
-  using OpConversionPattern<math::RsqrtOp>::OpConversionPattern;
-  MathRsqrtToNPULowering(const LLVMTypeConverter &typeConverter,
-                            MLIRContext *ctx)
-      : OpConversionPattern<math::RsqrtOp>(typeConverter, ctx) {}
-  LogicalResult
-  matchAndRewrite(math::RsqrtOp rsqrtOp, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const final {
-    ICT_DEBUG("MathRsqrtToNPULowering: process op: \n");
-    rsqrtOp.dump();
-    // QUESTION: Here should use adaptor.getOperand() or rsqrtOp.getOperand()?
-    auto operandValue = rsqrtOp.getOperand();
-    auto operandType = operandValue.getType();
-    auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
-    // using scalar mode.
-    if (!operandVecType) {
-      ICT_DEBUG("MathRsqrtToNPULowering: met scalar rsqrt op, need vector help process.\n");
-      // processing scalar rsqrt op. i.e.:
-      //    a = math.rsqrt(b);
-      // ->
-      //    c = llvm.sqrt(b);
-      //    a = divf(1.0, c);
-      Location loc = rsqrtOp.getLoc();
-      auto llvmSqrtF32Op =
-          rewriter.create<mlir::LLVM::SqrtOp>(loc, operandType, operandValue);
-      auto oneValue = rewriter.create<mlir::LLVM::ConstantOp>(
-          loc, rewriter.getF32Type(), rewriter.getF32FloatAttr(1.0));
-      auto divfOp = rewriter.create<mlir::LLVM::FDivOp>(
-          loc, rewriter.getF32Type(), oneValue, llvmSqrtF32Op);
-      rewriter.replaceOp(rsqrtOp, divfOp);
-      return success();
-    }
+// // For math.rsqrt 's scalar mode, we choose to use llvm.sqrt and llvm.fdiv, i.e.
+// // use scalar unit compute sqrt, then div(1.0, sqrt_result), because this is
+// // more accurate(than using vector unit to compute rsqrt directly). So we
+// // process it separately, not using the template
+// // class(ArithUnaryOpToNPULowering).
+// struct MathRsqrtToNPULowering : public OpConversionPattern<math::RsqrtOp> {
+//   using OpConversionPattern<math::RsqrtOp>::OpConversionPattern;
+//   MathRsqrtToNPULowering(const LLVMTypeConverter &typeConverter,
+//                             MLIRContext *ctx)
+//       : OpConversionPattern<math::RsqrtOp>(typeConverter, ctx) {}
+//   LogicalResult
+//   matchAndRewrite(math::RsqrtOp rsqrtOp, OpAdaptor adaptor,
+//                   ConversionPatternRewriter &rewriter) const final {
+//     ICT_DEBUG("MathRsqrtToNPULowering: process op: \n");
+//     rsqrtOp.dump();
+//     // QUESTION: Here should use adaptor.getOperand() or rsqrtOp.getOperand()?
+//     auto operandValue = rsqrtOp.getOperand();
+//     auto operandType = operandValue.getType();
+//     auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
+//     // using scalar mode.
+//     if (!operandVecType) {
+//       ICT_DEBUG("MathRsqrtToNPULowering: met scalar rsqrt op, need vector help process.\n");
+//       // processing scalar rsqrt op. i.e.:
+//       //    a = math.rsqrt(b);
+//       // ->
+//       //    c = llvm.sqrt(b);
+//       //    a = divf(1.0, c);
+//       Location loc = rsqrtOp.getLoc();
+//       // auto npuSSQRTF32Op = rewriter.create<mlir::npu::SSQRTF32Op>(
+//       //     loc, operandType, operandValue);
 
-    // Normally process vector unary op.
-    if (operandVecType.getShape().size() != 1) {
-      ICT_ERROR("MathRsqrtToNPULowering: vector shape size is not 1\n");
-      exit(-1);
-    }
-    auto numElements = operandVecType.getShape()[0];
-    rewriter.replaceOpWithNewOp<npu::VRsqrtF32Op>(
-        rsqrtOp, operandValue, rewriter.getI32IntegerAttr(numElements));
-    return success();
-  }
-};
+
+
+//       auto llvmSqrtF32Op =
+//           rewriter.create<mlir::LLVM::SqrtOp>(loc, operandType, operandValue);
+
+
+//       auto oneValue = rewriter.create<mlir::LLVM::ConstantOp>(
+//           loc, rewriter.getF32Type(), rewriter.getF32FloatAttr(1.0));
+//       auto divfOp = rewriter.create<mlir::LLVM::FDivOp>(
+//           loc, rewriter.getF32Type(), oneValue, llvmSqrtF32Op);
+//       rewriter.replaceOp(rsqrtOp, divfOp);
+//       return success();
+//     }
+
+//     // Normally process vector unary op.
+//     if (operandVecType.getShape().size() != 1) {
+//       ICT_ERROR("MathRsqrtToNPULowering: vector shape size is not 1\n");
+//       exit(-1);
+//     }
+//     auto numElements = operandVecType.getShape()[0];
+//     rewriter.replaceOpWithNewOp<npu::VRsqrtF32Op>(
+//         rsqrtOp, operandValue, rewriter.getI32IntegerAttr(numElements));
+//     return success();
+//   }
+// };
 
 struct MathSqrtToNPULowering : public OpConversionPattern<math::SqrtOp> {
   using OpConversionPattern<math::SqrtOp>::OpConversionPattern;
