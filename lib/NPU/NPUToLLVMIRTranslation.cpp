@@ -213,7 +213,9 @@ namespace TranslateNPUToLLVMSpace{
       for (auto &I : BB) {
         if (auto *phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
           if (phi->getType()->isPointerTy()) {
-            phiPtrs.push_back(phi);
+            auto ptrTy = dyn_cast<llvm::PointerType>(phi->getType());
+            if (ptrTy->getAddressSpace() == 6)
+              phiPtrs.push_back(phi);
           }
         }
       }

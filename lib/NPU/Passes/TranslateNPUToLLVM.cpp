@@ -228,14 +228,17 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
 
   // Demangle the function name
   std::string manglingName = F->getName().str();
-  if(manglingName.find("_kernel") != std::string::npos) {
+  bool hasKernelSuffix = false;
+  if(F->getName().ends_with("_kernel")) {
+    hasKernelSuffix = true;
     manglingName = manglingName.substr(0, manglingName.size() -
                                             std::string("_kernel").size());
   }
   
   std::string demangledName;
   demangleName(manglingName, demangledName);
-  demangledName += "_kernel";
+  if (hasKernelSuffix)
+    demangledName += "_kernel";
   F->setName(demangledName);
 
   // Print llvmModule to `npuIRDumpFile`

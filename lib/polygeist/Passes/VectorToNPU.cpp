@@ -283,9 +283,10 @@ struct MemRefAtomicRMWToNPULowering
 
     auto vectorValue = atomicRMWOp.getValue();
     if (!vectorValue.getType().isa<VectorType>()) {
-      ICT_ERROR(
-          "MemRefAtomicRMWToNPULowering: vector type is not a vector type\n");
-      exit(-1);
+      //ICT_ERROR(
+      //    "MemRefAtomicRMWToNPULowering: vector type is not a vector type\n");
+      //exit(-1);
+      return failure();
     }
 
     auto vecType = llvm::dyn_cast_if_present<VectorType>(vectorValue.getType());

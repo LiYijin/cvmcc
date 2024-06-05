@@ -1870,7 +1870,8 @@ MLIRScanner::EmitBuiltinOps(clang::CallExpr *expr) {
             true);
       }
       // add sqrtf
-      if (sr->getDecl()->getIdentifier() && sr->getDecl()->getName() == "sqrtf") {
+      if (sr->getDecl()->getIdentifier() &&
+          (sr->getDecl()->getName() == "sqrtf" || sr->getDecl()->getName() == "sqrt")) {
         std::vector<mlir::Value> args;
         for (auto a : expr->arguments()) {
           args.push_back(Visit(a).getValue(loc, builder));

@@ -844,6 +844,99 @@ public:
     return success();
   }
 };
+
+/// Try to match the kind of a memref.atomic_rmw to determine whether to use a
+/// lowering to llvm.atomicrmw or fallback to llvm.cmpxchg.
+static std::optional<LLVM::AtomicBinOp>
+matchSimpleAtomicOp(memref::AtomicRMWOp atomicOp) {
+  switch (atomicOp.getKind()) {
+  case arith::AtomicRMWKind::addf:
+    return LLVM::AtomicBinOp::fadd;
+  case arith::AtomicRMWKind::addi:
+    return LLVM::AtomicBinOp::add;
+  case arith::AtomicRMWKind::assign:
+    return LLVM::AtomicBinOp::xchg;
+  case arith::AtomicRMWKind::maximumf:
+    return LLVM::AtomicBinOp::fmax;
+  case arith::AtomicRMWKind::maxs:
+    return LLVM::AtomicBinOp::max;
+  case arith::AtomicRMWKind::maxu:
+    return LLVM::AtomicBinOp::umax;
+  case arith::AtomicRMWKind::minimumf:
+    return LLVM::AtomicBinOp::fmin;
+  case arith::AtomicRMWKind::mins:
+    return LLVM::AtomicBinOp::min;
+  case arith::AtomicRMWKind::minu:
+    return LLVM::AtomicBinOp::umin;
+  case arith::AtomicRMWKind::ori:
+    return LLVM::AtomicBinOp::_or;
+  case arith::AtomicRMWKind::andi:
+    return LLVM::AtomicBinOp::_and;
+  default:
+    return std::nullopt;
+  }
+  llvm_unreachable("Invalid AtomicRMWKind");
+}
+
+static StringRef demoteAtomicBinOp(LLVM::AtomicBinOp binOp) {
+  switch (binOp) {
+  case LLVM::AtomicBinOp::fadd:
+    return "llvm.fadd";
+  case LLVM::AtomicBinOp::add:
+    return "llvm.add";
+  case LLVM::AtomicBinOp::fmax:
+    return "llvn.fmax";
+  case LLVM::AtomicBinOp::max:
+    return "llvn.max";
+  case LLVM::AtomicBinOp::fmin:
+    return "llvn.fmin";
+  case LLVM::AtomicBinOp::min:
+    return "llvn.min";
+  default:
+    llvm_unreachable("Invalid AtomicBinOp");
+  }
+}
+
+struct CAtomicRMWOpLowering : public CLoadStoreOpLowering<memref::AtomicRMWOp> {
+  using CLoadStoreOpLowering<memref::AtomicRMWOp>::CLoadStoreOpLowering;
+
+  LogicalResult
+  matchAndRewrite(memref::AtomicRMWOp atomicOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto maybeKind = matchSimpleAtomicOp(atomicOp);
+    if (!maybeKind)
+      return failure();
+    auto dataPtr = getAddress(atomicOp, adaptor, rewriter);
+    if (!dataPtr)
+      return failure();
+
+    if (auto ptrTy = dyn_cast<LLVM::LLVMPointerType>(dataPtr.getType())) {
+      auto addrSpace = ptrTy.getAddressSpace();
+      if (addrSpace == 6) {
+        auto loc = atomicOp.getLoc();
+        // Expand atomic op to load-op-store sequence.
+        auto elemTy = typeConverter->convertType(atomicOp.getMemRefType().getElementType());
+        auto loadOp = rewriter.create<LLVM::LoadOp>(
+            loc, elemTy, dataPtr);
+        auto opName = demoteAtomicBinOp(*maybeKind);
+        auto op = rewriter.create(loc, rewriter.getStringAttr(opName), 
+              ArrayRef<Value>{loadOp, adaptor.getValue()}, ArrayRef<Type>{elemTy});
+        auto storeOp = rewriter.create<LLVM::StoreOp>(loc, op->getResult(0), dataPtr);
+        rewriter.replaceOp(atomicOp, op);
+        return success();
+      }
+
+      rewriter.replaceOpWithNewOp<LLVM::AtomicRMWOp>(
+          atomicOp, *maybeKind, dataPtr, adaptor.getValue(),
+          LLVM::AtomicOrdering::acq_rel);
+      return success();
+    }
+
+    return failure();
+  }
+};
+
+
 };
 
 /// Appends the patterns lowering operations from the Memref dialect to the LLVM
@@ -852,7 +945,8 @@ public:
 static void
 populateCStyleMemRefLoweringPatterns(RewritePatternSet &patterns,
                                      LLVMTypeConverter &typeConverter) {
-  patterns.add<CLoadOpLowering, CStoreOpLowering>(typeConverter);
+  patterns.add<CLoadOpLowering, CStoreOpLowering,
+               CAtomicRMWOpLowering>(typeConverter);
 }
 
 void ConvertPolygeistToNPUPass::convertModule(ModuleOp m) {
