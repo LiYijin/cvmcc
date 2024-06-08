@@ -1848,7 +1848,7 @@ MLIRScanner::EmitBuiltinOps(clang::CallExpr *expr) {
             true);
       }
       // add max
-      if (sr->getDecl()->getIdentifier() && sr->getDecl()->getName() == "max") {
+      if (sr->getDecl()->getIdentifier() && (sr->getDecl()->getName() == "max" || (sr->getDecl()->getName() == "fmaxf"))) {
         std::vector<mlir::Value> args;
         for (auto a : expr->arguments()) {
           args.push_back(Visit(a).getValue(loc, builder));

@@ -233,10 +233,22 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
                                             std::string("_kernel").size());
   }
   
-  std::string demangledName;
-  demangleName(manglingName, demangledName);
-  demangledName += "_kernel";
-  F->setName(demangledName);
+  // std::string demangledName;
+  // demangleName(manglingName, demangledName);
+  // demangledName += "_kernel";
+  // F->setName(demangledName);
+
+  // Append blocksize to function name
+  char *blockSizeStr = std::getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE");
+  if (blockSizeStr == NULL) {
+    ICT_ERROR(
+        "TranslateNPUToLLVMPass::processGpuModel: Cannot get POLYGEIST_GPU_KERNEL_BLOCK_SIZE from environment variable.");
+    exit(-1);
+  }
+  unsigned blockSize = std::stoi(blockSizeStr);
+  manglingName += "_blocksize" + std::to_string(blockSize);
+  manglingName += "_kernel";
+  F->setName(manglingName);
 
   // Print llvmModule to `npuIRDumpFile`
   // Note:: now only the last gpuModule will be printed to file, because it
