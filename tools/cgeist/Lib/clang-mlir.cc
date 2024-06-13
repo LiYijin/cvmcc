@@ -1837,7 +1837,7 @@ MLIRScanner::EmitBuiltinOps(clang::CallExpr *expr) {
             true);
       }
       // add tanh
-      if (sr->getDecl()->getIdentifier() && sr->getDecl()->getName() == "tanh") {
+      if (sr->getDecl()->getIdentifier() && (sr->getDecl()->getName() == "tanh" || sr->getDecl()->getName() == "tanhf")){
         std::vector<mlir::Value> args;
         for (auto a : expr->arguments()) {
           args.push_back(Visit(a).getValue(loc, builder));
