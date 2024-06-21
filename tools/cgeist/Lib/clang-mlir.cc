@@ -1826,7 +1826,8 @@ MLIRScanner::EmitBuiltinOps(clang::CallExpr *expr) {
       }
       if (sr->getDecl()->getIdentifier() &&
           (sr->getDecl()->getName() == "expf" ||
-           sr->getDecl()->getName() == "exp")) {
+           sr->getDecl()->getName() == "exp" || 
+           sr->getDecl()->getName() == "__expf")) {
         std::vector<mlir::Value> args;
         for (auto a : expr->arguments()) {
           args.push_back(Visit(a).getValue(loc, builder));

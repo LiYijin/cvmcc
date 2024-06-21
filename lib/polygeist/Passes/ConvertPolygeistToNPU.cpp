@@ -1164,12 +1164,6 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
     });
   }
 
-  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After replace "
-            "memref.alloca with addrspace 0 with addrspace 5:\n");
-  getOperation()->dump();
-  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After replace "
-            "memref.alloca with addrspace 0 with addrspace 5: end\n");
-
   {
     getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
       // Convert vector operations to NPU operations.
