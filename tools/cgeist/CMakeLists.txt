@@ -71,6 +71,8 @@ target_link_libraries(cgeist PRIVATE
   MLIRGPUTransforms
   MLIRTransforms
   MLIRSCFToControlFlow
+  MLIRSCFToEmitC
+  MLIREmitCDialect
   MLIRFuncToLLVM
   MLIRFunctionInterfaces
   MLIRAffineTransforms

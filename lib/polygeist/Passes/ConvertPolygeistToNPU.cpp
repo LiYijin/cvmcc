@@ -1217,12 +1217,12 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   getOperation()->dump();
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to NPU: end\n");
   
-  // Convert Dialects to LLVM dialect and Intrinsic dialects.
-  convertToLLVM();
+  // // Convert Dialects to LLVM dialect and Intrinsic dialects.
+  // convertToLLVM();
 
-  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to LLVM:\n");
-  getOperation()->dump();
-  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to LLVM: end\n");
+  // ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to LLVM:\n");
+  // getOperation()->dump();
+  // ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to LLVM: end\n");
   
 }
 

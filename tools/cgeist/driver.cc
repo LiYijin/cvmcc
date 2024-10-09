@@ -30,6 +30,7 @@
 #include "mlir/Conversion/MathToLLVM/MathToLLVM.h"
 #include "mlir/Conversion/OpenMPToLLVM/ConvertOpenMPToLLVM.h"
 #include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
+#include "mlir/Conversion/SCFToEmitC/SCFToEmitC.h"
 #include "mlir/Conversion/SCFToOpenMP/SCFToOpenMP.h"
 #include "mlir/Dialect/Affine/Passes.h"
 #include "mlir/Dialect/Async/IR/Async.h"
@@ -43,6 +44,7 @@
 #include "mlir/Dialect/OpenMP/OpenMPDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Transforms/Passes.h"
+#include "mlir/Dialect/EmitC/IR/EmitC.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OpImplementation.h"
@@ -52,6 +54,7 @@
 #include "mlir/InitAllPasses.h"
 #include "mlir/InitAllTranslations.h"
 #include "mlir/Pass/PassManager.h"
+#include "mlir/Target/Cpp/CppEmitter.h"
 #include "mlir/Target/LLVMIR/Dialect/All.h"
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.h"
@@ -111,6 +114,9 @@ static cl::opt<bool> WrapAndDeleteBarrier("wrap-and-delete-barrier",
 
 static cl::opt<std::string> NPUIRDumpFile("npu-ir-dump-file", cl::init(""),
                                           cl::desc("NPU IR dump file"));
+
+static cl::opt<std::string> CCEDumpFile("cce-dump-file", cl::init(""),
+                                        cl::desc("CCE dump file"));
 
 static cl::opt<bool>
     OutputIntermediateGPU("output-intermediate-gpu", cl::init(false),
@@ -546,7 +552,7 @@ int main(int argc, char **argv) {
   mlir::func::registerInlinerExtension(registry);
   polygeist::registerGpuSerializeToCubinPass();
   polygeist::registerGpuSerializeToHsacoPass();
-  mlir::registerNPUDialectTranslation(registry);
+  // mlir::registerNPUDialectTranslation(registry);
   mlir::registerAllDialects(registry);
   mlir::registerAllExtensions(registry);
   mlir::registerAllFromLLVMIRTranslations(registry);
@@ -570,6 +576,7 @@ int main(int argc, char **argv) {
   context.getOrLoadDialect<mlir::polygeist::PolygeistDialect>();
   context.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
   context.getOrLoadDialect<mlir::npu::NPUDialect>();
+  context.getOrLoadDialect<mlir::emitc::EmitCDialect>();
 
   LLVM::LLVMFunctionType::attachInterface<MemRefInsider>(context);
   LLVM::LLVMPointerType::attachInterface<MemRefInsider>(context);
@@ -1037,26 +1044,69 @@ int main(int argc, char **argv) {
         return 5;
       }
 
-      // Execute the 2 passes separately, to verify the correctness of the
-      // single pass.
+      // Convert scf, arith, etc. to EmitC dialect.
+      ICT_DEBUG("driver.cc: Before convert to EmitC dialect:\n");
+      module->dump();
+      ICT_DEBUG("driver.cc: Before convert to EmitC dialect: end\n");
 
-      mlir::PassManager mypm2(&context);
-      enablePrinting(mypm2);
-      mypm2.addPass(mlir::npu::createTranslateNPUToLLVMPass(NPUIRDumpFile, vectorizeSize));
-
-      mypm2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      mlir::PassManager mypm1(&context);
+      enablePrinting(mypm1);
+      mypm1.addPass(mlir::createConvertSCFToEmitCPass());
+      mypm1.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
-      mypm2.addPass(mlir::createSymbolDCEPass());
-      mypm2.addPass(mlir::createCSEPass());
-
-      if (mlir::failed(mypm2.run(module.get()))) {
+      mypm1.addPass(mlir::createSymbolDCEPass());
+      mypm1.addPass(mlir::createCSEPass());
+      if(mlir::failed(mypm1.run(module.get()))) {
         module->dump();
-        return 13;
+        return 14;
       }
       if (mlir::failed(mlir::verify(module.get()))) {
         module->dump();
         return 5;
       }
+      // print the module after convert to EmitC dialect.
+      ICT_DEBUG("driver.cc: After convert to EmitC dialect:\n");
+      module->dump();
+      ICT_DEBUG("driver.cc: After convert to EmitC dialect: end\n");
+
+      
+      std::unique_ptr<llvm::raw_fd_ostream> os;
+      if (CCEDumpFile != "") {
+        std::error_code err;
+        os.reset(new llvm::raw_fd_ostream(CCEDumpFile, err));
+        if (err) {
+          llvm::errs() << "Cannot open file \"" << CCEDumpFile << "\", "
+                       << err.message();
+          return -1;
+        }
+      }
+      llvm::raw_fd_ostream &out = os ? *os : llvm::outs();
+      emitc::translateToCpp(module.get(), out, false);
+      out.close();
+      ICT_DEBUG("driver.cc: After emitc::translateToCpp:\n");
+      
+
+
+      // // Execute the 2 passes separately, to verify the correctness of the
+      // // single pass.
+
+      // mlir::PassManager mypm2(&context);
+      // enablePrinting(mypm2);
+      // mypm2.addPass(mlir::npu::createTranslateNPUToLLVMPass(NPUIRDumpFile, vectorizeSize));
+
+      // mypm2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //     canonicalizerConfig, {}, {}));
+      // mypm2.addPass(mlir::createSymbolDCEPass());
+      // mypm2.addPass(mlir::createCSEPass());
+
+      // if (mlir::failed(mypm2.run(module.get()))) {
+      //   module->dump();
+      //   return 13;
+      // }
+      // if (mlir::failed(mlir::verify(module.get()))) {
+      //   module->dump();
+      //   return 5;
+      // }
       
       // TODO: Now, after generate Ascend intrinsic IR, simply exit the program.
       exit(0);
