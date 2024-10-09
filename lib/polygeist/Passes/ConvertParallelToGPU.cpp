@@ -2650,8 +2650,11 @@ struct CreateGPUModulePass
       Block::iterator insertPt(func->getNextNode());
       auto gpuModule = createKernelModule(gpuFunc, symbolTable);
       symbolTable.insert(gpuModule, insertPt);
+    }
 
-      // TODO: Erase kernelFuncs
+    // Erase kernelFuncs
+    for(auto func : kernelFuncs) {
+      func.erase();
     }
   }
 };
