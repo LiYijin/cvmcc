@@ -76,10 +76,11 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include "NPU/NPUDialect.h"
-#include "polygeist/Passes/VectorToNPU.h"
-#include "polygeist/Passes/GPUNPULowering.h"
 #include "NPU/MyDebug.h"
+#include "NPU/NPUDialect.h"
+#include "polygeist/Passes/Allocation.h"
+#include "polygeist/Passes/GPUNPULowering.h"
+#include "polygeist/Passes/VectorToNPU.h"
 #include <queue>
 
 using namespace mlir;
@@ -1209,6 +1210,24 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
             "applyPartialConversion failed!\n");
         exit(-1);
         return;
+      }
+    });
+  }
+
+  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): Before Memmory "
+            "Allocation:\n");
+  getOperation()->dump();
+  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): Before Memmory "
+            "Allocation: end\n");
+
+  /* reference: triton/include/triton/Analysis/Allocation.h */
+  {
+    getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
+      auto UBAllocation = Allocation(gpuFunc);
+      if (!UBAllocation.run()) {
+        ICT_ERROR(
+            "ConvertPolygeistToNPU:runOnOperation(): UBAllocation failed!\n");
+        exit(-1);
       }
     });
   }

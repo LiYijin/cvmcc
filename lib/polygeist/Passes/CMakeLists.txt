@@ -2,6 +2,7 @@ add_mlir_dialect_library(MLIRPolygeistTransforms
   ConvertToOpaquePtr.cpp
   AffineCFG.cpp
   AffineReduction.cpp
+  Allocation.cpp
   CanonicalizeFor.cpp
   LoopRestructure.cpp
   PolygeistMem2Reg.cpp
