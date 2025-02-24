@@ -117,7 +117,8 @@ static cl::opt<std::string> NPUIRDumpFile("npu-ir-dump-file", cl::init(""),
 
 static cl::opt<std::string> CCEDumpFile("cce-dump-file", cl::init(""),
                                         cl::desc("CCE dump file"));
-
+static cl::opt<std::string> BANGDumpFile("bang-dump-file", cl::init(""),
+                                        cl::desc("BANG dump file"));
 static cl::opt<bool>
     OutputIntermediateGPU("output-intermediate-gpu", cl::init(false),
                           cl::desc("Output intermediate gpu code"));
@@ -1076,6 +1077,15 @@ int main(int argc, char **argv) {
         os.reset(new llvm::raw_fd_ostream(CCEDumpFile, err));
         if (err) {
           llvm::errs() << "Cannot open file \"" << CCEDumpFile << "\", "
+                       << err.message();
+          return -1;
+        }
+      }
+      if (BANGDumpFile != "") {
+        std::error_code err;
+        os.reset(new llvm::raw_fd_ostream(BANGDumpFile, err));
+        if (err) {
+          llvm::errs() << "Cannot open file \"" << BANGDumpFile << "\", "
                        << err.message();
           return -1;
         }
