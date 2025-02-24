@@ -1,3 +1,4 @@
 [submodule "llvm-project"]
 	path = llvm-project
-	url = git@10.208.130.92:lishuaijiang/llvm.git
+	url = git@192.168.100.99:liyijin/llvm-project.git
+    branch = bang
