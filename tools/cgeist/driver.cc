@@ -1057,6 +1057,7 @@ int main(int argc, char **argv) {
           canonicalizerConfig, {}, {}));
       mypm1.addPass(mlir::createSymbolDCEPass());
       mypm1.addPass(mlir::createCSEPass());
+      mypm1.addPass(mlir::createCanonicalizerPass());
       if(mlir::failed(mypm1.run(module.get()))) {
         module->dump();
         return 14;
