@@ -29,6 +29,9 @@ std::unique_ptr<Pass> createLoopRestructurePass();
 std::unique_ptr<Pass> createInnerSerializationPass();
 std::unique_ptr<Pass> createSerializationPass();
 std::unique_ptr<Pass> replaceAffineCFGPass();
+std::unique_ptr<Pass> createMemRefAtomicToAffineStorePass();
+// TODO [DELETE]: This pass seems is not used now, it should be deleted?
+std::unique_ptr<Pass> createConvertVectorCreateMaskPass();
 std::unique_ptr<Pass> createOpenMPOptPass();
 std::unique_ptr<Pass> createCanonicalizeForPass();
 std::unique_ptr<Pass> createRaiseSCFToAffinePass();
@@ -54,6 +57,8 @@ createConvertPolygeistToNPUPass(unsigned vectorizeSize = 1);
 std::unique_ptr<Pass> createGetGPUModulesPass();
 std::unique_ptr<Pass> createWrapAndReplaceBarrierPass();
 std::unique_ptr<Pass> createCreateGPUModulePass();
+std::unique_ptr<Pass> createCallASVPass();
+std::unique_ptr<Pass> createConvertSCFParallelToAffineForPass();
 std::unique_ptr<Pass> createForBreakToWhilePass();
 std::unique_ptr<Pass>
 createConvertParallelToGPUPass1(std::string arch = "sm_60");

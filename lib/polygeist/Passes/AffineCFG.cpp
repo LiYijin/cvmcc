@@ -663,6 +663,68 @@ void fully2ComposeAffineMapAndOperands(PatternRewriter &builder, AffineMap *map,
   }
 }
 
+// This function is copied from above fully2ComposeAffineMapAndOperands(), in
+// MoveLoadToAffine and MoveStoreToAffine, if index of memref.load/store is
+// index, but is not valid dim(or symbol), we need to process this case.
+void affineLoadStoreFully2ComposeAffineMapAndOperands(
+    PatternRewriter &builder, AffineMap *map, SmallVectorImpl<Value> *operands,
+    DominanceInfo &DI) {
+  IRMapping indexMap;
+  for (auto op : *operands) {
+    SmallVector<IndexCastOp> attempt;
+    auto idx0 = op.getDefiningOp<IndexCastOp>();
+    attempt.push_back(idx0);
+    if (!idx0)
+      continue;
+
+    for (auto &u : idx0.getIn().getUses()) {
+      if (auto idx = dyn_cast<IndexCastOp>(u.getOwner()))
+        if (DI.dominates((Operation *)idx, &*builder.getInsertionPoint()))
+          attempt.push_back(idx);
+    }
+
+    for (auto idx : attempt) {
+      if (affine::isValidSymbol(idx)) {
+        indexMap.map(idx.getIn(), idx);
+        break;
+      }
+    }
+  }
+  assert(map->getNumInputs() == operands->size());
+  while (need(map, operands)) {
+    composeAffineMapAndOperands(map, operands, builder, DI);
+    assert(map->getNumInputs() == operands->size());
+  }
+  *map = simplifyAffineMap(*map);
+  for (auto &op : *operands) {
+    if (!op.getType().isIndex()) {
+      Operation *toInsert;
+      if (auto *o = op.getDefiningOp())
+        toInsert = o->getNextNode();
+      else {
+        auto BA = op.cast<BlockArgument>();
+        toInsert = &BA.getOwner()->front();
+      }
+
+      if (auto v = indexMap.lookupOrNull(op))
+        op = v;
+      else {
+        PatternRewriter::InsertionGuard B(builder);
+        builder.setInsertionPoint(toInsert);
+        llvm::errs() << "fully2ComposeAffineMapAndOperands(): op: \n";
+        op.dump();
+        llvm::errs() << "fully2ComposeAffineMapAndOperands(): op: end\n";
+        op = builder.create<IndexCastOp>(op.getLoc(), builder.getIndexType(),
+                                         op);
+      }
+    } else {
+      llvm::errs() << "fully2ComposeAffineMapAndOperands(): is index op: \n";
+      op.dump();
+      llvm::errs() << "fully2ComposeAffineMapAndOperands(): is index op: end\n";
+    }
+  }
+}
+
 void fully2ComposeIntegerSetAndOperands(PatternRewriter &builder,
                                         IntegerSet *set,
                                         SmallVectorImpl<Value> *operands,
@@ -1247,6 +1309,21 @@ struct MoveLoadToAffine : public OpRewritePattern<memref::LoadOp> {
     dimExprs.reserve(rank);
     for (unsigned i = 0; i < rank; ++i)
       dimExprs.push_back(rewriter.getAffineSymbolExpr(i));
+      // dimExprs.push_back(rewriter.getAffineDimExpr(i));
+
+    // TODO: [DELETE] the following commented codes seems useless, delete it?
+    // why add them, and why comment them? Should understand it and then delete.
+    // I can not remember the reason now...
+
+    // Why here use symbol rather than dim to represent index?
+    // The reason may be: (AFAIK)in affine dialect, symbol's priority is higher
+    // than dim's: a symbol must be a dim, so, if a value can be dim and symbol
+    // at the same time, it will be symbol;
+    // So here originally use symbol to represent index.
+    // 我给改成了使用dimCount来表示index, for the following using of ASV.
+    
+    // auto map = AffineMap::get(/*dimCount=*/rank, /*symbolCount=*/0, dimExprs,
+    //                           rewriter.getContext());
     auto map = AffineMap::get(/*dimCount=*/0, /*symbolCount=*/rank, dimExprs,
                               rewriter.getContext());
 
@@ -1287,10 +1364,18 @@ struct MoveStoreToAffine : public OpRewritePattern<memref::StoreOp> {
     // for zero-dimensional memrefs.
     SmallVector<AffineExpr, 4> dimExprs;
     dimExprs.reserve(rank);
+    // TODO: [DELETE] the following commented codes seems useless, delete it?
+    // why add them, and why comment them? Should understand it and then delete.
+    // I can not remember the reason now...
+
+    // The reason change here: as the comments in above MoveLoadToAffine.
     for (unsigned i = 0; i < rank; ++i)
       dimExprs.push_back(rewriter.getAffineSymbolExpr(i));
     auto map = AffineMap::get(/*dimCount=*/0, /*symbolCount=*/rank, dimExprs,
                               rewriter.getContext());
+    //   dimExprs.push_back(rewriter.getAffineDimExpr(i));
+    // auto map = AffineMap::get(/*dimCount=*/rank, /*symbolCount=*/0, dimExprs,
+    //                           rewriter.getContext());
     SmallVector<Value, 4> operands = store.getIndices();
 
     auto *scope = affine::getAffineScope(store)->getParentOp();
@@ -1553,7 +1638,69 @@ struct MoveIfToAffine : public OpRewritePattern<scf::IfOp> {
   }
 };
 
+struct MoveMemRefAtomicToAffineStore
+    : public OpRewritePattern<memref::AtomicRMWOp> {
+  using OpRewritePattern<memref::AtomicRMWOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(memref::AtomicRMWOp atomicOp,
+                                PatternRewriter &rewriter) const override {
+    if(!llvm::all_of(atomicOp.getIndices(), isValidIndex)) {
+      llvm::errs() << "MoveMemRefAtomicToAffineStore::matchAndRewrite(): "
+                      "atomicOp's indices are not valid\n";
+      return failure();
+    }
+    if (!atomicOp->getParentOfType<affine::AffineForOp>() &&
+        !atomicOp->getParentOfType<affine::AffineParallelOp>()) {
+      llvm::errs() << "MoveMemRefAtomicToAffineStore::matchAndRewrite(): "
+                      "atomicOp is not in AffineForOp or AffineParallelOp\n";
+      return failure();
+    }
+
+    auto memrefType = atomicOp.getMemref().getType().cast<MemRefType>();
+    int64_t rank = memrefType.getRank();
+
+    // Create identity map for memrefs with at least one dimension or () -> ()
+    // for zero-dimensional memrefs.
+    SmallVector<AffineExpr, 4> dimExprs;
+    dimExprs.reserve(rank);
+    for (unsigned i = 0; i < rank; ++i)
+      dimExprs.push_back(rewriter.getAffineSymbolExpr(i));
+    auto map = AffineMap::get(/*dimCount=*/0, /*symbolCount=*/rank, dimExprs,
+                              rewriter.getContext());
+    SmallVector<Value, 4> operands = atomicOp.getIndices();
+
+    auto *scope = affine::getAffineScope(atomicOp)->getParentOp();
+    DominanceInfo DI(scope);
+
+    fully2ComposeAffineMapAndOperands(rewriter, &map, &operands, DI);
+    affine::canonicalizeMapAndOperands(&map, &operands);
+
+    llvm::errs() << "MoveMemRefAtomicToAffineStore::matchAndRewrite(): "
+                    "map: \n";
+    map.dump();
+
+    auto affineStoreOp = rewriter.create<affine::AffineStoreOp>(
+        atomicOp.getLoc(), atomicOp.getValue(), atomicOp.getMemref(), map,
+        operands);
+    
+    // Add metadata "atomic_addf" to the new affine.store op.
+    affineStoreOp->setAttr("atomic_addf", rewriter.getUnitAttr());
+
+    llvm::errs() << "MoveMemRefAtomicToAffineStore::matchAndRewrite(): "
+                    "new affine.store op:\n";
+    affineStoreOp.dump();
+    llvm::errs() << "MoveMemRefAtomicToAffineStore::matchAndRewrite(): "
+                    "new affine.store op: end\n";
+    rewriter.eraseOp(atomicOp);
+    return success();
+  }
+};
+
 void AffineCFGPass::runOnOperation() {
+  llvm::errs() << "AffineCFGPass::runOnOperation(): before execute:\n";
+  getOperation()->dump();
+  llvm::errs() << "AffineCFGPass::runOnOperation(): before execute: end\n";
+
   mlir::RewritePatternSet rpl(getOperation()->getContext());
   rpl.add</*SimplfyIntegerCastMath, */ CanonicalizeAffineApply,
           CanonicalizeIndexCast,
@@ -1563,8 +1710,45 @@ void AffineCFGPass::runOnOperation() {
           CanonicalieForBounds>(getOperation()->getContext());
   GreedyRewriteConfig config;
   (void)applyPatternsAndFoldGreedily(getOperation(), std::move(rpl), config);
+
+  llvm::errs() << "AffineCFGPass::runOnOperation(): after execute:\n";
+  getOperation()->dump();
+  llvm::errs() << "AffineCFGPass::runOnOperation(): after execute: end\n";
 }
+
+namespace {
+struct MemRefAtomicToAffineStorePass
+    : public MemRefAtomicToAffineStoreBase<MemRefAtomicToAffineStorePass> {
+  void runOnOperation() override;
+};
+} // namespace
+
+void MemRefAtomicToAffineStorePass::runOnOperation() {
+  llvm::errs() << "MemRefAtomicToAffineStorePass::runOnOperation(): before execute:\n";
+  getOperation()->dump();
+  llvm::errs() << "MemRefAtomicToAffineStorePass::runOnOperation(): before execute: end\n";
+
+  mlir::RewritePatternSet rpl(getOperation()->getContext());
+  rpl.add<MoveMemRefAtomicToAffineStore>(getOperation()->getContext());
+  GreedyRewriteConfig config;
+  (void)applyPatternsAndFoldGreedily(getOperation(), std::move(rpl), config);
+
+  llvm::errs() << "MemRefAtomicToAffineStorePass::runOnOperation(): after execute:\n";
+  getOperation()->dump();
+  llvm::errs() << "MemRefAtomicToAffineStorePass::runOnOperation(): after execute: end\n";
+}
+  
 
 std::unique_ptr<Pass> mlir::polygeist::replaceAffineCFGPass() {
   return std::make_unique<AffineCFGPass>();
+}
+
+// 因为实现该功能, 需要构造affine.store, 涉及到构造其map,
+// 需要用到这里的一些函数, 所以选择在这个文件中新建了一个pass
+// 这个函数的功能: 把memref.atomic_rmw 替换为affine.store,
+// 以让后续ASV进行向量化; 因为ASV不能处理memref.atomic_rmw,
+// 只能处理affine的load/store.
+// 所以该pass 需要和CallASVPass一起使用;
+std::unique_ptr<Pass> mlir::polygeist::createMemRefAtomicToAffineStorePass() {
+  return std::make_unique<MemRefAtomicToAffineStorePass>();
 }

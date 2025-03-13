@@ -597,6 +597,13 @@ LogicalResult splitSubLoop(scf::ParallelOp op, PatternRewriter &rewriter,
   rewriter.eraseOp(&preLoop.getBody()->back());
   postLoop = rewriter.create<scf::ParallelOp>(op.getLoc(), innerLower,
                                               innerUpper, innerStep);
+  // if op has "from_CUDA_is_naturally_parallel_loop" metadata, inherit it.
+  if (op->hasAttr("from_CUDA_is_naturally_parallel_loop")) {
+    preLoop->setAttr("from_CUDA_is_naturally_parallel_loop",
+                     op->getAttr("from_CUDA_is_naturally_parallel_loop"));
+    postLoop->setAttr("from_CUDA_is_naturally_parallel_loop",
+                      op->getAttr("from_CUDA_is_naturally_parallel_loop"));
+  }
   rewriter.eraseOp(&postLoop.getBody()->back());
   return success();
 }

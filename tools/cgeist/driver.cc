@@ -596,6 +596,10 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  ICT_DEBUG("driver.cc: After parseMLIR, module:\n");
+  module->dump();
+  ICT_DEBUG("driver.cc: After parseMLIR, module: end\n");
+
   auto convertGepInBounds = [](llvm::Module &llvmModule) {
     for (auto &F : llvmModule) {
       for (auto &BB : F) {
@@ -788,6 +792,9 @@ int main(int argc, char **argv) {
       mlir::PassManager pm(&context);
       enablePrinting(pm);
       mlir::OpPassManager &optPM = pm.nest<mlir::func::FuncOp>();
+      // We need keep affine.locd/store/for for later ASV, so here comment out
+      // the LowerAffinePass. 
+      // Update: wrap之后，affine.for通不过verify, 所以还是先lower吧...
       optPM.addPass(mlir::createLowerAffinePass());
       optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
@@ -875,6 +882,41 @@ int main(int argc, char **argv) {
         module->dump();
         return 7;
       }
+    }
+
+    // {
+    //   llvm::errs() << "driver.cc: arrive here: before LICM.\n";
+    //   mlir::PassManager pm_LICM(&context);
+    //   enablePrinting(pm_LICM);
+    //   mlir::OpPassManager &optPM_LICM = pm_LICM.nest<mlir::func::FuncOp>();
+      
+    //   // optPM_LICM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+    //   //     canonicalizerConfig, {}, {}));
+    //   // optPM_LICM.addPass(mlir::createCSEPass());
+    //   // optPM_LICM.addPass(polygeist::createPolygeistMem2RegPass());
+    //   // optPM_LICM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+    //   //     canonicalizerConfig, {}, {}));
+    //   // optPM_LICM.addPass(mlir::createCSEPass());
+
+    //   addLICM(optPM_LICM);
+
+    //   // pm_LICM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+    //   //     canonicalizerConfig, {}, {}));
+    //   // pm_LICM.addPass(mlir::createCSEPass());
+    //   // pm_LICM.addPass(polygeist::createPolygeistMem2RegPass());
+    //   // pm_LICM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+    //   //     canonicalizerConfig, {}, {}));
+    //   // pm_LICM.addPass(mlir::createCSEPass());
+
+    //   if (mlir::failed(pm_LICM.run(module.get()))) {
+    //     module->dump();
+    //     return 701;
+    //   }
+    // }
+
+    if(mlir::failed(mlir::verify(module.get()))) {
+      module->dump();
+      return 71;
     }
 
     ICT_DEBUG("driver.cc: After return 7, module:\n");
@@ -970,6 +1012,9 @@ int main(int argc, char **argv) {
     }
     pm.addPass(mlir::createSymbolDCEPass());
 
+    // In order to comment out the createLowerAffinePass pass(we need Affine
+    // dialect for ASV), and I think we do not need InnerSerialize pass, so
+    // comment out the following codes.
     if (EmitGPU || EmitLLVM || !EmitAssembly || EmitOpenMPIR ||
         EmitLLVMDialect) {
       pm.addPass(mlir::createLowerAffinePass());
@@ -1006,6 +1051,50 @@ int main(int argc, char **argv) {
         exit(-1);
       }
 
+      // add ASV(affine-super-vectorize) pass here. Because in the original
+      // compile flow, the first pass in ConvertPolygeistToNPU is vectorize too.
+      // 因为ASV只能对affine.for进行向量化，所以在ASV之后，需要调AffineLower
+      // pass，将affine.for转换为scf.for，以适配后续的处理，所以不能调ASV不能在
+      // ConvertPolygeistToNPU中，需要独立出来成为一个pass，调完之后，再调AffineLower 
+      // pass。
+      // At here, the loop is affine.for, to be used by ASV.
+      mlir::PassManager mypm_ASV(&context);
+      enablePrinting(mypm_ASV);
+
+      mypm_ASV.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+          canonicalizerConfig, {}, {}));
+      mypm_ASV.addPass(mlir::createSymbolDCEPass());
+      mypm_ASV.addPass(mlir::createCSEPass());
+
+      mypm_ASV.addPass(polygeist::createConvertSCFParallelToAffineForPass());
+      mypm_ASV.addPass(polygeist::createRaiseSCFToAffinePass());
+      mypm_ASV.addPass(polygeist::replaceAffineCFGPass());
+      mypm_ASV.addPass(polygeist::createMemRefAtomicToAffineStorePass());
+      mypm_ASV.addPass(polygeist::createCallASVPass());
+      // // 在这加pass, 把vector.create_mask转为vector.broadcast等
+      // mypm_ASV.addPass(polygeist::createConvertVectorCreateMaskPass());
+      
+      mypm_ASV.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+          canonicalizerConfig, {}, {}));
+      mypm_ASV.addPass(mlir::createSymbolDCEPass());
+      mypm_ASV.addPass(mlir::createCSEPass());
+
+      mypm_ASV.addPass(mlir::createLowerAffinePass());
+      // At here, the loop is scf.for, to be used by the following
+      // passes.(Because the historical following codes are based on scf.for)
+
+      if (mlir::failed(mypm_ASV.run(module.get()))) {
+        module->dump();
+        return 121;
+      }
+      if (mlir::failed(mlir::verify(module.get()))) {
+        module->dump();
+        return 122;
+      }
+      
+
+
+
       mlir::PassManager mypm(&context);
       enablePrinting(mypm);
       // Note: because we do not need inline into host codes and outline, so we
@@ -1036,6 +1125,10 @@ int main(int argc, char **argv) {
         module->dump();
         return 5;
       }
+
+      ICT_DEBUG("driver.cc: after PolygeistToNPU and canonicalize pass:\n");
+      module->dump();
+      ICT_DEBUG("driver.cc: after PolygeistToNPU and canonicalize pass: end\n");
 
       // Execute the 2 passes separately, to verify the correctness of the
       // single pass.

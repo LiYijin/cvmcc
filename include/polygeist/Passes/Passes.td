@@ -9,6 +9,17 @@ def AffineCFG : Pass<"affine-cfg"> {
   let constructor = "mlir::polygeist::replaceAffineCFGPass()";
 }
 
+def MemRefAtomicToAffineStore : Pass<"memref-atomic-to-affine-store"> {
+  let summary = "Convert memref.atomic_rmw to affine.store to enable ASV";
+  let constructor = "mlir::polygeist::createMemRefAtomicToAffineStorePass()";
+}
+
+// TODO [DELETE]: This pass seems is not used now, it should be deleted?
+def ConvertVectorCreateMask : Pass<"convert-vector-create-mask"> {
+  let summary = "Convert vector.create_mask to vector.broadcast and so on";
+  let constructor = "mlir::polygeist::createConvertVectorCreateMaskPass()";
+}
+
 def PolygeistMem2Reg : Pass<"polygeist-mem2reg"> {
   let summary = "Replace scf.if and similar with affine.if";
   let constructor = "mlir::polygeist::createPolygeistMem2RegPass()";
@@ -138,6 +149,18 @@ def CreateGPUModulePass : Pass<"create-gpu-module-and-gpu-func", "mlir::ModuleOp
   let summary = "Create gpu module and gpu func";
   let constructor = "mlir::polygeist::createCreateGPUModulePass()";
   let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "gpu::GPUDialect"];
+}
+
+def CallASVPass : Pass<"call-asv", "mlir::ModuleOp"> {
+  let summary = "Call ASV(affine-super-vectorize) pass to vectorize affine loops";
+  let constructor = "mlir::polygeist::createCallASVPass()";
+  let dependentDialects = ["affine::AffineDialect"];
+}
+
+def ConvertSCFParallelToAffineForPass : Pass<"convert-scf-parallel-to-affine-for", "mlir::ModuleOp"> {
+  let summary = "Convert scf.parallel to affine.for, to enable ASV";
+  let constructor = "mlir::polygeist::createConvertSCFParallelToAffineForPass()";
+  let dependentDialects = ["scf::SCFDialect", "affine::AffineDialect"];
 }
 
 def InnerSerialization : Pass<"inner-serialize"> {

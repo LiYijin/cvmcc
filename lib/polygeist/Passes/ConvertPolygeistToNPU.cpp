@@ -439,7 +439,27 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
       // insert to velueVectorMap.
       mapValuesToVectorizedValues(definingOp, broadCastOp);
       return broadCastOp;
+    } else if(auto memrefLoadOp = dyn_cast<memref::LoadOp>(definingOp)) {
+      auto memrefType = memrefLoadOp.getMemRefType();
+      if (memrefType.getShape().size() == 1 && memrefType.getShape()[0] == 1 &&
+          memrefType.getMemorySpaceAsInt() == 5) {
+        // memref.load with size 1 and addrspace 5, generate a broadcast op.
+        OpBuilder builder(definingOp);
+        builder.setInsertionPointAfter(definingOp);
+        auto loc = definingOp->getLoc();
+        auto vectorType = VectorType::get({vectorizeSize}, operand.getType());
+        auto broadCastOp = builder.create<vector::BroadcastOp>(loc, vectorType, operand);
+        // insert to velueVectorMap.
+        mapValuesToVectorizedValues(definingOp, broadCastOp);
+        return broadCastOp;
+      } else {
+        ICT_ERROR("ConvertPolygeistToNPUPass::vectorizeOperand(): "
+                  "memref.load not meet requirements\n");
+        exit(-1);
+      }
     } else {
+      ICT_DEBUG("ConvertPolygeistToNPUPass::vectorizeOperand(): current operand: ");
+      operand.dump();
       ICT_ERROR("ConvertPolygeistToNPUPass::vectorizeOperand(): operand not "
               "found in valueVectorMap\n");
       exit(-1);
@@ -514,7 +534,38 @@ Operation *ConvertPolygeistToNPUPass::vectorFuncCallOp(func::CallOp funcCallOp) 
 bool ConvertPolygeistToNPUPass::shouldVectorize(Operation *op) {
   // get op's scf.parallel op.
   auto parentScfParallelOp = op->getParentOfType<scf::ParallelOp>();
-  CHECK_NULLPTR(parentScfParallelOp);
+  if (!parentScfParallelOp) {
+    // if op is a memref.load or memref.store, and its memref size is 1, and
+    // addrspace is 5, then should not vectorize.
+    // if there is other situations, should report error, check it.
+    if (auto memrefLoadOp = dyn_cast<memref::LoadOp>(op)) {
+      auto memrefType = memrefLoadOp.getMemRefType();
+      if (memrefType.getShape().size() == 1 &&
+          memrefType.getMemorySpaceAsInt() == 5 && memrefType.getShape()[0] == 1) {
+        return false;
+      } else {
+        ICT_ERROR(
+            "ConvertPolygeistToNPU:shouldVectorize(): "
+            "memref.load or memref.store do not meet requirements, check it!\n");
+        exit(-1);
+      }
+    } else if(auto memrefStoreOp = dyn_cast<memref::StoreOp>(op)) {
+      auto memrefType = memrefStoreOp.getMemRefType();
+      if (memrefType.getShape().size() == 1 &&
+          memrefType.getMemorySpaceAsInt() == 5 && memrefType.getShape()[0] == 1) {
+        return false;
+      } else {
+        ICT_ERROR(
+            "ConvertPolygeistToNPU:shouldVectorize(): "
+            "memref.load or memref.store do not meet requirements, check it!\n");
+        exit(-1);
+      }
+    } else {
+      ICT_ERROR("ConvertPolygeistToNPU:shouldVectorize(): "
+                "op is not in a scf.parallel, check it!\n");
+      exit(-1);
+    }
+  }
   if(parentScfParallelOp->getAttr("reduction")) {
     // This scf.parallel has already been marked as a reduction pattern.
     return false;
@@ -1020,7 +1071,7 @@ void ConvertPolygeistToNPUPass::convertModule(ModuleOp m) {
       else if(type.getMemorySpaceAsInt() == 6)
         return LLVM::LLVMPointerType::get(type.getContext(), 6);
       else {
-        ICT_ERROR("ConvertPolygeistToNPU:runOnOperation(): "
+        ICT_ERROR("ConvertPolygeistToNPU:convertModule(): "
                   "type.getMemorySpaceAsInt() != 0, 5 or 6\n");
         ICT_ERROR("type.getMemorySpaceAsInt(): " << type.getMemorySpaceAsInt() << "\n");
         exit(-1);
@@ -1108,31 +1159,31 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): Before execute: end\n");
   /// Vectorize.
   // TODO:: 可以先跳过包含scf.if 的func，这样简化一些
-  getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
-    if (vectorizeSize > 1) {
-      std::vector<Operation *> toVectorizedOps;
-      gpuFunc.walk<WalkOrder::PreOrder>([&](Operation *op) {
-        toVectorizedOps.push_back(op);
-      });
-      for(Operation *op : toVectorizedOps) {
-        vectorizeOneOperation(op);
-      }
-      for(Operation *op : toEraseOps) {
-        op->erase();
-      }
-      toEraseOps.clear();
-    }
+  // getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
+  //   if (vectorizeSize > 1) {
+  //     std::vector<Operation *> toVectorizedOps;
+  //     gpuFunc.walk<WalkOrder::PreOrder>([&](Operation *op) {
+  //       toVectorizedOps.push_back(op);
+  //     });
+  //     for(Operation *op : toVectorizedOps) {
+  //       vectorizeOneOperation(op);
+  //     }
+  //     for(Operation *op : toEraseOps) {
+  //       op->erase();
+  //     }
+  //     toEraseOps.clear();
+  //   }
 
-    // Now no inline and outline, so no need to convert scf.parallel to scf.for.
-    // // Convert block dim to scf.for loop wrapper
-    // wrapvectoriedBlockWithScfFor(gpuFunc);
+  //   // Now no inline and outline, so no need to convert scf.parallel to scf.for.
+  //   // // Convert block dim to scf.for loop wrapper
+  //   // wrapvectoriedBlockWithScfFor(gpuFunc);
 
-    convertScfParallelToScfFor(gpuFunc);
-  });
+  //   convertScfParallelToScfFor(gpuFunc);
+  // });
 
-  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After vectorize:\n");
-  getOperation()->dump();
-  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After vectorize: end\n");
+  // ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After vectorize:\n");
+  // getOperation()->dump();
+  // ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After vectorize: end\n");
 
   // Replace memref.alloca with addrspace 0(default) with addrspace 6(UB).
   // the memref.allocas with addrspace 0 are used to store the variables that
@@ -1226,6 +1277,109 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   
 }
 
+// TODO [DELETE]: This conversion is called by ConvertVectorCreateMaskPass, now
+// it seems also not used now, it should be deleted?
+
+// This pattern is copied from
+// VectorTransforms.cpp::VectorCreateMaskOpConversion, do some simplification.
+/// Conversion pattern for a `vector.create_mask` (0-D and 1-D only).
+struct VectorCreateMaskOpConversion : public OpRewritePattern<vector::CreateMaskOp> {
+  using OpRewritePattern<vector::CreateMaskOp>::OpRewritePattern;
+
+  // the following function is copied from the Arith/Utils/Utils.cpp, and do
+  // some simplification.
+  Value getValueOrCreateCastToIndexLike(OpBuilder &b, Location loc,
+                                        Type targetType, Value value) const {
+    if (value.getType() == targetType)
+      return value;
+    if(targetType.isIndex() || !(value.getType().isIndex())) {
+      // Now we assume the targetType == i32, and the value type is index type.
+      ICT_ERROR("getValueOrCreateCastToIndexLike(): targetType is index type "
+                "or value type is not index type!\n");
+      exit(-1);
+    }
+    return b.create<arith::IndexCastOp>(loc, targetType, value);
+  }
+
+  // This function is copied from the
+  // VectorTransforms.cpp::buildVectorComparison(), and do some simplification.
+  // Helper that returns a vector comparison that constructs a mask:
+  //     mask = [0,1,..,n-1] + [o,o,..,o] < [b,b,..,b]
+  //
+  // If `dim == 0` then the result will be a 0-D vector.
+  //
+  // NOTE: The LLVM::GetActiveLaneMaskOp intrinsic would provide an alternative,
+  //       much more compact, IR for this operation, but LLVM eventually
+  //       generates more elaborate instructions for this intrinsic since it
+  //       is very conservative on the boundary conditions.
+  Value buildVectorComparisonSimplify(PatternRewriter &rewriter,
+                                    Operation *op, int64_t dim, Value b) const {
+    auto loc = op->getLoc();
+    Type idxType = rewriter.getI32Type();
+    DenseIntElementsAttr indicesAttr = rewriter.getI32VectorAttr(
+        llvm::to_vector<8>(llvm::seq<int32_t>(0, dim)));
+    Value indices = rewriter.create<arith::ConstantOp>(loc, indicesAttr);
+    Value bound = getValueOrCreateCastToIndexLike(rewriter, loc, idxType, b);
+    Value bounds =
+        rewriter.create<vector::BroadcastOp>(loc, indices.getType(), bound);
+    // indices < bounds as the condition.
+    return rewriter.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt,
+                                          indices, bounds);
+  }
+
+  LogicalResult matchAndRewrite(vector::CreateMaskOp op,
+                                PatternRewriter &rewriter) const override {
+    auto dstType = op.getType();
+    ICT_DEBUG("VectorCreateMaskOpConversion::matchAndRewrite(): dstType: " << dstType << "\n");
+    if(cast<VectorType>(dstType).isScalable()) {
+      // TODO: 其实现在还不太清楚这个if判断是啥意思
+      ICT_ERROR("VectorCreateMaskOpConversion::matchAndRewrite(): scalable vector type!\n");
+      exit(-1);
+      // return failure();
+    }
+
+    int64_t rank = dstType.getRank();
+    ICT_DEBUG("VectorCreateMaskOpConversion::matchAndRewrite(): rank: " << rank << "\n");
+    if (rank > 1) {
+      ICT_ERROR("VectorCreateMaskOpConversion::matchAndRewrite(): rank > 1!\n");
+      exit(-1);
+      // return failure();
+    }
+    rewriter.replaceOp(op, buildVectorComparisonSimplify(rewriter, op,
+                                                         dstType.getDimSize(0),
+                                                         op.getOperand(0)));
+    return success();
+  }
+};
+
+namespace {
+struct ConvertVectorCreateMaskPass
+    : public ConvertVectorCreateMaskBase<ConvertVectorCreateMaskPass> {
+  void runOnOperation() override;
+};
+} // namespace
+
+void ConvertVectorCreateMaskPass::runOnOperation() {
+  llvm::errs() << "ConvertVectorCreateMaskPass::runOnOperation(): before execute:\n";
+  getOperation()->dump();
+  llvm::errs() << "ConvertVectorCreateMaskPass::runOnOperation(): before execute: end\n";
+
+  mlir::RewritePatternSet patterns(getOperation()->getContext());
+  patterns.add<VectorCreateMaskOpConversion>(getOperation()->getContext());
+  GreedyRewriteConfig config;
+  (void)applyPatternsAndFoldGreedily(getOperation(), std::move(patterns), config);
+  
+  llvm::errs() << "ConvertVectorCreateMaskPass::runOnOperation(): after execute:\n";
+  getOperation()->dump();
+  llvm::errs() << "ConvertVectorCreateMaskPass::runOnOperation(): after execute: end\n";
+}
+
 std::unique_ptr<Pass> mlir::polygeist::createConvertPolygeistToNPUPass(unsigned vectorizeSize) {
   return std::make_unique<ConvertPolygeistToNPUPass>(vectorizeSize);
+}
+
+
+// TODO [DELETE]: This pass seems is not used now, it should be deleted?
+std::unique_ptr<Pass> mlir::polygeist::createConvertVectorCreateMaskPass() {
+  return std::make_unique<ConvertVectorCreateMaskPass>();
 }

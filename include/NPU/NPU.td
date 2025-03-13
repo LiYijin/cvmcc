@@ -244,6 +244,19 @@ def NPU_MOVEVF32Op : NPU_Op<"movev_f32", [Pure]> {
   let results = (outs AnyVector:$res);
 }
 
+// Note: BroadCastI32Op and NPU_MOVEVF32Op are both used to broadcast, the 
+// different is only the type. The name change is for better understanding: 
+// because it will not just used for Ascend.
+def BroadCastI32Op : NPU_Op<"broadcast_i32", [Pure]> {
+  let summary = "broadcast int32 scalar to vector";
+  let description = [{
+    The `broadcast_i32` operation broadcast an i32 scalar to a vector.
+  }];
+
+  let arguments = (ins I32:$scalar, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+}
+
 def AllocaOp : NPU_Op<"alloca", [MemoryEffects<[MemAlloc]>]> {
   let summary = "Allocate memory on ub";
   let description = [{
@@ -317,6 +330,22 @@ def MovUBToOutOp : NPU_Op<"mov_ub_to_out", [MemoryEffects<[MemWrite]>]> {
     Arg<LLVM_AnyPointer, "the address to store data to", [MemWrite]>:$dstAddr, 
     AnyVector:$valueToStore, 
     I32Attr:$numElems
+  );
+
+}
+
+def MovUBToOutMaskedOp : NPU_Op<"mov_ub_to_out_masked", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Move data from UB to global memory with mask";
+  let description = [{
+    The `npu.mov_ub_to_out_masked` op represents storing data from ub to global
+    memory with mask.
+  }];
+
+  let arguments = (ins 
+    Arg<LLVM_AnyPointer, "the address to store data to", [MemWrite]>:$dstAddr, 
+    AnyVector:$valueToStore, 
+    I32Attr:$numElems,
+    AnyVector:$mask
   );
 
 }
