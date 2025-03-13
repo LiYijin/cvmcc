@@ -8,6 +8,8 @@
 #include "PassDetails.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Affine/Analysis/AffineAnalysis.h"
+#include "mlir/Dialect/Affine/Utils.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
@@ -2403,7 +2405,9 @@ struct GetGPUModulesPass
   }
 };
 
-/// Wrap kernel's code with scf.parallel, and replace nvvm.barrier0(i.e.
+/// NOTE: At beginning, we use scf.parallel to wrap kernel's code, but now, we
+/// use affine.for to wrap for using ASV(affine-super-vectorize).
+/// Wrap kernel's code with affine.for, and replace nvvm.barrier0(i.e.
 /// __syncthreads()) with polygeist.barrier.
 struct WrapAndReplaceBarrierPass
     : public WrapAndReplaceBarrierPassBase<WrapAndReplaceBarrierPass> {
@@ -2478,7 +2482,8 @@ struct WrapAndReplaceBarrierPass
       auto terminator = entryBlock->getTerminator();
       CHECK_NULLPTR(terminator);
 
-      // create scf.parallel.
+      // create scf.parallel, at later, before ASV, it should be transformed to
+      // affine.for, through raiseToAffine pass.
       OpBuilder builder(func);
       auto loc = func.getLoc();
       builder.setInsertionPointToEnd(entryBlock);
@@ -2489,6 +2494,9 @@ struct WrapAndReplaceBarrierPass
       auto scfParallelOp = builder.create<mlir::scf::ParallelOp>(
           loc, std::vector<Value>({zindex}),
           std::vector<Value>({blockDimIndex}), std::vector<Value>({oneIndex}));
+      // Add metadata "from_CUDA_is_naturally_parallel_loop" to scfParallelOp.
+      scfParallelOp->setAttr("from_CUDA_is_naturally_parallel_loop",
+                             builder.getUnitAttr());
       Block *scfParallelOpBlock = &(scfParallelOp.getRegion().front());
       builder.clone(*terminator);
 
@@ -2659,6 +2667,135 @@ struct CreateGPUModulePass
   }
 };
 
+struct CallASVPass : public CallASVPassBase<CallASVPass> {
+  void runOnOperation() override {
+    ICT_DEBUG("CallASVPass::runOnOperation(): before execute: \n");
+    getOperation()->dump();
+    ICT_DEBUG("CallASVPass::runOnOperation(): before execute: end\n");
+    auto m = getOperation();
+
+    m.walk([&](func::FuncOp funcOp) {
+      DenseSet<Operation *> parallelLoops;
+      affine::ReductionLoopMap reductionLoops;
+
+      funcOp.walk([&parallelLoops](affine::AffineForOp loop) {
+        auto V = loop->getAttr("from_CUDA_is_naturally_parallel_loop");
+        if (!V) {
+          return ;
+        }
+        parallelLoops.insert(loop);
+      });
+
+      auto vectorSizes = ArrayRef<int64_t>{8};
+      auto fastestVaryingPattern = ArrayRef<int64_t>{};
+      affine::vectorizeAffineLoops(funcOp, parallelLoops, vectorSizes,
+                                   fastestVaryingPattern, reductionLoops);
+    });
+    ICT_DEBUG("CallASVPass::runOnOperation(): after execute: \n");
+    getOperation()->dump();
+    ICT_DEBUG("CallASVPass::runOnOperation(): after execute: end\n");
+  }
+};  // end of CallASVPass
+
+struct SCFParallelToAffineFor : OpRewritePattern<scf::ParallelOp> {
+  using OpRewritePattern<scf::ParallelOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::ParallelOp parallelOp,
+                                PatternRewriter &rewriter) const override {
+    auto loc = parallelOp.getLoc();
+    auto lowerBound = parallelOp.getLowerBound();
+    auto upperBound = parallelOp.getUpperBound();
+    auto step = parallelOp.getStep();
+    auto lowerBoundInt = getConstantInteger(lowerBound[0]);
+    auto upperBoundInt = getConstantInteger(upperBound[0]);
+    auto stepInt = getConstantInteger(step[0]);
+    assert(lowerBoundInt && upperBoundInt && stepInt &&
+           "lowerBound, upperBound, step must be constant integers");
+
+    // rewriter.setInsertionPoint(parallelOp);
+    auto affineForOp = rewriter.create<affine::AffineForOp>(
+        loc, *lowerBoundInt, *upperBoundInt, *stepInt);
+    // Inherit the attribute "from_CUDA_is_naturally_parallel_loop".
+    if(parallelOp->hasAttr("from_CUDA_is_naturally_parallel_loop")) {
+      affineForOp->setAttr(
+          "from_CUDA_is_naturally_parallel_loop",
+          parallelOp->getAttr("from_CUDA_is_naturally_parallel_loop"));
+    }
+    auto mergedYieldOp =
+          cast<scf::YieldOp>(parallelOp.getRegion().front().getTerminator());
+    Block *affineForOpBlock = &(affineForOp.getRegion().front());
+
+    // The terminator is added if the iterator args are not provided.
+    // see the ::build method.
+    // First delete, and then add back.
+    if (affineForOp.getNumIterOperands() == 0) {
+      auto *affineYieldOp = affineForOpBlock->getTerminator();
+      rewriter.eraseOp(affineYieldOp);
+    }
+
+    SmallVector<Value> args;
+    rewriter.setInsertionPointToStart(&(affineForOp.getRegion().front()));
+    for(Value arg : affineForOp.getRegion().front().getArguments()) {
+      args.push_back(arg);
+    }
+    if(args.size() != parallelOp.getRegion().front().getNumArguments()) {
+      ICT_ERROR("SCFParallelToAffineFor::matchAndRewrite(): "
+                "args.size() != parallelOp.getRegion().front().getArguments()\n");
+      exit(-1);
+    }
+
+    rewriter.mergeBlocks(&parallelOp.getRegion().front(), &affineForOp.getRegion().front(),
+                         args);
+    rewriter.setInsertionPoint(mergedYieldOp);
+    rewriter.create<affine::AffineYieldOp>(mergedYieldOp.getLoc(), mergedYieldOp.getOperands());
+    rewriter.eraseOp(mergedYieldOp);
+    rewriter.replaceOp(parallelOp, affineForOp.getResults());
+    
+    llvm::errs() << "SCFParallelToAffineFor::matchAndRewrite(): after replaceOp: arrive here.\n";
+    return success();
+  }
+};
+
+struct ConvertSCFParallelToAffineForPass : public ConvertSCFParallelToAffineForPassBase<ConvertSCFParallelToAffineForPass> {
+  void runOnOperation() override {
+    ICT_DEBUG("ConvertSCFParallelToAffineForPass::runOnOperation(): before execute: \n");
+    getOperation()->dump();
+    ICT_DEBUG("ConvertSCFParallelToAffineForPass::runOnOperation(): before execute: end\n");
+
+    {
+      RewritePatternSet patterns(&getContext());
+      patterns.insert<SCFParallelToAffineFor>(&getContext());
+
+      LLVMConversionTarget target(getContext());
+      target.addLegalDialect<::mlir::affine::AffineDialect>();
+      target.addLegalDialect<::mlir::arith::ArithDialect>();
+      target.addLegalDialect<::mlir::memref::MemRefDialect>();
+      target.addLegalDialect<::mlir::scf::SCFDialect>();
+      target.addLegalDialect<::mlir::gpu::GPUDialect>();
+      target.addLegalDialect<::mlir::func::FuncDialect>();
+      target.addIllegalOp<scf::ParallelOp>();
+
+      if (failed(applyPartialConversion(getOperation(), target, std::move(patterns)))) {
+        ICT_ERROR("ConvertSCFParallelToAffineForPass::runOnOperation(): "
+                  "applyPartialConversion failed!\n");
+        exit(-1);
+      }
+
+      // Using applyPatternsAndFoldGreedily() is also OK.
+      // GreedyRewriteConfig config;
+      // if (failed(applyPatternsAndFoldGreedily(getOperation(), std::move(patterns), config))) {
+      //   ICT_ERROR("ConvertSCFParallelToAffineForPass::runOnOperation(): "
+      //             "applyPatternsAndFoldGreedily failed!\n");
+      //   exit(-1);
+      // }
+    }
+
+    ICT_DEBUG("ConvertSCFParallelToAffineForPass::runOnOperation(): after execute: \n");
+    getOperation()->dump();
+    ICT_DEBUG("ConvertSCFParallelToAffineForPass::runOnOperation(): after execute: end\n");
+  }
+};  // end of ConvertSCFParallelToAffineForPass
+
 } // namespace
 
 std::unique_ptr<Pass> mlir::polygeist::createMergeGPUModulesPass() {
@@ -2682,4 +2819,12 @@ std::unique_ptr<Pass> mlir::polygeist::createWrapAndReplaceBarrierPass() {
 
 std::unique_ptr<Pass> mlir::polygeist::createCreateGPUModulePass() {
   return std::make_unique<CreateGPUModulePass>();
+}
+
+std::unique_ptr<Pass> mlir::polygeist::createCallASVPass() {
+  return std::make_unique<CallASVPass>();
+}
+
+std::unique_ptr<Pass> mlir::polygeist::createConvertSCFParallelToAffineForPass() {
+  return std::make_unique<ConvertSCFParallelToAffineForPass>();
 }

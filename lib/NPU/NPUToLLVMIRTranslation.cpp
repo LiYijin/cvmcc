@@ -1,6 +1,8 @@
 // //=====-====- NPUToLLVMIRTranslation.cpp - Translate NPU to LLVM IR -=========//
 // //
 // // This file implements a translation between the NPU dialect and LLVM IR.
+// // NOTE: 因为我们要切换到CCE后端了, 所以不再在往 LLVM IR的翻译上费功夫了, 
+// // 从NPU dialect 到 LLVM IR的这部分，先不继续往下做了
 // //
 // //===----------------------------------------------------------------------===//
 
@@ -173,11 +175,14 @@
 //     }
 //   }
 
+//   // Because the `createGetAddrInstCall()` function is declared and defined in
+//   // `NPUDialectLLVMIRTranslationInterface`, here is outside of the class, so
+//   // here defined a new function `IRBuildercreateGetAddrInstCall()`. The
+//   // function body is the same as the `createGetAddrInstCall()` function.
 //   llvm::CallInst *IRBuildercreateGetAddrInstCall(llvm::IRBuilder<> &builder,
 //                                                  llvm::Module *module,
 //                                                  llvm::Type *ubPtrType,
 //                                                  unsigned numElements) {
-//     LLVMContext &context = module->getContext();
 
 //     Function *Callee = llvm::Intrinsic::getDeclaration(
 //         module, llvm::Intrinsic::hivm_GET_ADDR, ubPtrType);
@@ -337,6 +342,9 @@
 //   void translateMovUBToOutOp(mlir::npu::MovUBToOutOp op,
 //                              llvm::IRBuilderBase &builder,
 //                              LLVM::ModuleTranslation &moduleTranslation) const;
+//   void translateMovUBToOutMaskedOp(mlir::npu::MovUBToOutMaskedOp op,
+//                                      llvm::IRBuilderBase &builder,
+//                                      LLVM::ModuleTranslation &moduleTranslation) const;
 //   template <typename SrcNPUOp>
 //   void translateBinaryF32Op(SrcNPUOp op,
 //                             llvm::Intrinsic::HIVMIntrinsics npuIntrinsic,
@@ -363,6 +371,9 @@
 //   void translateMOVEVF32Op(mlir::npu::MOVEVF32Op moveVF32Op,
 //                            llvm::IRBuilderBase &builder,
 //                            LLVM::ModuleTranslation &moduleTranslation) const;
+//   void translateBroadCastI32Op(mlir::npu::BroadCastI32Op broadCastI32Op,
+//                                 llvm::IRBuilderBase &builder,
+//                                 LLVM::ModuleTranslation &moduleTranslation) const;
 //   void translateBlockIdOp(mlir::npu::BlockIdOp blockIdOp,
 //                           llvm::IRBuilderBase &builder,
 //                           LLVM::ModuleTranslation &moduleTranslation) const;
@@ -407,6 +418,16 @@
 //       ICT_DEBUG("Found MovUBToOutOp\n");
 //       translateMovUBToOutOp(movUBToOutOp, builder, moduleTranslation);
 //       return success();
+//     }
+//     if (mlir::npu::MovUBToOutMaskedOp movUBToOutMaskedOp =
+//             dyn_cast<mlir::npu::MovUBToOutMaskedOp>(opInst)) {
+//       ICT_DEBUG("Found MovUBToOutMaskedOp\n");
+//       ICT_ERROR("Error! Because we turned to CCE backend, we do not plan to "
+//                 "implement this function: translateMovUBToOutMaskedOp()\n");
+//       exit(-1);
+//       // translateMovUBToOutMaskedOp(movUBToOutMaskedOp, builder,
+//       //                             moduleTranslation);
+//       // return success();
 //     }
 //     if (mlir::npu::VAddF32Op vAddF32op =
 //             dyn_cast<mlir::npu::VAddF32Op>(opInst)) {
@@ -497,6 +518,16 @@
 //       moveVF32Op.dump();
 //       translateMOVEVF32Op(moveVF32Op, builder, moduleTranslation);
 //       return success();
+//     }
+//     if (mlir::npu::BroadCastI32Op broadCastI32Op =
+//             dyn_cast<mlir::npu::BroadCastI32Op>(opInst)) {
+//       ICT_DEBUG("Found BroadCastI32Op\n");
+//       broadCastI32Op.dump();
+//       ICT_ERROR("Error! Because we turned to CCE backend, we do not plan to "
+//                 "implement this function: translateBroadCastI32Op()\n");
+//       exit(-1);
+//       // translateBroadCastI32Op(broadCastI32Op, builder, moduleTranslation);
+//       // return success();
 //     }
 //     if (mlir::npu::BlockIdOp blockIdOp =
 //             dyn_cast<mlir::npu::BlockIdOp>(opInst)) {
@@ -1368,6 +1399,7 @@
 // void NPUDialectLLVMIRTranslationInterface::translateMovUBToOutOp(
 //     mlir::npu::MovUBToOutOp op, llvm::IRBuilderBase &builder,
 //     LLVM::ModuleTranslation &moduleTranslation) const {
+//   ICT_DEBUG("translateMovUBToOutOp(): current op: " << op << "\n");
 //   llvm::Module *module = builder.GetInsertBlock()->getModule();
 //   llvm::Function *MOV_UB_TO_OUTFunc = llvm::Intrinsic::getDeclaration(
 //       module, llvm::Intrinsic::hivm_MOV_UB_TO_OUT, {});
@@ -1383,11 +1415,22 @@
 //   }
 //   /// Get i8src: addrspace 6
 //   mlir::Value src = op.getValueToStore();
-//   if (mlirValueToLLVMValueMap.find(src) == mlirValueToLLVMValueMap.end()) {
-//     ICT_ERROR("src not found in mlirValueToLLVMValueMap\n");
+//   // if (mlirValueToLLVMValueMap.find(src) == mlirValueToLLVMValueMap.end()) {
+//   //   ICT_ERROR("src not found in mlirValueToLLVMValueMap\n");
+//   //   exit(-1);
+//   // }
+
+//   llvm::Value *i8src = nullptr;
+//   if (mlirValueToLLVMValueMap.find(src) != mlirValueToLLVMValueMap.end()) {
+//     i8src = mlirValueToLLVMValueMap[src];
+//   } else if(moduleTranslation.lookupValue(src) != nullptr) {
+//     i8src = moduleTranslation.lookupValue(src);
+//     ICT_DEBUG("translateMovUBToOutOp(): i8src found by moduleTranslation's map: " << *i8src << "\n");
+//   } else {
+//     ICT_ERROR("src can either not found in mlirValueToLLVMValueMap or moduleTranslation's map\n");
 //     exit(-1);
 //   }
-//   llvm::Value *i8src = mlirValueToLLVMValueMap[src];
+//   // llvm::Value *i8src = mlirValueToLLVMValueMap[src];
 
 //   /// Get config
 //   int64_t config = GetMovConfig();
@@ -1400,6 +1443,7 @@
 //   MOV_UB_TO_OUTArgs.push_back(i8src);
 //   MOV_UB_TO_OUTArgs.push_back(configValue);
 //   builder.CreateCall(MOV_UB_TO_OUTFunc, MOV_UB_TO_OUTArgs);
+//   ICT_DEBUG("translateMovUBToOutOp(): MOV_UB_TO_OUT intrinsic call create over\n");
 // }
 
 

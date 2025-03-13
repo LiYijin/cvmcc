@@ -34,6 +34,36 @@ struct VectorTransferWriteToNPULowering
   VectorTransferWriteToNPULowering(const LLVMTypeConverter &typeConverter, MLIRContext *ctx)
     : OpConversionPattern<vector::TransferWriteOp>(typeConverter, ctx) {}
 
+  // Value getMaskedNumElements(vector::TransferWriteOp writeOp, mlir::TypedValue<mlir::VectorType> &vecValue) const {
+  //   // auto maskNum = writeOp.getAttr("maskNum").cast<IntegerAttr>();
+  //   auto maskNumAttr = writeOp->getAttr("maskNum");
+  //   // get the writeOp's parent operation, and iterate it, find the op that has the same
+  //   // maskNum attribute, and has "generate_mask_op" attribute.
+  //   auto parentOp = writeOp->getParentOp();
+  //   Operation *maskOp = nullptr;
+  //   for(auto &op : parentOp->getRegion(0).front()) {
+  //     if(op.getAttr("maskNum") == maskNumAttr && op.getAttr("generate_mask_op")) {
+  //       maskOp = &op;
+  //       break;
+  //     }
+  //   }
+  //   if(maskOp == nullptr) {
+  //     ICT_ERROR("VectorTransferWriteToNPULowering: has not find maskOp!\n");
+  //     exit(-1);
+  //   }
+  //   if(dyn_cast<mlir::arith::MaxSIOp>(maskOp) == nullptr) {
+  //     ICT_ERROR("VectorTransferWriteToNPULowering: maskOp is not a MaxSIOp\n");
+  //     exit(-1);
+  //   }
+  //   auto maxSIOp = dyn_cast<mlir::arith::MaxSIOp>(maskOp);
+  //   // if(isa<mlir::IntegerType>(maxSIOp.getResult().getType())) {
+  //   //   // convert the result to IntegerType.
+  //   //   auto result = maxSIOp.getResult();
+  //   //   auto integerType = mlir::IntegerType::get(result.getContext(), 32);
+  //   // }
+  //   return maxSIOp.getResult();
+  // }
+
   LogicalResult matchAndRewrite(vector::TransferWriteOp writeOp,
                                 OpAdaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const final {
@@ -42,6 +72,42 @@ struct VectorTransferWriteToNPULowering
     if(!llvm::isa<MemRefType>(writeOp.getSource().getType())) {
       ICT_ERROR("VectorTransferWriteToNPULowering: source type is not a memref type");
       exit(-1);
+    }
+
+    if(writeOp->hasAttr("atomic_addf")) {
+      // This transfer_write is an atomic addf operation, we should lower it to
+      // npu.atomic_add_f32. The following code is copied from
+      // MemRefAtomicRMWToNPULowering, and changed a little for `writeOp`.
+
+      // Create gep instruction.
+      LLVM::GEPOp gepOp = rewriter.create<mlir::LLVM::GEPOp>(
+          writeOp.getLoc(),
+          mlir::LLVM::LLVMPointerType::get(writeOp.getContext(), 1),
+          writeOp.getSource().getType().getElementType(), adaptor.getSource(),
+          adaptor.getIndices());
+
+      auto vectorValue = writeOp.getVector();
+      if (!vectorValue.getType().isa<VectorType>()) {
+        //ICT_ERROR(
+        //    "MemRefAtomicRMWToNPULowering: vector type is not a vector type\n");
+        //exit(-1);
+        return failure();
+      }
+
+      auto vecType = llvm::dyn_cast_if_present<VectorType>(vectorValue.getType());
+      CHECK_NULLPTR(vecType);
+      if (vecType.getShape().size() != 1) {
+        ICT_ERROR("VectorTransferWriteToNPULowering: vector shape is not 1\n");
+        exit(-1);
+      }
+
+      auto numElements = vecType.getShape()[0];
+
+      rewriter.create<mlir::npu::AtomicAddF32Op>(writeOp.getLoc(), gepOp,
+                                                vectorValue, numElements);
+      rewriter.eraseOp(writeOp);
+
+      return success();
     }
     
     // get adaptor.getSource()'s addrspace.
@@ -72,8 +138,29 @@ struct VectorTransferWriteToNPULowering
     if (srcPtrAddrspace == 1) {
       // If the source pointer's addrspace is 1, we should use npu.mov_ub_to_out
       // to move the data from UB to global memory.
-      rewriter.replaceOpWithNewOp<mlir::npu::MovUBToOutOp>(
-          writeOp, gepOp, vecValue, numElements);
+      // if(writeOp->getAttr("maskNum") == nullptr) {
+      //   ICT_DEBUG("VectorTransferWriteToNPULowering: this writeOp has no mask\n");
+      //   rewriter.replaceOpWithNewOp<mlir::npu::MovUBToOutOp>(
+      //       writeOp, gepOp, vecValue, numElements);
+      // } else {
+      //   ICT_DEBUG("VectorTransferWriteToNPULowering: this writeOp has mask\n");
+      //   auto numElements = getMaskedNumElements(writeOp, vecValue);
+      //   rewriter.replaceOpWithNewOp<mlir::npu::MovUBToOutVariableOp>(
+      //       writeOp, gepOp, vecValue, numElements);
+      // }
+
+      // if writeOp has mask, replace op with npu::MovUBToOutMaskedOp,
+      // otherwise, replace it with npu::MovUBToOutOp.
+      if(writeOp.getMask() != nullptr) {
+        rewriter.replaceOpWithNewOp<mlir::npu::MovUBToOutMaskedOp>(
+            writeOp, gepOp, vecValue, numElements, writeOp.getMask());
+      } else {
+        rewriter.replaceOpWithNewOp<mlir::npu::MovUBToOutOp>(
+            writeOp, gepOp, vecValue, numElements);
+      }
+      
+      // rewriter.replaceOpWithNewOp<mlir::npu::MovUBToOutOp>(
+      //     writeOp, gepOp, vecValue, numElements);
     } else if (srcPtrAddrspace == 6) {
       // If the source pointer's addrspace is 6, we should use
       // npu.mov_ub_to_ub_write to move the data from UB(vector) to UB(ptr)
@@ -378,17 +465,17 @@ struct MemRefAllocaToNPULowering : public OpConversionPattern<memref::AllocaOp> 
 };
     
 
-// TODO: Mov `vectorBroadcastToNPULowering` to above Vector dialect segment.
-struct vectorBroadcastToNPULowering
+// TODO: Mov `VectorBroadcastToNPULowering` to above Vector dialect segment.
+struct VectorBroadcastToNPULowering
     : public OpConversionPattern<vector::BroadcastOp> {
   using OpConversionPattern<vector::BroadcastOp>::OpConversionPattern;
-  vectorBroadcastToNPULowering(const LLVMTypeConverter &typeConverter, MLIRContext *ctx)
+  VectorBroadcastToNPULowering(const LLVMTypeConverter &typeConverter, MLIRContext *ctx)
     : OpConversionPattern<vector::BroadcastOp>(typeConverter, ctx) {}
 
   LogicalResult
   matchAndRewrite(vector::BroadcastOp broadcastOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
-    ICT_DEBUG("vectorBroadcastToNPULowering: process op: \n");
+    ICT_DEBUG("VectorBroadcastToNPULowering: process op: \n");
     broadcastOp.dump();
     auto sourceValue = broadcastOp.getSource();
     auto resVectorValue = broadcastOp.getVector();
@@ -396,12 +483,32 @@ struct vectorBroadcastToNPULowering
     auto resVectorTypePtr = llvm::dyn_cast_if_present<VectorType>(resVectorType);
     if (!resVectorTypePtr) return success();
     if(resVectorTypePtr.getShape().size() != 1) {
-      ICT_ERROR("vectorBroadcastToNPULowering: vector shape size is not 1\n");
+      ICT_ERROR("VectorBroadcastToNPULowering: vector shape size is not 1\n");
       exit(-1);
     }
     auto numElements = resVectorTypePtr.getShape()[0];
-    rewriter.replaceOpWithNewOp<npu::MOVEVF32Op>(
+    // check the sourceValue's type, if is float, use npu.movevf32.
+    auto sourceType = sourceValue.getType();
+    if (sourceType.isa<FloatType>()) {
+      rewriter.replaceOpWithNewOp<npu::MOVEVF32Op>(
         broadcastOp, resVectorTypePtr, sourceValue, rewriter.getI32IntegerAttr(numElements));
+    } else if(sourceType.isa<IntegerType>()) {
+      // check sourceType's bitwidth, if is 32, use npu.movevi32.
+      auto sourceIntType = sourceType.cast<IntegerType>();
+      if ((sourceIntType.isSigned() || sourceIntType.isSignless()) &&
+          sourceIntType.getWidth() == 32) {
+        rewriter.replaceOpWithNewOp<npu::BroadCastI32Op>(
+            broadcastOp, resVectorTypePtr, sourceValue,
+            rewriter.getI32IntegerAttr(numElements));
+      } else {
+        ICT_ERROR("VectorBroadcastToNPULowering: sourceValue is Integer, but not i32!\n");
+        exit(-1);
+      }
+    } else {
+      ICT_ERROR("VectorBroadcastToNPULowering: sourceValue's type is not float or integer\n");
+      exit(-1);
+    }
+    
 
     return success();
   }
@@ -721,7 +828,7 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
   patterns.add<MemRefAllocaToNPULowering,
                VectorTransferReadToNPULowering,
                VectorTransferWriteToNPULowering,
-               vectorBroadcastToNPULowering,
+               VectorBroadcastToNPULowering,
                ArithAddFToNPULowering, 
                ArithSubFToNPULowering,
                ArithMulFToNPULowering,

@@ -426,6 +426,15 @@ bool collectEffects(Operation *op,
 bool getEffectsBefore(Operation *op,
                       SmallVectorImpl<MemoryEffects::EffectInstance> &effects,
                       bool stopAtBarrier) {
+  // llvm::errs() << "getEffectsBefore(): \n";
+  // llvm::errs() << "  op: " << *op << "\n";
+  // if(op->getBlock() == nullptr) {
+  //   llvm::errs() << "  op->getBlock() is nullptr\n";
+  // }
+  // llvm::errs() << "  op->getBlock(): ";
+  // (*(op->getBlock())).print(llvm::errs());
+  // llvm::errs() << "  &op->getBlock()->front(): " << &op->getBlock()->front()
+  //              << "\n";
   if (op != &op->getBlock()->front())
     for (Operation *it = op->getPrevNode(); it != nullptr;
          it = it->getPrevNode()) {
@@ -443,6 +452,18 @@ bool getEffectsBefore(Operation *op,
 
   if (isa<scf::ParallelOp, affine::AffineParallelOp>(op->getParentOp()))
     return true;
+  // if(auto scfForOp = dyn_cast<scf::ForOp>(op->getParentOp())) {
+  //   auto V = scfForOp->getAttr("from_CUDA_is_naturally_parallel_loop");
+  //   if(V) {
+  //     return true;
+  //   }
+  // }
+  // if(auto affineForOp = dyn_cast<affine::AffineForOp>(op->getParentOp())) {
+  //   auto V = affineForOp->getAttr("from_CUDA_is_naturally_parallel_loop");
+  //   if(V) {
+  //     return true;
+  //   }
+  // }
 
   // As we didn't hit another barrier, we must check the predecessors of this
   // operation.
@@ -484,6 +505,18 @@ bool getEffectsAfter(Operation *op,
 
   if (isa<scf::ParallelOp, affine::AffineParallelOp>(op->getParentOp()))
     return true;
+  // if(auto scfForOp = dyn_cast<scf::ForOp>(op->getParentOp())) {
+  //   auto V = scfForOp->getAttr("from_CUDA_is_naturally_parallel_loop");
+  //   if(V) {
+  //     return true;
+  //   }
+  // }
+  // if(auto affineForOp = dyn_cast<affine::AffineForOp>(op->getParentOp())) {
+  //   auto V = affineForOp->getAttr("from_CUDA_is_naturally_parallel_loop");
+  //   if(V) {
+  //     return true;
+  //   }
+  // }
 
   // As we didn't hit another barrier, we must check the predecessors of this
   // operation.
