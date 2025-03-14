@@ -94,7 +94,9 @@ struct ConvertPolygeistToNPUPass
   std::vector<Operation *> toEraseOps;
   void runOnOperation() override;
   Operation *vectorizeMemrefLoad(memref::LoadOp loadOp);
+  Operation *vectorizeLLVMLoad(LLVM::LoadOp loadOp);
   Operation *vectorizeMemrefStore(memref::StoreOp storeOp);
+  Operation *vectorizeLLVMStore(LLVM::StoreOp storeOp);
   Operation *vectorGeneralOp(Operation *op);
   Operation *vectorFuncCallOp(func::CallOp funcCallOp);
   Operation *vectorizeOneOperation(Operation *op);
@@ -103,7 +105,7 @@ struct ConvertPolygeistToNPUPass
   void insertMap(Operation *op, Operation *newOp);
   void wrapvectoriedBlockWithScfFor(gpu::GPUFuncOp gpuFunc);
   void convertScfParallelToScfFor(gpu::GPUFuncOp gpuFunc);
-  scf::ForOp replaceOldScfForWithNewIterArg(scf::ForOp oldForOp, Value newIterArg);
+  scf::ForOp replaceOldScfForWithNewIterArgs(scf::ForOp oldForOp, ArrayRef<Value> newIterArgs);
   void convertToLLVM();
   void convertModule(ModuleOp m);
   bool shouldVectorize(Operation *op);
@@ -149,6 +151,33 @@ bool ConvertPolygeistToNPUPass::opARelatedWithValueB(Operation *opA,
   return opAIsRelated;
 }
 
+namespace {
+  bool isLoopInvariant(Value val, mlir::LoopLikeOpInterface loop) {
+    if (loop.isDefinedOutsideOfLoop(val))
+      return true;
+  
+    auto defOp = val.getDefiningOp();
+    if (!defOp) {
+      return val.getParentRegion() != loop.getLoopRegions().front();
+    }
+    
+    if (defOp->hasTrait<OpTrait::ConstantLike>())
+      return true;
+    
+    if (llvm::all_of(defOp->getOperands(), [&](Value operand) {
+      return isLoopInvariant(operand, loop);
+    })) return true;
+  
+    return false;
+  }
+  
+  bool isLoopInvariant(Value val) {
+    auto scfPar = val.getParentRegion()->getParentOfType<scf::ParallelOp>();
+    assert(scfPar != nullptr);
+    return isLoopInvariant(val, cast<LoopLikeOpInterface>(scfPar.getOperation()));
+  }
+  }
+
 // Actually, I haven’t figured out how to generally identify the situation where
 // `memref.load` needs to be converted to `llvm.load` + ``vector.broadcast`. Now
 // it's in the form of pattern matching, for softmax's case:
@@ -162,13 +191,29 @@ bool ConvertPolygeistToNPUPass::opARelatedWithValueB(Operation *opA,
 bool ConvertPolygeistToNPUPass::shouldVectorizeMemrefLoadOp(
     memref::LoadOp loadOp) {
   // Check if the loadOp's offset is a arith.index_cast.
-  if (loadOp.getIndices().size() != 1) {
-    // Here report error, just because I haven't met this situation, I need to
-    // know and check the case if it exists.
-    ICT_ERROR("ConvertPolygeistToNPU:shouldVectorizeMemrefLoadOp(): "
-              "loadOp.getIndices().size() != 1\n");
-    exit(-1);
+  // if (loadOp.getIndices().size() != 1) {
+  //   // Here report error, just because I haven't met this situation, I need to
+  //   // know and check the case if it exists.
+  //   ICT_ERROR("ConvertPolygeistToNPU:shouldVectorizeMemrefLoadOp(): "
+  //             "loadOp.getIndices().size() != 1\n");
+  //   exit(-1);
+  // }
+
+  // Scalar loading is loop invariant, just broadcast it as a vector.
+  if (loadOp.getIndices().size() == 0)
+    return false;
+
+  for (auto index : loadOp.getIndices().drop_front()) {
+    if (!isLoopInvariant(index)) {
+      // Here report error, since we could only vectorize the outer-most
+      // dimension, so the inner dimensions, if any exist, should all be
+      // loop invariant!!
+      ICT_ERROR("ConvertPolygeistToNPU:shouldVectorizeMemrefLoad(): "
+                "inner indices of loadOp must be loop invariant!\n");
+      exit(-1);
+    }
   }
+
   auto index = loadOp.getIndices()[0];
   CHECK_NULLPTR(index);
   auto indexOp = index.getDefiningOp();
@@ -225,6 +270,42 @@ bool ConvertPolygeistToNPUPass::shouldVectorizeMemrefLoadOp(
     }
   }
   return true;
+}
+
+
+Operation *ConvertPolygeistToNPUPass::vectorizeLLVMLoad(LLVM::LoadOp loadOp) {
+  OpBuilder builder(loadOp);
+  builder.setInsertionPointAfter(loadOp);
+
+  auto loc = loadOp.getLoc();
+  auto elementType = loadOp.getType();
+  auto vectorType = VectorType::get({vectorizeSize}, elementType);
+  auto addr = loadOp.getAddr();
+
+  if (isLoopInvariant(addr)) {
+    auto vectorBroadcastOp = builder.create<vector::BroadcastOp>(loc, vectorType, loadOp.getResult());
+
+    // insertMap(loadOp, vectorBroadcastOp);
+    loadOp->replaceUsesWithIf(vectorBroadcastOp->getResults(), [&](auto &operand) {
+      return !isa<vector::BroadcastOp>(operand.getOwner());
+    });
+    return vectorBroadcastOp;
+  }
+
+  SmallVector<int64_t> shape{ShapedType::kDynamic};
+
+  Value memref = builder.create<polygeist::Pointer2MemrefOp>(loc,
+      MemRefType::get(shape, elementType), addr);
+
+  Value zero = builder.create<arith::ConstantOp>(loc, builder.getIndexAttr(0));
+  auto permutationMap = AffineMap::getMultiDimIdentityMap(1, builder.getContext());
+  auto newLoadOp = builder.create<vector::TransferReadOp>(
+      loadOp.getLoc(), vectorType, memref,
+      ValueRange{zero}, permutationMap);
+
+  insertMap(loadOp, newLoadOp);
+  loadOp.replaceAllUsesWith(newLoadOp.getResult());
+  return newLoadOp;
 }
 
 Operation *ConvertPolygeistToNPUPass::vectorizeMemrefLoad(memref::LoadOp loadOp) {
@@ -324,9 +405,40 @@ Operation *ConvertPolygeistToNPUPass::vectorizeMemrefStore(memref::StoreOp store
   exit(-1);
 }
 
+Operation *ConvertPolygeistToNPUPass::vectorizeLLVMStore(LLVM::StoreOp storeOp) {
+  OpBuilder builder(storeOp);
+  builder.setInsertionPointAfter(storeOp);
+
+  auto loc = storeOp.getLoc();
+  auto elementType = storeOp.getValue().getType();
+  auto vectorType = VectorType::get({vectorizeSize}, elementType);
+  auto addr = storeOp.getAddr();
+
+  if (!isLoopInvariant(addr)) {
+    Value vector = storeOp.getValue();
+    if (!isa<VectorType>(elementType))
+      vector = builder.create<vector::BroadcastOp>(loc, vectorType, storeOp.getValue());
+
+    SmallVector<int64_t> shape{ShapedType::kDynamic};
+
+    Value memref = builder.create<polygeist::Pointer2MemrefOp>(loc,
+        MemRefType::get(shape, elementType), addr);
+    Value zero = builder.create<arith::ConstantOp>(loc, builder.getIndexAttr(0));
+    auto permutationMap = AffineMap::getMultiDimIdentityMap(1, builder.getContext());
+
+    auto newStoreOp = builder.create<vector::TransferWriteOp>(
+        storeOp.getLoc(), vector, memref, ValueRange{zero}, permutationMap);
+    
+    storeOp->erase();
+    return newStoreOp;
+  }
+
+  return storeOp;
+}
+
 scf::ForOp
-ConvertPolygeistToNPUPass::replaceOldScfForWithNewIterArg(scf::ForOp oldForOp,
-                                                          Value newIterArg) {
+ConvertPolygeistToNPUPass::replaceOldScfForWithNewIterArgs(scf::ForOp oldForOp,
+                                                           ArrayRef<Value> newIterArgs) {
   OpBuilder builder(oldForOp);
   builder.setInsertionPoint(oldForOp);
   auto loc = oldForOp.getLoc();
@@ -336,30 +448,34 @@ ConvertPolygeistToNPUPass::replaceOldScfForWithNewIterArg(scf::ForOp oldForOp,
   Value upperBound = oldForOp.getUpperBound();
   Value step = oldForOp.getStep();
   auto newForOp =
-      builder.create<scf::ForOp>(loc, lowerBound, upperBound, step, newIterArg);
+      builder.create<scf::ForOp>(loc, lowerBound, upperBound, step, newIterArgs);
   builder.setInsertionPointToStart(newForOp.getBody());
   // TODO: there may be 1 more yield op, if so, delete.
   newForOp.getBody()->getOperations().splice(
       newForOp.getBody()->begin(), oldForOp.getBody()->getOperations());
   iv.replaceAllUsesWith(newForOp.getInductionVar());
 
-  if (oldForOp.getRegionIterArgs().size() != 1) {
-    ICT_ERROR("ConvertPolygeistToNPUPass::replaceOldScfForWithNewIterArg(): "
-              "oldForOp.getRegionIterArgs().size() != 1\n");
-    exit(-1);
-  }
-  auto oldBlockIterArg = oldForOp.getRegionIterArg(0);
-  oldBlockIterArg.replaceAllUsesWith(newIterArg);
+  // if (oldForOp.getRegionIterArgs().size() != 1) {
+  //   ICT_ERROR("ConvertPolygeistToNPUPass::replaceOldScfForWithNewIterArg(): "
+  //             "oldForOp.getRegionIterArgs().size() != 1\n");
+  //   exit(-1);
+  // }
 
-  if (oldForOp.getResults().size() != 1 || newForOp.getResults().size() != 1) {
-    ICT_ERROR("ConvertPolygeistToNPUPass::replaceOldScfForWithNewIterArg(): "
-              "oldForOp.getResults().size() != 1 || "
-              "newForOp.getResults().size() != 1\n");
-    exit(-1);
+  for (auto [idx, oldBlockIterArg] : llvm::enumerate(oldForOp.getRegionIterArgs())) {
+    oldBlockIterArg.replaceAllUsesWith(newForOp.getRegionIterArg(idx));
   }
-  auto oldForOpResult = oldForOp.getResult(0);
-  auto newForOpResult = newForOp.getResult(0);
-  oldForOpResult.replaceAllUsesWith(newForOpResult);
+
+  // if (oldForOp.getResults().size() != 1 || newForOp.getResults().size() != 1) {
+  //   ICT_ERROR("ConvertPolygeistToNPUPass::replaceOldScfForWithNewIterArg(): "
+  //             "oldForOp.getResults().size() != 1 || "
+  //             "newForOp.getResults().size() != 1\n");
+  //   exit(-1);
+  // }
+
+  for (auto oldForOpResult : oldForOp.getResults()) {
+    auto i = oldForOpResult.getResultNumber();
+    oldForOpResult.replaceAllUsesWith(newForOp.getResult(i));
+  }
 
   oldForOp.erase();
 
@@ -389,17 +505,33 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
 
         if(auto scfForOp = dyn_cast<scf::ForOp>(parentOp)) {
           // is scf.for's block argument.
-          auto forthOperand = scfForOp->getOperand(3);
-          CHECK_NULLPTR(forthOperand);
-          mlir::Value vectorizedForthOperand;
-          if (!valueVectorMap.count(forthOperand)) {
-            vectorizedForthOperand = vectorizeOperand(forthOperand);
-          } else {
-            vectorizedForthOperand = valueVectorMap[forthOperand];
-          }
+          // auto forthOperand = scfForOp->getOperand(3);
+          // CHECK_NULLPTR(forthOperand);
+          // mlir::Value vectorizedForthOperand;
+          // if (!valueVectorMap.count(forthOperand)) {
+          //   vectorizedForthOperand = vectorizeOperand(forthOperand);
+          // } else {
+          //   vectorizedForthOperand = valueVectorMap[forthOperand];
+          // }
+          // scf::ForOp newForOp =
+          //     replaceOldScfForWithNewIterArg(scfForOp, vectorizedForthOperand);
+          // return newForOp.getRegionIterArg(0);
+
+          auto iterOperands = llvm::to_vector<>(scfForOp->getOperands().drop_front(3));
+          assert(iterOperands.size() > 0);
+          
+          auto vectorizedIterOperands = llvm::map_to_vector(iterOperands, [&](Value operand) {
+            if (!valueVectorMap.count(operand)) {
+              return vectorizeOperand(operand);
+            } else {
+              return valueVectorMap[operand];
+            }
+          });
+
           scf::ForOp newForOp =
-              replaceOldScfForWithNewIterArg(scfForOp, vectorizedForthOperand);
-          return newForOp.getRegionIterArg(0);
+              replaceOldScfForWithNewIterArgs(scfForOp, vectorizedIterOperands);
+          return newForOp.getBody()->getArgument(blockArg.getArgNumber());
+
         } else if(auto gpuFuncOp = dyn_cast<gpu::GPUFuncOp>(parentOp)) {
           // is gpu.func's block argument, i.e. is function argument.
           // TODO: Actually, the function argument has no relation with tid, so
@@ -545,6 +677,10 @@ Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
     return vectorizeMemrefLoad(loadOp);
   if (auto storeOp = llvm::dyn_cast<memref::StoreOp>(op))
     return vectorizeMemrefStore(storeOp);
+  if (auto loadOp = llvm::dyn_cast<LLVM::LoadOp>(op))
+    return vectorizeLLVMLoad(loadOp);
+  if (auto storeOp = llvm::dyn_cast<LLVM::StoreOp>(op))
+    return vectorizeLLVMStore(storeOp);
   if (auto addOp = dyn_cast<arith::AddFOp>(op))
     return vectorGeneralOp(addOp);
   if(auto subOp = dyn_cast<arith::SubFOp>(op))
@@ -949,6 +1085,9 @@ populateCStyleMemRefLoweringPatterns(RewritePatternSet &patterns,
                CAtomicRMWOpLowering>(typeConverter);
 }
 
+void populatePolygeistToLLVMConversionPatterns(LLVMTypeConverter &converter,
+                                               RewritePatternSet &patterns);
+
 void ConvertPolygeistToNPUPass::convertModule(ModuleOp m) {
   const auto &dataLayoutAnalysis = getAnalysis<DataLayoutAnalysis>();
   LowerToLLVMOptions options(&getContext(),
@@ -1177,7 +1316,7 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
               return Type();
             }
             if(type.getMemorySpaceAsInt() == 0)
-              return LLVM::LLVMPointerType::get(type.getContext(), 1);
+              return LLVM::LLVMPointerType::get(type.getContext());
             if(type.getMemorySpaceAsInt() == 5)
               return LLVM::LLVMPointerType::get(type.getContext(), 6);
             else if(type.getMemorySpaceAsInt() == 6)
@@ -1191,16 +1330,29 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
 
             // return LLVM::LLVMPointerType::get(type.getContext(), 1);
           });
+      // TransferConverter.addConversion(
+      //     [&](IndexType type) { return IntegerType::get(type.getContext(), 64); });
 
       populateVectorToNPUPatterns(patterns, getContext(), TransferConverter);
+      populatePolygeistToLLVMConversionPatterns(TransferConverter, patterns);
+
       LLVMConversionTarget target(getContext());
       target.addLegalDialect<::mlir::gpu::GPUDialect>();
-      // target.addLegalDialect<::mlir::arith::ArithDialect>();
       target.addLegalDialect<::mlir::npu::NPUDialect>();
+      target.addLegalDialect<::mlir::LLVM::LLVMDialect>();
+
+      target.addDynamicallyLegalDialect<mlir::arith::ArithDialect>([](auto op) {
+        for (auto type : op->getOperandTypes()) {
+          if (isa<VectorType>(type))
+            return false;
+        }
+        return true;
+      });
 
       target.addIllegalDialect<mlir::vector::VectorDialect>();
       target.addIllegalOp<mlir::gpu::BlockIdOp, mlir::gpu::ThreadIdOp>();
       target.addIllegalOp<mlir::memref::AllocaOp>();
+      target.addIllegalDialect<mlir::polygeist::PolygeistDialect>();
 
       if (failed(
               applyPartialConversion(gpuFunc, target, std::move(patterns)))) {

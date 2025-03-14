@@ -1056,6 +1056,7 @@ int main(int argc, char **argv) {
       mypm1.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
       mypm1.addPass(mlir::createSymbolDCEPass());
+      mypm1.addPass(mlir::createLoopInvariantCodeMotionPass());
       mypm1.addPass(mlir::createCSEPass());
       mypm1.addPass(mlir::createCanonicalizerPass());
       if(mlir::failed(mypm1.run(module.get()))) {

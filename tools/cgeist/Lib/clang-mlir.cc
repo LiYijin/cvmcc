@@ -3610,6 +3610,18 @@ ValueCategory MLIRScanner::VisitMemberExpr(MemberExpr *ME) {
     llvm::errs() << "base value: " << base.val << "\n";
   }
   assert(base.isReference);
+  
+  if (auto ED = dyn_cast<EnumConstantDecl>(ME->getMemberDecl())) {
+    auto ty = getMLIRType(ED->getType()).cast<mlir::IntegerType>();
+    return ValueCategory(
+        builder.create<ConstantIntOp>(loc, ED->getInitVal().getExtValue(), ty),
+        /*isReference*/ false);
+
+    if (!ED->getInitExpr())
+      ED->dump();
+    return Visit(ED->getInitExpr());
+  }
+
   const FieldDecl *field = cast<FieldDecl>(ME->getMemberDecl());
   return CommonFieldLookup(
       loc, OT, field, base.val,
@@ -5620,7 +5632,7 @@ mlir::Type MLIRASTConsumer::getMLIRType(clang::QualType qt, bool *implicitRef,
     allowMerge); return subT;
     }
     */
-    bool recursive = isRecursiveStruct(RT);
+    bool recursive = true; // isRecursiveStruct(RT);
     if (recursive)
       typeCache[RT] = LLVM::LLVMStructType::getIdentified(
           module->getContext(), ("polygeist@mlir@" + ST->getName()).str());

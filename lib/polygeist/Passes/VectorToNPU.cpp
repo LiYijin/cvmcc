@@ -69,7 +69,7 @@ struct VectorTransferWriteToNPULowering
     }
     auto numElements = vecValue.getType().getShape()[0];
 
-    if (srcPtrAddrspace == 1) {
+    if (srcPtrAddrspace == 1 || srcPtrAddrspace == 0) {
       // If the source pointer's addrspace is 1, we should use npu.mov_ub_to_out
       // to move the data from UB to global memory.
       rewriter.replaceOpWithNewOp<mlir::npu::MovUBToOutOp>(
@@ -196,7 +196,7 @@ struct VectorTransferReadToNPULowering
     // Create npu.mov_out_to_ub
     npu::MovOutToUBOp movOutToUBOp;
     npu::MovUBToUBReadOp movUBToUBReadOp;
-    if(srcPtrAddrspace == 1) {
+    if(srcPtrAddrspace == 1 || srcPtrAddrspace == 0) {
       movOutToUBOp = builder.create<mlir::npu::MovOutToUBOp>(
           readOp.getLoc(), vecValue.getType(), gepOp, numElements);
     } else if(srcPtrAddrspace == 6) {
@@ -214,7 +214,7 @@ struct VectorTransferReadToNPULowering
       // add `load` float from ub and `npu.movevf32`
       // 1. load float from ub
       npu::LoadF32Op loadF32Op;
-      if(srcPtrAddrspace == 1) {
+      if(srcPtrAddrspace == 1 || srcPtrAddrspace == 0) {
         loadF32Op = builder.create<mlir::npu::LoadF32Op>(
             readOp.getLoc(), vecValue.getType().getElementType(),
             movOutToUBOp.getRes());
@@ -233,7 +233,7 @@ struct VectorTransferReadToNPULowering
           rewriter.getI32IntegerAttr(numElements));
       rewriter.replaceOp(readOp, moveVF32Op);
     } else {
-      if(srcPtrAddrspace == 1) {
+      if(srcPtrAddrspace == 1 || srcPtrAddrspace == 0) {
         rewriter.replaceOp(readOp, movOutToUBOp);
       } else if(srcPtrAddrspace == 6) {
         rewriter.replaceOp(readOp, movUBToUBReadOp);
@@ -712,6 +712,7 @@ struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
     return success();
   }
 };
+
 
 // NOTE:: This function only processes vector transfer ops(i.e. read data from
 // global memory or write data to global memory). Because the typeConverter will

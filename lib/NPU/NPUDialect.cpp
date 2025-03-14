@@ -77,6 +77,12 @@ LogicalResult VDivF32Op::canonicalize(VDivF32Op divOp, PatternRewriter &rewriter
   auto numElems = divOp.getNumElemsAttr();
 
   Value recip = rewriter.create<VRecipF32Op>(divOp.getLoc(), rhs, numElems);
+
+  if (matchPattern(lhs, m_OneFloat())) {
+    rewriter.replaceOp(divOp, recip);
+    return success();
+  }
+
   rewriter.replaceOpWithNewOp<VMulF32Op>(divOp, lhs, recip, numElems);
   return success();
 }
@@ -89,6 +95,37 @@ void VRecipF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
                         Value operand, IntegerAttr numElements) {
   auto resType = operand.getType();
   VRecipF32Op::build(builder, state, resType, operand, numElements);
+}
+
+LogicalResult VRecipF32Op::canonicalize(VRecipF32Op recipOp, PatternRewriter &rewriter) {
+  auto operand = recipOp.getOperand();
+  if (auto addOp = operand.getDefiningOp<VAddF32Op>()) {
+    // Recognize the sigmoid calculation:
+    //    sigmoid(x) = 1 / (1 + expf(0 - x))
+    auto lhs = addOp.getLhs();
+    auto rhs = addOp.getRhs();
+    
+    if (!matchPattern(lhs, m_OneFloat()))
+      std::swap(lhs, rhs);
+
+    if (!matchPattern(lhs, m_OneFloat()))
+      return failure();
+
+    auto exp_f32 = rhs.getDefiningOp<VExpF32Op>();
+    if (!exp_f32)
+      return failure();
+
+    auto subOp = exp_f32.getOperand().getDefiningOp<VSubF32Op>();
+    if (!subOp) return failure();
+
+    if (!matchPattern(subOp.getLhs(), m_AnyZeroFloat()))
+      return failure();
+
+    rewriter.replaceOpWithNewOp<VSigmoidF32Op>(recipOp, subOp.getRhs(),
+                                               recipOp.getNumElemsAttr());
+    return success();
+  }
+  return failure();
 }
 
 //===----------------------------------------------------------------------===//
@@ -151,4 +188,14 @@ void VTanhF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
                       Value operand, IntegerAttr numElements) {
   auto resType = operand.getType();
   VTanhF32Op::build(builder, state, resType, operand, numElements);
+}
+
+//===----------------------------------------------------------------------===//
+// VSigmoidF32Op
+//===----------------------------------------------------------------------===//
+
+void VSigmoidF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
+                          Value operand, IntegerAttr numElements) {
+  auto resType = operand.getType();
+  VSigmoidF32Op::build(builder, state, resType, operand, numElements);
 }
