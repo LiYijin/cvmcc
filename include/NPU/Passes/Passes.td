@@ -20,4 +20,22 @@ def TranslateNPUToLLVM : Pass<"translate-npu-to-llvm", "mlir::ModuleOp"> {
   ];
 }
 
+def SimplifyNPU : Pass<"simplify-npu", "mlir::ModuleOp"> {
+  let summary = "Simplify NPU dialect";
+  let constructor = "mlir::npu::createSimplifyNPUPass()";
+  let dependentDialects = [
+    // TODO: I don't know whether these dialects are necessary, just copy from 
+    // ConvertPolygeistToNPU, need to check.
+    "memref::MemRefDialect",
+    "func::FuncDialect",
+    "LLVM::LLVMDialect",
+    "scf::SCFDialect",
+    "arith::ArithDialect",
+    "polygeist::PolygeistDialect",
+    "npu::NPUDialect",
+    "gpu::GPUDialect",
+    "cf::ControlFlowDialect"
+  ];
+}
+
 #endif // NPU_PASSES

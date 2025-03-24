@@ -494,7 +494,7 @@ struct VectorBroadcastToNPULowering
         broadcastOp, resVectorTypePtr, sourceValue, rewriter.getI32IntegerAttr(numElements));
     } else if(sourceType.isa<IntegerType>()) {
       // check sourceType's bitwidth, if is 32, use npu.movevi32.
-      auto sourceIntType = sourceType.cast<IntegerType>();
+      auto sourceIntType = sourceType.dyn_cast<IntegerType>();
       if ((sourceIntType.isSigned() || sourceIntType.isSignless()) &&
           sourceIntType.getWidth() == 32) {
         rewriter.replaceOpWithNewOp<npu::BroadCastI32Op>(
@@ -575,9 +575,11 @@ struct ArithBinaryOpToNPULowering : public OpConversionPattern<SourceOp> {
 // Scalar unit support add, sub, mul, div, so these 4 operations can use the template.
 // Scalar unit do not support maxnum, so maxnum should be processed separately.
 using ArithAddFToNPULowering = ArithBinaryOpToNPULowering<arith::AddFOp, npu::VAddF32Op>;
+using ArithAddI32ToNPULowering = ArithBinaryOpToNPULowering<arith::AddIOp, npu::VAddI32Op>;
 using ArithSubFToNPULowering = ArithBinaryOpToNPULowering<arith::SubFOp, npu::VSubF32Op>;
 using ArithMulFToNPULowering = ArithBinaryOpToNPULowering<arith::MulFOp, npu::VMulF32Op>;
 using ArithDivFToNPULowering = ArithBinaryOpToNPULowering<arith::DivFOp, npu::VDivF32Op>;
+using ArithDivSI32ToNPULowering = ArithBinaryOpToNPULowering<arith::DivSIOp, npu::VDivI32Op>;
 
 
 struct ArithMaxNumFToNPULowering : public OpConversionPattern<arith::MaxNumFOp> {
@@ -618,10 +620,6 @@ struct ArithMaxNumFToNPULowering : public OpConversionPattern<arith::MaxNumFOp> 
     if(lhsVecType.getShape()[0] > 1) {
       // operation's operand are both vector value.
       // generate vectorized instructions such as npu.vadd_f32
-      if(lhsVecType.getShape().size() != 1 || rhsVecType.getShape().size() != 1) {
-        ICT_ERROR("ArithMaxNumFToNPULowering: vector shape size is not 1\n");
-        exit(-1);
-      }
       if(lhsVecType.getShape()[0] < 8) {
         // For npu, the vector size should be at least 8.
         ICT_ERROR("ArithMaxNumFToNPULowering: vector shape size is less than 8\n");
@@ -638,6 +636,127 @@ struct ArithMaxNumFToNPULowering : public OpConversionPattern<arith::MaxNumFOp> 
   }
 };
 
+struct ArithCmpiToNPULowering : public OpConversionPattern<arith::CmpIOp> {
+  using OpConversionPattern<arith::CmpIOp>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(arith::CmpIOp cmpiOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    ICT_DEBUG("ArithCmpiToNPULowering: process op: \n");
+    cmpiOp.dump();
+    auto lhsValue = adaptor.getLhs();
+    auto rhsValue = adaptor.getRhs();
+    auto lhsType = lhsValue.getType();
+    auto rhsType = rhsValue.getType();
+    auto lhsVecType = llvm::dyn_cast_if_present<VectorType>(lhsType);
+    auto rhsVecType = llvm::dyn_cast_if_present<VectorType>(rhsType);
+    // 如果不是vector类型, 不处理, 其会被mlir的lowering path处理, 生成标量指令
+    if (!lhsVecType || !rhsVecType)
+      return failure();
+    // vector size check.
+    if (lhsVecType.getShape().size() != 1 ||
+        rhsVecType.getShape().size() != 1) {
+      ICT_ERROR("ArithCmpiToNPULowering: vector shape size != 1\n");
+      exit(-1);
+    }
+    auto vectorSize = lhsVecType.getShape()[0];
+    if(vectorSize < 8) {
+      ICT_ERROR("ArithCmpiToNPULowering: vector shape size is less than 8, check it.\n");
+      exit(-1);
+    }
+
+    auto vectorI1Type = VectorType::get({vectorSize}, rewriter.getI1Type());
+    // operation's operand are both vector value.
+    if(cmpiOp.getPredicate() == arith::CmpIPredicate::eq) {
+      // generate vectorized instructions such as npu.vadd_f32
+      // get vector<i1> type
+      rewriter.replaceOpWithNewOp<npu::VCmpI32Op>(
+          cmpiOp, vectorI1Type, npu::NPUCmpIPredicate::eq, lhsValue, rhsValue);
+      return success();
+    }
+    switch (cmpiOp.getPredicate()) {
+      case arith::CmpIPredicate::eq:
+        rewriter.replaceOpWithNewOp<npu::VCmpI32Op>(
+            cmpiOp, vectorI1Type, npu::NPUCmpIPredicate::eq, lhsValue, rhsValue);
+        break;
+      }
+  }
+};
+
+struct ArithConstantToNPULowering
+    : public OpConversionPattern<arith::ConstantOp> {
+  using OpConversionPattern<arith::ConstantOp>::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(arith::ConstantOp constantOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    // if result is not vector type, return failure.
+    if (!llvm::dyn_cast_if_present<VectorType>(constantOp.getType())) {
+      ICT_DEBUG("ArithConstantToNPULowering: do not process op: ");
+      constantOp.dump();
+      llvm::errs() << "\n";
+      return failure();
+    }
+    ICT_DEBUG("ArithConstantToNPULowering: process op: ");
+    constantOp.dump();
+    llvm::errs() << "\n";
+    // get constantOp's result vector type and length.
+    auto resVecType = constantOp.getType().dyn_cast<VectorType>();
+    if (resVecType == nullptr) {
+      ICT_ERROR("ArithConstantToNPULowering: result type is not vector type\n");
+      exit(-1);
+    }
+    if (resVecType.getShape().size() != 1) {
+      ICT_ERROR("ArithConstantToNPULowering: vector shape size is not 1\n");
+      exit(-1);
+    }
+    auto numElements = resVecType.getShape()[0];
+
+    auto arrayAttr = constantOp.getValue();
+
+    if (DenseElementsAttr valueAttr = arrayAttr.dyn_cast<DenseElementsAttr>()) {
+      if (valueAttr.isSplat()) {
+        // Scalar to vector constant.
+        Type elementType = valueAttr.getElementType();
+
+        auto elementIntType = llvm::dyn_cast<IntegerType>(elementType);
+        if (elementIntType && (elementIntType.getWidth() == 32)) {
+          auto i32constantValue = valueAttr.getSplatValue<int32_t>();
+          rewriter.replaceOpWithNewOp<npu::ConstantI32ScalarVectorOp>(
+              constantOp, resVecType, i32constantValue, numElements);
+        } else if (isa<FloatType>(elementType)) {
+          auto f32constantValue = valueAttr.getSplatValue<APFloat>();
+          rewriter.replaceOpWithNewOp<npu::ConstantF32ScalarVectorOp>(
+              constantOp, resVecType, f32constantValue, numElements);
+        } else {
+          ICT_ERROR("ArithConstantToNPULowering: element type is not i32 or "
+                    "f32, now do not support it, check it!\n");
+          exit(-1);
+        }
+      } else {
+        // Vector constant.
+        Type elementType = valueAttr.getElementType();
+        auto elementIntType = llvm::dyn_cast<IntegerType>(elementType);
+        if (elementIntType && elementIntType.getWidth() == 32) {
+          rewriter.replaceOpWithNewOp<npu::ConstantI32VectorOp>(
+              constantOp, resVecType, arrayAttr);
+        } else if (isa<FloatType>(elementType)) {
+          rewriter.replaceOpWithNewOp<npu::ConstantF32VectorOp>(
+              constantOp, resVecType, arrayAttr);
+        } else {
+          ICT_ERROR("ArithConstantToNPULowering: element type is not i32 or "
+                    "f32, now do not support it, check it!\n");
+          exit(-1);
+        }
+      }
+    } else {
+      ICT_ERROR("ArithConstantToNPULowering: constantValue is not "
+                "DenseElementsAttr\n");
+      exit(-1);
+    }
+    return success();
+  }
+};
 
 // TODO: About Whether to vectorize and the degree of vectorization(vectorize to
 // vadd_f32, or vadds_f32, here can be optimized, such as following codes.)
@@ -830,10 +949,14 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                VectorTransferWriteToNPULowering,
                VectorBroadcastToNPULowering,
                ArithAddFToNPULowering, 
+               ArithAddI32ToNPULowering,
                ArithSubFToNPULowering,
                ArithMulFToNPULowering,
                ArithDivFToNPULowering,
+               ArithDivSI32ToNPULowering,
                ArithMaxNumFToNPULowering,
+               ArithCmpiToNPULowering,
+               ArithConstantToNPULowering,
                MathExpToNPULowering,
                MathTanhToNPULowering,
                MathRsqrtToNPULowering,

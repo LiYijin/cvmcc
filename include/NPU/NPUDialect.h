@@ -12,6 +12,14 @@
 // Get NPU dialect declaration.
 #include "NPU/NPUDialect.h.inc"
 
+//===----------------------------------------------------------------------===//
+// NPU Dialect Enum Attributes
+//===----------------------------------------------------------------------===//
+
+#include "NPU/NPUEnums.h.inc"
+#define GET_ATTRDEF_CLASSES
+#include "NPU/NPUAttributes.h.inc"
+
 // Get NPU Ops classes declaration.
 #define GET_OP_CLASSES
 #include "NPU/NPU.h.inc"

@@ -23,6 +23,7 @@
 #include <clang/Frontend/Utils.h>
 
 #include "mlir/Conversion/AffineToStandard/AffineToStandard.h"
+#include "mlir/Conversion/ArithToEmitC/ArithToEmitC.h"
 #include "mlir/Conversion/GPUCommon/GPUCommonPass.h"
 #include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
 #include "mlir/Conversion/GPUToROCDL/GPUToROCDLPass.h"
@@ -81,6 +82,7 @@
 #include "NPU/NPUDialect.h"
 #include "NPU/NPUToLLVMIRTranslation.h"
 #include "NPU/Passes/Passes.h"
+// #include "NPU/Passes/SimplifyNPU.h"
 #include "NPU/MyDebug.h"
 
 #include <fstream>
@@ -1133,6 +1135,35 @@ int main(int argc, char **argv) {
         return 5;
       }
 
+      // print the module after convert to NPU dialect.
+      ICT_DEBUG("driver.cc: After convert to NPU dialect:\n");
+      module->dump();
+      ICT_DEBUG("driver.cc: After convert to NPU dialect: end\n");
+
+      // Simplify NPU dialect ops.
+      mlir::PassManager mypm_simplify(&context);
+      enablePrinting(mypm_simplify);
+      mypm_simplify.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+          canonicalizerConfig, {}, {}));
+      mypm_simplify.addPass(mlir::createSymbolDCEPass());
+      mypm_simplify.addPass(mlir::createCSEPass());
+
+      mypm_simplify.addPass(npu::createSimplifyNPUPass());
+
+      mypm_simplify.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+          canonicalizerConfig, {}, {}));
+      mypm_simplify.addPass(mlir::createSymbolDCEPass());
+      mypm_simplify.addPass(mlir::createCSEPass());
+
+      if (mlir::failed(mypm_simplify.run(module.get()))) {
+        module->dump();
+        return 14;
+      }
+      if (mlir::failed(mlir::verify(module.get()))) {
+        module->dump();
+        return 5;
+      }
+
       // Convert scf, arith, etc. to EmitC dialect.
       ICT_DEBUG("driver.cc: Before convert to EmitC dialect:\n");
       module->dump();
@@ -1141,6 +1172,7 @@ int main(int argc, char **argv) {
       mlir::PassManager mypm1(&context);
       enablePrinting(mypm1);
       mypm1.addPass(mlir::createConvertSCFToEmitCPass());
+      mypm1.addPass(mlir::createConvertArithToEmitCPass());
       mypm1.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
       mypm1.addPass(mlir::createSymbolDCEPass());
