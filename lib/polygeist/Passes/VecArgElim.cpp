@@ -24,6 +24,10 @@ using namespace polygeist;
 namespace {
 class VecArgElim : public VecArgElimBase<VecArgElim> {
   void impl(gpu::GPUFuncOp& gpuFunc){
+    ICT_DEBUG("Before VecArgElim:");
+    gpuFunc.dump();
+    ICT_DEBUG("Before VecArgElim End");
+    
     auto builder = OpBuilder(gpuFunc->getContext());
     
     gpuFunc.walk([&builder](scf::ForOp forOp){
@@ -35,9 +39,9 @@ class VecArgElim : public VecArgElimBase<VecArgElim> {
             // 对应 yield 产生复制指令
 
             auto ResValue=forOp.getResult(I);
-            auto InputValue=forOp.getRegionIterArg(I);
-            auto ArgValue=forOp.getRegion().front().getArgument(I);
-            
+            auto ArgValue=forOp.getRegionIterArg(I);
+            auto InputValue=forOp.getInitArgs()[I];
+
             auto ValueType=ResValue.getType();
             if(ValueType.isa<VectorType>()){
                 // 创建对应的 value : forArgPlaceholder
@@ -51,14 +55,18 @@ class VecArgElim : public VecArgElimBase<VecArgElim> {
                 // 复制 input 到 value
                 builder.create<npu::MovUB2UBOp>(forOp.getLoc(),DstValue,InputValue);
                 // 复制 yield 对应的值到 value
-                builder.setInsertionPointAfter(forOp.getOperation());
                 for(auto& yield:AllYields){
                     auto YieldValue=yield.getOperand(I);
+                    builder.setInsertionPoint(yield.getOperation());
                     builder.create<npu::MovUB2UBOp>(forOp.getLoc(),DstValue,YieldValue);
                 }
             }
         }
     });
+
+    ICT_DEBUG("After VecArgElim:");
+    gpuFunc.dump();
+    ICT_DEBUG("After VecArgElim End");
   }
 public:
   void runOnOperation() override {
