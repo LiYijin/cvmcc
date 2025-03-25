@@ -204,12 +204,12 @@ struct NPUMovUBToOutMaskedOpTransform : public OpRewritePattern<npu::MovUBToOutM
 // %lhs1 = npu.load_ub_i32(%27, 1); %rhs1 = npu.load_ub_i32(%17, 1); %res1 = arith.divsi %lhs1, %rhs1; npu.store_ub_i32 %28, %res1, 1
 // ...
 // %lhs7 = npu.load_ub_i32(%27, 7); %rhs7 = npu.load_ub_i32(%17, 7); %res7 = arith.divsi %lhs7, %rhs7; npu.store_ub_i32 %28, %res7, 7
-struct NPUVDivI32OpTransform : public OpRewritePattern<npu::VDivI32Op> {
+struct NPUVDivI32OpTransformScalarLoop : public OpRewritePattern<npu::VDivI32Op> {
   using OpRewritePattern<npu::VDivI32Op>::OpRewritePattern;
   
   LogicalResult matchAndRewrite(npu::VDivI32Op op, 
                                 PatternRewriter &rewriter) const final {
-    ICT_DEBUG("NPUVDivI32OpTransform: process op: \n");
+    ICT_DEBUG("NPUVDivI32OpTransformScalarLoop: process op: \n");
     op.dump();
 
     auto lhs = op.getLhs();
@@ -220,7 +220,7 @@ struct NPUVDivI32OpTransform : public OpRewritePattern<npu::VDivI32Op> {
     auto resVecType = llvm::dyn_cast_if_present<VectorType>(resType);
     if (!resVecType) return success();
     if(resVecType.getShape().size() != 1) {
-      ICT_ERROR("NPUVDivI32OpTransform: vector shape size is not 1\n");
+      ICT_ERROR("NPUVDivI32OpTransformScalarLoop: vector shape size is not 1\n");
       exit(-1);
     }
     // get element type:
@@ -240,6 +240,53 @@ struct NPUVDivI32OpTransform : public OpRewritePattern<npu::VDivI32Op> {
     return success();
   }
 };
+
+
+// 针对昇腾上的int32_t类型vector div，另一种实现方式：
+// 先将int32_t类型的vector转换成float类型的vector，然后进行float类型的vector div，再把结果转换回int32_t类型的vector。
+// %28 = "npu.vdiv_i32"(%27, %17) <{numElems = 8 : i32}> : (vector<8xi32>, vector<8xi32>) -> vector<8xi32>
+// ->
+// %29 = npu.vi32_to_vf32 %27
+// %30 = npu.vi32_to_vf32 %17
+// %31 = npu.vdiv_f32 %29, %30
+// %32 = npu.vf32_to_vi32 %31
+struct NPUVDivI32OpTransform : public OpRewritePattern<npu::VDivI32Op> {
+  using OpRewritePattern<npu::VDivI32Op>::OpRewritePattern;
+  
+  LogicalResult matchAndRewrite(npu::VDivI32Op op, 
+                                PatternRewriter &rewriter) const final {
+    ICT_DEBUG("NPUVDivI32OpTransform: process op: \n");
+    op.dump();
+
+    auto lhs = op.getLhs();
+    auto rhs = op.getRhs();
+    auto res = op.getRes();
+    uint32_t numElements = op.getNumElems();
+    auto resType = res.getType();
+    auto resVecType = llvm::dyn_cast_if_present<VectorType>(resType);
+    if (!resVecType) return success();
+    if(resVecType.getShape().size() != 1) {
+      ICT_ERROR("NPUVDivI32OpTransform: vector shape size is not 1\n");
+      exit(-1);
+    }
+    // get float vector type:
+    auto floatVecType = VectorType::get(resVecType.getShape(), rewriter.getF32Type());
+
+    // generate npu.vi32_to_vf32
+    auto lhsF32Op = rewriter.create<npu::VI32ToVF32Op>(op.getLoc(), floatVecType, lhs);
+    auto rhsF32Op = rewriter.create<npu::VI32ToVF32Op>(op.getLoc(), floatVecType, rhs);
+
+    // generate npu.vdiv_f32
+    auto resF32Op = rewriter.create<npu::VDivF32Op>(op.getLoc(), floatVecType, lhsF32Op.getRes(), rhsF32Op.getRes(), numElements);
+
+    // generate npu.vf32_to_vi32
+    auto resI32Op = rewriter.create<npu::VF32ToVI32Op>(op.getLoc(), resVecType, resF32Op.getRes());
+
+    rewriter.replaceOp(op, resI32Op);
+    return success();
+  }
+};
+
 
 
 
