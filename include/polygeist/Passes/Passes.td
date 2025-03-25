@@ -198,6 +198,22 @@ def ConvertPolygeistToNPU : Pass<"convert-polygeist-to-npu", "mlir::ModuleOp"> {
   ];
 }
 
+// def UBAllocation : Pass<"unified-buffer-allocation"> {
+//   let summary = "Allocate unified buffer";
+//   let constructor = "mlir::polygeist::createUBAllocationPass()";
+//   let dependentDialects = [
+//     "memref::MemRefDialect",
+//     "func::FuncDialect",
+//     "LLVM::LLVMDialect",
+//     "scf::SCFDialect",
+//     "arith::ArithDialect",
+//     "polygeist::PolygeistDialect",
+//     "npu::NPUDialect",
+//     "gpu::GPUDialect",
+//     "cf::ControlFlowDialect"
+//   ];
+// }
+
 def SCFBarrierRemovalContinuation : InterfacePass<"barrier-removal-continuation", "FunctionOpInterface"> {
   let summary = "Remove scf.barrier using continuations";
   let constructor = "mlir::polygeist::createBarrierRemovalContinuation()";
@@ -341,6 +357,38 @@ def ConvertPolygeistToLLVM : Pass<"convert-polygeist-to-llvm", "mlir::ModuleOp">
            /*default=*/"true",
            "Use C-style nested-array lowering of memref instead of "
            "the default MLIR descriptor structure">
+  ];
+}
+
+def VecArgElim : Pass<"eliminate-vector-arguments", "mlir::ModuleOp"> {
+  let summary = "eliminate vector arguments";
+  let constructor = "mlir::polygeist::createVecArgElimPass()";
+  let dependentDialects = [
+    "memref::MemRefDialect",
+    "func::FuncDialect",
+    "LLVM::LLVMDialect",
+    "scf::SCFDialect",
+    "arith::ArithDialect",
+    "polygeist::PolygeistDialect",
+    "npu::NPUDialect",
+    "gpu::GPUDialect",
+    "cf::ControlFlowDialect"
+  ];
+}
+
+def UBAllocation : Pass<"unified-buffer-allocation"> {
+  let summary = "Allocate unified buffer";
+  let constructor = "mlir::polygeist::createUBAllocationPass()";
+  let dependentDialects = [
+    "memref::MemRefDialect",
+    "func::FuncDialect",
+    "LLVM::LLVMDialect",
+    "scf::SCFDialect",
+    "arith::ArithDialect",
+    "polygeist::PolygeistDialect",
+    "npu::NPUDialect",
+    "gpu::GPUDialect",
+    "cf::ControlFlowDialect"
   ];
 }
 

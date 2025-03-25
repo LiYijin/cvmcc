@@ -76,10 +76,11 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include "NPU/NPUDialect.h"
-#include "polygeist/Passes/VectorToNPU.h"
-#include "polygeist/Passes/GPUNPULowering.h"
 #include "NPU/MyDebug.h"
+#include "NPU/NPUDialect.h"
+#include "polygeist/Passes/Allocation.h"
+#include "polygeist/Passes/GPUNPULowering.h"
+#include "polygeist/Passes/VectorToNPU.h"
 #include <queue>
 
 using namespace mlir;
@@ -1263,11 +1264,6 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       }
     });
   }
-
-  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to NPU:\n");
-  getOperation()->dump();
-  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to NPU: end\n");
-  
   // // Convert Dialects to LLVM dialect and Intrinsic dialects.
   // convertToLLVM();
 

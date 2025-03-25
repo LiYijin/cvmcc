@@ -81,6 +81,10 @@ createGpuSerializeToHsacoPass(StringRef arch, StringRef features,
                               int llvmOptLevel, int hsaOptLevel,
                               std::string rocmPath, bool outputIntermediate);
 
+std::unique_ptr<Pass> createVecArgElimPass();
+
+std::unique_ptr<Pass> createUBAllocationPass();
+
 void registerGpuSerializeToCubinPass();
 void registerGpuSerializeToHsacoPass();
 

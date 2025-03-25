@@ -2,6 +2,7 @@ add_mlir_dialect_library(MLIRPolygeistTransforms
   ConvertToOpaquePtr.cpp
   AffineCFG.cpp
   AffineReduction.cpp
+  Allocation.cpp
   CanonicalizeFor.cpp
   LoopRestructure.cpp
   PolygeistMem2Reg.cpp
@@ -25,6 +26,7 @@ add_mlir_dialect_library(MLIRPolygeistTransforms
   ConvertPolygeistToNPU.cpp
   VectorToNPU.cpp
   GPUNPULowering.cpp
+  VecArgElim.cpp
 
   ADDITIONAL_HEADER_DIRS
   ${MLIR_MAIN_INCLUDE_DIR}/mlir/Dialect/Affine
