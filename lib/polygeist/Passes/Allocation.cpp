@@ -1,11 +1,21 @@
-#include "polygeist/Passes/Allocation.h"
+#include "PassDetails.h"
 #include "NPU/MyDebug.h"
+#include "NPU/NPUDialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/OpenMP/OpenMPDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "polygeist/Passes/Allocation.h"
 #include "mlir/Analysis/Liveness.h"
 
 #include <algorithm>
 #include <list>
 #include <utility>
 using namespace mlir;
+using namespace polygeist;
 
 void IncrementalAllocationConstruction::solve() {
   firstAllocation();
@@ -205,4 +215,38 @@ bool Allocation::run() {
   dumpInfo();
   placeStaticAllocations();
   return true;
+}
+
+namespace{
+class UBAllocationWrapper : public UBAllocationBase<UBAllocationWrapper> {
+public:
+  void runOnOperation() override {
+    ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): Before Memmory "
+              "Allocation:\n");
+    getOperation()->dump();
+    ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): Before Memmory "
+              "Allocation: end\n");
+
+    {
+      getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
+        auto UBAllocation = Allocation(gpuFunc);
+        if (!UBAllocation.run()) {
+          ICT_ERROR(
+              "ConvertPolygeistToNPU:runOnOperation(): UBAllocation failed!\n");
+          exit(-1);
+        }
+      });
+    }
+
+    ICT_DEBUG(
+        "ConvertPolygeistToNPUPass::runOnOperation(): After convert to NPU:\n");
+    getOperation()->dump();
+    ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to "
+              "NPU: end\n");
+  }
+};
+}
+
+std::unique_ptr<Pass> mlir::polygeist::createUBAllocationPass() {
+  return std::make_unique<UBAllocationWrapper>();
 }

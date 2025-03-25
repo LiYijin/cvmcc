@@ -1030,6 +1030,9 @@ int main(int argc, char **argv) {
 
       mypm.addPass(mlir::polygeist::createConvertPolygeistToNPUPass(vectorizeSize));
 
+      mypm.addPass(mlir::polygeist::createVecArgElimPass());
+      mypm.addPass(mlir::polygeist::createUBAllocationPass());
+
       mypm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
       mypm.addPass(mlir::createSymbolDCEPass());

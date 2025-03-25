@@ -337,4 +337,36 @@ def ConvertPolygeistToLLVM : Pass<"convert-polygeist-to-llvm", "mlir::ModuleOp">
   ];
 }
 
+def VecArgElim : Pass<"eliminate-vector-arguments", "mlir::ModuleOp"> {
+  let summary = "eliminate vector arguments";
+  let constructor = "mlir::polygeist::createVecArgElimPass()";
+  let dependentDialects = [
+    "memref::MemRefDialect",
+    "func::FuncDialect",
+    "LLVM::LLVMDialect",
+    "scf::SCFDialect",
+    "arith::ArithDialect",
+    "polygeist::PolygeistDialect",
+    "npu::NPUDialect",
+    "gpu::GPUDialect",
+    "cf::ControlFlowDialect"
+  ];
+}
+
+def UBAllocation : Pass<"unified-buffer-allocation"> {
+  let summary = "Allocate unified buffer";
+  let constructor = "mlir::polygeist::createUBAllocationPass()";
+  let dependentDialects = [
+    "memref::MemRefDialect",
+    "func::FuncDialect",
+    "LLVM::LLVMDialect",
+    "scf::SCFDialect",
+    "arith::ArithDialect",
+    "polygeist::PolygeistDialect",
+    "npu::NPUDialect",
+    "gpu::GPUDialect",
+    "cf::ControlFlowDialect"
+  ];
+}
+
 #endif // POLYGEIST_PASSES

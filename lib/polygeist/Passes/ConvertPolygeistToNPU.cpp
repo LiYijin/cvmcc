@@ -1213,29 +1213,6 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       }
     });
   }
-
-  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): Before Memmory "
-            "Allocation:\n");
-  getOperation()->dump();
-  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): Before Memmory "
-            "Allocation: end\n");
-
-  /* reference: triton/include/triton/Analysis/Allocation.h */
-  {
-    getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
-      auto UBAllocation = Allocation(gpuFunc);
-      if (!UBAllocation.run()) {
-        ICT_ERROR(
-            "ConvertPolygeistToNPU:runOnOperation(): UBAllocation failed!\n");
-        exit(-1);
-      }
-    });
-  }
-
-  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to NPU:\n");
-  getOperation()->dump();
-  ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to NPU: end\n");
-  
   // // Convert Dialects to LLVM dialect and Intrinsic dialects.
   // convertToLLVM();
 
