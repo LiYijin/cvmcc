@@ -44,21 +44,21 @@ class VecArgElim : public VecArgElimBase<VecArgElim> {
 
             auto ValueType=ResValue.getType();
             if(ValueType.isa<VectorType>()){
-                // 创建对应的 value : forArgPlaceholder
+                // 创建对应的 value : ForArgPlaceholderOp
                 builder.setInsertionPoint(forOp.getOperation());
-                auto placeholderop=builder.create<npu::forArgPlaceholder>(forOp.getLoc(),ValueType);
+                auto placeholderop = builder.create<npu::ForArgPlaceholderOp>(forOp.getLoc(), ValueType);
                 auto DstValue=placeholderop.getResult();
                 // 替换 scf.for 的 result
                 ResValue.replaceAllUsesWith(DstValue);
                 // 替换参数在 for 内的使用
                 ArgValue.replaceAllUsesWith(DstValue);
                 // 复制 input 到 value
-                builder.create<npu::MovUB2UBOp>(forOp.getLoc(),DstValue,InputValue);
+                builder.create<npu::MovUBToUBOp>(forOp.getLoc(), DstValue, InputValue);
                 // 复制 yield 对应的值到 value
                 for(auto& yield:AllYields){
                     auto YieldValue=yield.getOperand(I);
                     builder.setInsertionPoint(yield.getOperation());
-                    builder.create<npu::MovUB2UBOp>(forOp.getLoc(),DstValue,YieldValue);
+                    builder.create<npu::MovUBToUBOp>(forOp.getLoc(), DstValue, YieldValue);
                 }
             }
         }
