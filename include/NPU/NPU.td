@@ -576,7 +576,7 @@ def MovUBToUBOp : NPU_Op<"mov_ub_to_ub", [MemoryEffects<[MemRead,MemWrite]>]> {
   let description = [{
     move right to left
   }];
-  let arguments = (ins AnyVector:$lhs, AnyVector:$rhs);
+  let arguments = (ins AnyVector:$dst, AnyVector:$src);
 }
 
 #endif // NPU_DIALECT
