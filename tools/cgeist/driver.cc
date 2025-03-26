@@ -1169,57 +1169,58 @@ int main(int argc, char **argv) {
       module->dump();
       ICT_DEBUG("driver.cc: After simplify NPU dialect: end\n");
 
-      // VecArgElim, prepare for UB allocation.
-      mlir::PassManager mypm_VecArgElim(&context);
-      enablePrinting(mypm_VecArgElim);
-      mypm_VecArgElim.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-          canonicalizerConfig, {}, {}));
-      mypm_VecArgElim.addPass(mlir::createSymbolDCEPass());
-      mypm_VecArgElim.addPass(mlir::createCSEPass());
+      // 注释910B中内存分配的部分
+      // // VecArgElim, prepare for UB allocation.
+      // mlir::PassManager mypm_VecArgElim(&context);
+      // enablePrinting(mypm_VecArgElim);
+      // mypm_VecArgElim.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //     canonicalizerConfig, {}, {}));
+      // mypm_VecArgElim.addPass(mlir::createSymbolDCEPass());
+      // mypm_VecArgElim.addPass(mlir::createCSEPass());
 
-      mypm_VecArgElim.addPass(mlir::polygeist::createVecArgElimPass());
+      // mypm_VecArgElim.addPass(mlir::polygeist::createVecArgElimPass());
 
-      mypm_VecArgElim.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-          canonicalizerConfig, {}, {}));
-      mypm_VecArgElim.addPass(mlir::createSymbolDCEPass());
-      mypm_VecArgElim.addPass(mlir::createCSEPass());
+      // mypm_VecArgElim.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //     canonicalizerConfig, {}, {}));
+      // mypm_VecArgElim.addPass(mlir::createSymbolDCEPass());
+      // mypm_VecArgElim.addPass(mlir::createCSEPass());
 
-      if (mlir::failed(mypm_VecArgElim.run(module.get()))) {
-        module->dump();
-        return 15;
-      }
-      if (mlir::failed(mlir::verify(module.get()))) {
-        module->dump();
-        return 5;
-      }
+      // if (mlir::failed(mypm_VecArgElim.run(module.get()))) {
+      //   module->dump();
+      //   return 15;
+      // }
+      // if (mlir::failed(mlir::verify(module.get()))) {
+      //   module->dump();
+      //   return 5;
+      // }
 
-      ICT_DEBUG("driver.cc: After VecArgElimPass:\n");
-      module->dump();
-      ICT_DEBUG("driver.cc: After VecArgElimPass: end\n");
+      // ICT_DEBUG("driver.cc: After VecArgElimPass:\n");
+      // module->dump();
+      // ICT_DEBUG("driver.cc: After VecArgElimPass: end\n");
 
-      // UB allocation.
-      mlir::PassManager mypm_UBAllocation(&context);
-      enablePrinting(mypm_UBAllocation);
-      mypm_UBAllocation.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-          canonicalizerConfig, {}, {}));
-      mypm_UBAllocation.addPass(mlir::createSymbolDCEPass());
-      mypm_UBAllocation.addPass(mlir::createCSEPass());
+      // // UB allocation.
+      // mlir::PassManager mypm_UBAllocation(&context);
+      // enablePrinting(mypm_UBAllocation);
+      // mypm_UBAllocation.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //     canonicalizerConfig, {}, {}));
+      // mypm_UBAllocation.addPass(mlir::createSymbolDCEPass());
+      // mypm_UBAllocation.addPass(mlir::createCSEPass());
 
-      mypm_UBAllocation.addPass(mlir::polygeist::createUBAllocationPass());
+      // mypm_UBAllocation.addPass(mlir::polygeist::createUBAllocationPass());
 
-      mypm_UBAllocation.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-          canonicalizerConfig, {}, {}));
-      mypm_UBAllocation.addPass(mlir::createSymbolDCEPass());
-      mypm_UBAllocation.addPass(mlir::createCSEPass());
+      // mypm_UBAllocation.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //     canonicalizerConfig, {}, {}));
+      // mypm_UBAllocation.addPass(mlir::createSymbolDCEPass());
+      // mypm_UBAllocation.addPass(mlir::createCSEPass());
 
-      if (mlir::failed(mypm_UBAllocation.run(module.get()))) {
-        module->dump();
-        return 16;
-      }
-      if (mlir::failed(mlir::verify(module.get()))) {
-        module->dump();
-        return 5;
-      }
+      // if (mlir::failed(mypm_UBAllocation.run(module.get()))) {
+      //   module->dump();
+      //   return 16;
+      // }
+      // if (mlir::failed(mlir::verify(module.get()))) {
+      //   module->dump();
+      //   return 5;
+      // }
 
 
 
