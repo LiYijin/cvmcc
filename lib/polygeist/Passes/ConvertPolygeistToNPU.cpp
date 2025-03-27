@@ -1381,6 +1381,8 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       target.addIllegalDialect<mlir::vector::VectorDialect>();
       target.addIllegalOp<mlir::gpu::BlockIdOp, mlir::gpu::ThreadIdOp>();
       target.addIllegalOp<mlir::memref::AllocaOp>();
+      target.addIllegalOp<arith::IndexCastOp, arith::ExtSIOp, arith::ExtUIOp,
+                          arith::TruncIOp>();
       target.addIllegalDialect<mlir::polygeist::PolygeistDialect>();
 
       if (failed(

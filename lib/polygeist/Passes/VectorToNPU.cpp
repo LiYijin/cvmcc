@@ -744,6 +744,25 @@ struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
   }
 };
 
+template <typename CastLikeOp>
+struct CastLikeOpToNPULowering : public OpConversionPattern<CastLikeOp> {
+  using OpConversionPattern<CastLikeOp>::OpConversionPattern;
+  using OpAdaptor = typename CastLikeOp::Adaptor;
+
+  LogicalResult
+  matchAndRewrite(CastLikeOp castOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    ICT_DEBUG("CastLikeOpToNPULowering: process op: \n");
+    castOp.dump();
+
+    assert(castOp->getNumResults() == 1);
+    
+    auto type = castOp->getResult(0).getType();
+    rewriter.replaceOpWithNewOp<emitc::CastOp>(castOp, type, adaptor.getOperands().front());
+    return success();
+  }
+};
+
 
 // NOTE:: This function only processes vector transfer ops(i.e. read data from
 // global memory or write data to global memory). Because the typeConverter will
@@ -764,6 +783,10 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                MathRsqrtToNPULowering,
                MathSqrtToNPULowering,
                GPUBlockIdToNPULowering,
-               MemRefAtomicRMWToNPULowering
+               MemRefAtomicRMWToNPULowering,
+               CastLikeOpToNPULowering<arith::IndexCastOp>,
+               CastLikeOpToNPULowering<arith::ExtSIOp>,
+               CastLikeOpToNPULowering<arith::ExtUIOp>,
+               CastLikeOpToNPULowering<arith::TruncIOp>
               >(typeConverter, &ctx);
 }
