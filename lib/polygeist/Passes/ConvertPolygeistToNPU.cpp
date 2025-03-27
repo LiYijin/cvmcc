@@ -14,6 +14,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/EmitC/IR/EmitC.h"
 
 #include "mlir/IR/Dominance.h"
 // #include "mlir/IR/IRMapping.h"
@@ -203,7 +204,7 @@ bool ConvertPolygeistToNPUPass::shouldVectorizeMemrefLoadOp(
   if (loadOp.getIndices().size() == 0)
     return false;
 
-  for (auto index : loadOp.getIndices().drop_front()) {
+  for (auto index : loadOp.getIndices().drop_back()) {
     if (!isLoopInvariant(index)) {
       // Here report error, since we could only vectorize the outer-most
       // dimension, so the inner dimensions, if any exist, should all be
@@ -214,7 +215,7 @@ bool ConvertPolygeistToNPUPass::shouldVectorizeMemrefLoadOp(
     }
   }
 
-  auto index = loadOp.getIndices()[0];
+  auto index = loadOp.getIndices().back();
   CHECK_NULLPTR(index);
   auto indexOp = index.getDefiningOp();
   if (!indexOp) {
@@ -561,7 +562,8 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
     }
     // if not block argument, and definingOp is null, then report error.
     CHECK_NULLPTR(definingOp);
-    if(auto arithConstantOp = dyn_cast<arith::ConstantOp>(definingOp)) {
+    // if(auto arithConstantOp = dyn_cast<arith::ConstantOp>(definingOp)) {
+    if (isa<arith::ConstantOp>(definingOp) || !shouldVectorize(definingOp)) {
       // build a vector.broadcast op
       OpBuilder builder(definingOp);
       builder.setInsertionPointAfter(definingOp);
@@ -571,9 +573,29 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
       // insert to velueVectorMap.
       mapValuesToVectorizedValues(definingOp, broadCastOp);
       return broadCastOp;
+    } else if (auto ifOp = dyn_cast<scf::IfOp>(definingOp)) {
+      auto thenYieldOp = dyn_cast<scf::YieldOp>(ifOp.getThenRegion().front().getTerminator());
+      auto elseYieldOp = dyn_cast<scf::YieldOp>(ifOp.getElseRegion().front().getTerminator());
+
+      assert(thenYieldOp && elseYieldOp);
+
+      for (auto [i, v] : llvm::enumerate(thenYieldOp->getOperands())) {
+        auto vecOperand = vectorizeOperand(v);
+        thenYieldOp->setOperand(i, vecOperand);
+        ifOp->getOpResult(i).setType(vecOperand.getType());
+      }
+      for (auto [i, v] : llvm::enumerate(elseYieldOp->getOperands())) {
+        auto vecOperand = vectorizeOperand(v);
+        elseYieldOp->setOperand(i, vecOperand);
+        assert(ifOp->getResult(i).getType() == vecOperand.getType());
+      }
+
+      return ifOp->getResult(cast<OpResult>(operand).getResultNumber());
     } else {
       ICT_ERROR("ConvertPolygeistToNPUPass::vectorizeOperand(): operand not "
               "found in valueVectorMap\n");
+      definingOp->print(llvm::errs());
+      llvm::errs() << "\n";
       exit(-1);
     }
   }
@@ -646,6 +668,9 @@ Operation *ConvertPolygeistToNPUPass::vectorFuncCallOp(func::CallOp funcCallOp) 
 bool ConvertPolygeistToNPUPass::shouldVectorize(Operation *op) {
   // get op's scf.parallel op.
   auto parentScfParallelOp = op->getParentOfType<scf::ParallelOp>();
+  if (!parentScfParallelOp)
+    return false;
+  
   CHECK_NULLPTR(parentScfParallelOp);
   if(parentScfParallelOp->getAttr("reduction")) {
     // This scf.parallel has already been marked as a reduction pattern.
@@ -1340,8 +1365,12 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       target.addLegalDialect<::mlir::gpu::GPUDialect>();
       target.addLegalDialect<::mlir::npu::NPUDialect>();
       target.addLegalDialect<::mlir::LLVM::LLVMDialect>();
+      target.addLegalDialect<::mlir::emitc::EmitCDialect>();
 
       target.addDynamicallyLegalDialect<mlir::arith::ArithDialect>([](auto op) {
+        if (isa<arith::ConstantOp>(op))
+          return true;
+  
         for (auto type : op->getOperandTypes()) {
           if (isa<VectorType>(type))
             return false;

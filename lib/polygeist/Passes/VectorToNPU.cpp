@@ -14,11 +14,13 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/ADT/TypeSwitch.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/EmitC/IR/EmitC.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "NPU/MyDebug.h"
@@ -566,6 +568,7 @@ struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
     auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
     if (!operandVecType) {
       ICT_DEBUG("ArithUnaryOpToNPULowering: met scalar unary op, need vector help process.\n");
+#if 0
       // using vector unit to help processing scalar unary op.
       // For example:
       //    a = math.exp(b);
@@ -583,6 +586,32 @@ struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
       auto scalar = rewriter.create<mlir::npu::LoadF32Op>(
           loc, operandType, vecComputeOp.getRes());
       rewriter.replaceOp(unaryOp, scalar);
+#else
+      auto loc = unaryOp.getLoc();
+      StringRef opName = unaryOp->getName().stripDialect();
+      StringAttr callee;
+      bool isRSqrt = opName == "rsqrt";
+
+      if (isRSqrt)
+        opName = "sqrt";
+
+      if (operandType.isF32()) {
+        callee = rewriter.getStringAttr(Twine(opName, "f"));
+      } else {
+        callee = rewriter.getStringAttr(opName);
+      }
+
+      auto newOp = rewriter.create<mlir::emitc::CallOp>(
+          loc, unaryOp->getResultTypes(), callee, ArrayAttr{}, ArrayAttr{}, unaryOp->getOperands());
+      
+      if (isRSqrt) {
+        rewriter.replaceOpWithNewOp<arith::DivFOp>(unaryOp,
+            rewriter.create<arith::ConstantOp>(loc, rewriter.getFloatAttr(operandType, 1.0)),
+            newOp.getResult(0));
+      } else {
+        rewriter.replaceOp(unaryOp, newOp);
+      }
+#endif
       return success();
     }
 
@@ -600,8 +629,10 @@ struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
 
 using MathExpToNPULowering = ArithUnaryOpToNPULowering<math::ExpOp, npu::VExpF32Op>;
 using MathTanhToNPULowering = ArithUnaryOpToNPULowering<math::TanhOp, npu::VTanhF32Op>;
-// using MathRsqrtToNPULowering = ArithUnaryOpToNPULowering<math::RsqrtOp, npu::VRsqrtF32Op>;
+using MathRsqrtToNPULowering = ArithUnaryOpToNPULowering<math::RsqrtOp, npu::VRsqrtF32Op>;
+using MathSqrtToNPULowering = ArithUnaryOpToNPULowering<math::SqrtOp, npu::VSqrtF32Op>;
 
+#if 0
 // For math.rsqrt 's scalar mode, we choose to use llvm.sqrt and llvm.fdiv, i.e.
 // use scalar unit compute sqrt, then div(1.0, sqrt_result), because this is
 // more accurate(than using vector unit to compute rsqrt directly). So we
@@ -691,7 +722,7 @@ struct MathSqrtToNPULowering : public OpConversionPattern<math::SqrtOp> {
     return success();
   }
 };
-
+#endif
 
 /****** The following is GPU dialect convert to NPU dialect******/
 struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
