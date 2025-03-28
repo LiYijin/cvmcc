@@ -763,6 +763,23 @@ struct CastLikeOpToNPULowering : public OpConversionPattern<CastLikeOp> {
   }
 };
 
+template <typename SrcOpTy, typename DstOpTy>
+struct ArithBinOpToEmitCLowering : public OpConversionPattern<SrcOpTy> {
+  using OpConversionPattern<SrcOpTy>::OpConversionPattern;
+  using OpAdaptor = typename SrcOpTy::Adaptor;
+
+  LogicalResult
+  matchAndRewrite(SrcOpTy binOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    auto type = binOp.getType();
+    if (isa<VectorType>(type))
+      return failure();
+    
+    rewriter.replaceOpWithNewOp<DstOpTy>(binOp, type, adaptor.getOperands());
+    return success();
+  }
+};
+
 
 // NOTE:: This function only processes vector transfer ops(i.e. read data from
 // global memory or write data to global memory). Because the typeConverter will
@@ -787,6 +804,11 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                CastLikeOpToNPULowering<arith::IndexCastOp>,
                CastLikeOpToNPULowering<arith::ExtSIOp>,
                CastLikeOpToNPULowering<arith::ExtUIOp>,
-               CastLikeOpToNPULowering<arith::TruncIOp>
+               CastLikeOpToNPULowering<arith::TruncIOp>,
+               ArithBinOpToEmitCLowering<arith::AddFOp, emitc::AddOp>,
+               ArithBinOpToEmitCLowering<arith::SubFOp, emitc::SubOp>,
+               ArithBinOpToEmitCLowering<arith::MulFOp, emitc::MulOp>,
+               ArithBinOpToEmitCLowering<arith::DivFOp, emitc::DivOp>,
+               ArithBinOpToEmitCLowering<arith::RemFOp, emitc::RemOp>
               >(typeConverter, &ctx);
 }

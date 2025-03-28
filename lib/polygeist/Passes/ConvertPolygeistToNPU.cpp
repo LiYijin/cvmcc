@@ -1385,6 +1385,9 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
                           arith::TruncIOp>();
       target.addIllegalDialect<mlir::polygeist::PolygeistDialect>();
 
+      target.addIllegalOp<arith::AddFOp, arith::SubFOp, 
+                          arith::MulFOp, arith::DivFOp, arith::RemFOp>();
+
       if (failed(
               applyPartialConversion(gpuFunc, target, std::move(patterns)))) {
         ICT_ERROR(
