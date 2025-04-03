@@ -268,6 +268,8 @@ def LoadF32Op : NPU_Op<"load_f32", [MemoryEffects<[MemRead]>]> {
 
   let arguments = (ins AnyVector:$srcVector);
   let results = (outs F32:$res);
+
+  let hasCanonicalizeMethod = 1;
 }
 
 def NPU_MOVEVF32Op : NPU_Op<"movev_f32", [Pure]> {

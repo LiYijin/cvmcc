@@ -85,6 +85,8 @@ getAddrBaseAndOffset(Value ptr) {
     return failure();
 
   Value offset = GEP.getDynamicIndices().front();
+  Value base = GEP.getBase();
+
   while (!isa<IndexType>(offset.getType())) {
     auto defOp = offset.getDefiningOp();
     if (isa<UnrealizedConversionCastOp>(defOp) ||
@@ -96,7 +98,7 @@ getAddrBaseAndOffset(Value ptr) {
     return failure();
   }
 
-  return std::make_pair(GEP.getBase(), offset);
+  return std::make_pair(base, offset);
 }
 
 FailureOr<std::pair<Value, Value>>
@@ -107,6 +109,39 @@ getAddrBaseAndOffset(memref::LoadOp loadOp) {
   return std::make_pair(loadOp.getMemRef(), indices.front());
 }
 
+FailureOr<std::pair<Value, Value>>
+matchVectorLoad(Value vec) {
+  if (!isa<VectorType>(vec.getType()))
+    return failure();
+  if (auto movOutToUB = vec.getDefiningOp<npu::MovOutToUBOp>()) {
+    return getAddrBaseAndOffset(movOutToUB.getSrcAddr());
+  }
+  return failure();
+}
+
+FailureOr<std::pair<Value, Value>>
+matchScalarLoad(Value val) {
+  if (auto loadOp = val.getDefiningOp<LLVM::LoadOp>()) {
+    return getAddrBaseAndOffset(loadOp.getAddr());
+  }
+  if (auto loadOp = val.getDefiningOp<memref::LoadOp>()) {
+    return getAddrBaseAndOffset(loadOp);
+  }
+  return failure();
+}
+
+template <typename OpTy>
+bool matchArithBinOp(Value value, Value &lhs, Value &rhs) {
+  auto addIOp = value.getDefiningOp<OpTy>();
+  if (!addIOp)
+    return false;
+  
+  lhs = addIOp.getLhs();
+  rhs = addIOp.getRhs();
+
+  return true;
+}
+
 struct NPUMlpPattern : public RewritePattern {
   NPUMlpPattern(MLIRContext *context)
     : RewritePattern("scf.for", 1, context) {}
@@ -114,6 +149,8 @@ struct NPUMlpPattern : public RewritePattern {
   LogicalResult matchAndRewrite(Operation *op,
                                 PatternRewriter &rewriter) const final {
     auto forOp = dyn_cast<scf::ForOp>(op);
+    auto loc = forOp.getLoc();
+
     auto reduceInfo = matchSerialReductionLoop(forOp);
     if (failed(reduceInfo))
       return failure();
@@ -135,14 +172,8 @@ struct NPUMlpPattern : public RewritePattern {
     auto cols = vmulsOp.getNumElems();
     auto rows = (*reduceInfo).iterNumber;
 
-    auto loadVOp = lhs.getDefiningOp<npu::MovOutToUBOp>();
-    auto loadSOp = rhs.getDefiningOp<memref::LoadOp>();
-    
-    if (!loadVOp || !loadSOp)
-      return failure();
-
-    auto pairV = getAddrBaseAndOffset(loadVOp.getSrcAddr());
-    auto pairS = getAddrBaseAndOffset(loadSOp);
+    auto pairV = matchVectorLoad(lhs);
+    auto pairS = matchScalarLoad(rhs);
 
     if (failed(pairV) || failed(pairS))
       return failure();
@@ -150,20 +181,55 @@ struct NPUMlpPattern : public RewritePattern {
     auto [baseV, offsetV] = *pairV;
     auto [baseS, offsetS] = *pairS;
 
+    auto i64Type = rewriter.getI64Type();
+    auto ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
+    auto elemType = rhs.getType();
+
     auto inductor = forOp.getInductionVar();
     if (!isa<LLVM::LLVMPointerType>(baseS.getType()))
       baseS = rewriter.create<UnrealizedConversionCastOp>(forOp.getLoc(),
-                LLVM::LLVMPointerType::get(rewriter.getContext()), baseS).getResult(0);
+                ptrType, baseS).getResult(0);
 
-    if (offsetS != inductor)
+    if (offsetS != inductor) {
+      Value a, b;
+      if (!matchArithBinOp<arith::AddIOp>(offsetS, a, b))
+        return failure();
+
+      if (a != inductor)
+        std::swap(a, b);
+        
+      if (a != inductor) return failure();
+        
+      offsetS = rewriter.create<arith::AddIOp>(loc, forOp.getLowerBound(), b);
+    } else {
+      offsetS = forOp.getLowerBound();
+    }
+
+    if (isa<IndexType>(offsetS.getType()))
+      offsetS = rewriter.create<arith::IndexCastOp>(loc, i64Type, offsetS);
+    
+    baseS = rewriter.create<LLVM::GEPOp>(loc,
+                ptrType, elemType, baseS, ValueRange{offsetS});
+    
+    Value a, b;
+    if (matchArithBinOp<arith::AddIOp>(offsetV, a, b)) {
+      if (a.getParentBlock() == forOp.getBody())
+        std::swap(a, b);
+      if (a.getParentBlock() == forOp.getBody())
+        return failure();
+      
+      // ·`a` is defined outside of current forOp, we could add it on to baseV
+      // to make a new baseV
+      if (isa<IndexType>(a.getType()))
+        a = rewriter.create<arith::IndexCastOp>(loc, i64Type, a);
+
+      baseV = rewriter.create<LLVM::GEPOp>(loc,
+                  ptrType, elemType, baseV, ValueRange{a});
+      offsetV = b;
+    }
+
+    if (!matchArithBinOp<arith::MulIOp>(offsetV, a, b))
       return failure();
-
-    auto defOp = offsetV.getDefiningOp();
-    if (!defOp || !isa<arith::MulIOp, arith::MulSIExtendedOp, arith::MulUIExtendedOp>(defOp))
-      return failure();
-
-    auto a = defOp->getOperand(0);
-    auto b = defOp->getOperand(1);
 
     if (a != inductor)
       std::swap(a, b);
@@ -174,8 +240,12 @@ struct NPUMlpPattern : public RewritePattern {
 
     if (stride.getSExtValue() != cols)
       return failure();
+    
+    // Create a new baseV using the lowerBound to replace the inductor.
+    offsetV = rewriter.create<arith::MulIOp>(loc, forOp.getLowerBound(), b);
+    baseV = rewriter.create<LLVM::GEPOp>(loc, ptrType, elemType, baseV, ValueRange{offsetV});
 
-    auto loc = forOp.getLoc();
+
     // A GEMV pattern has been matched, replace this forOp with a
     // npu.mlp operation, with M = rows, and N = cols.
     //   <rows> x <rows, cols> ==> <cols>

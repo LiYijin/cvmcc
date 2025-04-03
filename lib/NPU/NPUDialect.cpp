@@ -238,3 +238,19 @@ void VSigmoidF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
   auto resType = operand.getType();
   VSigmoidF32Op::build(builder, state, resType, operand, numElements);
 }
+
+//===----------------------------------------------------------------------===//
+// LoadF32Op
+//===----------------------------------------------------------------------===//
+
+LogicalResult LoadF32Op::canonicalize(LoadF32Op loadF32, PatternRewriter &rewriter) {
+  auto srcVec = loadF32.getSrcVector();
+  if (auto movOutToUB = srcVec.getDefiningOp<npu::MovOutToUBOp>()) {
+    // Using scalar load to replace this.
+    auto srcAddr = movOutToUB.getSrcAddr();
+    auto sLoad = rewriter.create<LLVM::LoadOp>(loadF32.getLoc(), loadF32.getType(), srcAddr);
+    rewriter.replaceOp(loadF32, sLoad);
+    return success();
+  }
+  return failure();
+}
