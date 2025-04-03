@@ -221,7 +221,7 @@ bool ConvertPolygeistToNPUPass::shouldVectorizeMemrefLoadOp(
   if (!indexOp) {
     // Index may be block argument, do not match the pattern, should vectorize,
     // return true.
-    return true;
+    return !isLoopInvariant(index);
   }
   if (arith::IndexCastOp indexCastOp = dyn_cast<arith::IndexCastOp>(indexOp)) {
     // Check if the indexCastOp's operand is result of arith.subi
@@ -1381,7 +1381,7 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       target.addIllegalDialect<mlir::vector::VectorDialect>();
       target.addIllegalOp<mlir::gpu::BlockIdOp, mlir::gpu::ThreadIdOp>();
       target.addIllegalOp<mlir::memref::AllocaOp>();
-      target.addIllegalOp<arith::IndexCastOp, arith::ExtSIOp, arith::ExtUIOp,
+      target.addIllegalOp</*arith::IndexCastOp, */arith::ExtSIOp, arith::ExtUIOp,
                           arith::TruncIOp>();
       target.addIllegalDialect<mlir::polygeist::PolygeistDialect>();
 

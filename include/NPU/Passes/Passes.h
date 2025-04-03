@@ -20,6 +20,8 @@ namespace npu {
 std::unique_ptr<Pass>
 createTranslateNPUToLLVMPass(std::string npuIRDumpFile = "ascend-file.ll",
                              unsigned vectorizeSize = 1);
+
+std::unique_ptr<Pass> createNPUOptimizationPass();
 } // end namespace npu
 } // end namespace mlir
 

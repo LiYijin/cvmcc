@@ -758,7 +758,11 @@ struct CastLikeOpToNPULowering : public OpConversionPattern<CastLikeOp> {
     assert(castOp->getNumResults() == 1);
     
     auto type = castOp->getResult(0).getType();
-    rewriter.replaceOpWithNewOp<emitc::CastOp>(castOp, type, adaptor.getOperands().front());
+    auto inputType = adaptor.getOperands().front().getType();
+    if (isa<IndexType>(type) || isa<IndexType>(inputType))
+      rewriter.replaceOpWithNewOp<arith::IndexCastOp>(castOp, type, adaptor.getOperands().front());
+    else
+      rewriter.replaceOpWithNewOp<emitc::CastOp>(castOp, type, adaptor.getOperands().front());
     return success();
   }
 };
@@ -780,7 +784,6 @@ struct ArithBinOpToEmitCLowering : public OpConversionPattern<SrcOpTy> {
   }
 };
 
-
 // NOTE:: This function only processes vector transfer ops(i.e. read data from
 // global memory or write data to global memory). Because the typeConverter will
 // convert MemRef type to llvm.ptr with addrspace 1.
@@ -801,7 +804,7 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                MathSqrtToNPULowering,
                GPUBlockIdToNPULowering,
                MemRefAtomicRMWToNPULowering,
-               CastLikeOpToNPULowering<arith::IndexCastOp>,
+               // CastLikeOpToNPULowering<arith::IndexCastOp>,
                CastLikeOpToNPULowering<arith::ExtSIOp>,
                CastLikeOpToNPULowering<arith::ExtUIOp>,
                CastLikeOpToNPULowering<arith::TruncIOp>,

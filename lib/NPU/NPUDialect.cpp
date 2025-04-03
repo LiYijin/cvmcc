@@ -42,6 +42,28 @@ void VAddF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
   VAddF32Op::build(builder, state, resType, lhs, rhs, numElements);
 }
 
+LogicalResult VAddF32Op::canonicalize(VAddF32Op addOp, PatternRewriter &rewriter) {
+  auto lhs = addOp.getLhs();
+  auto rhs = addOp.getRhs();
+
+  if (auto move_f32 = rhs.getDefiningOp<MOVEVF32Op>()) {
+    rewriter.replaceOpWithNewOp<VAddSF32Op>(addOp, lhs, move_f32.getScalar(),
+                                            addOp.getNumElemsAttr());
+    return success();
+  }
+  return failure();
+}
+
+//===----------------------------------------------------------------------===//
+// VAddSF32Op
+//===----------------------------------------------------------------------===//
+
+void VAddSF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
+  Value lhs, Value rhs, IntegerAttr numElements) {
+  auto resType = lhs.getType();
+  VAddSF32Op::build(builder, state, resType, lhs, rhs, numElements);
+}
+
 //===----------------------------------------------------------------------===//
 // VSubF32Op
 //===----------------------------------------------------------------------===//
@@ -59,6 +81,29 @@ void VMulF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
                       Value lhs, Value rhs, IntegerAttr numElements) {
   auto resType = lhs.getType();
   VMulF32Op::build(builder, state, resType, lhs, rhs, numElements);
+}
+
+LogicalResult VMulF32Op::canonicalize(VMulF32Op mulOp, PatternRewriter &rewriter) {
+  auto lhs = mulOp.getLhs();
+  auto rhs = mulOp.getRhs();
+
+  if (auto move_f32 = rhs.getDefiningOp<MOVEVF32Op>()) {
+    rewriter.replaceOpWithNewOp<VMulSF32Op>(mulOp,
+                                            lhs, move_f32.getScalar(),
+                                            mulOp.getNumElemsAttr());
+    return success();
+  }
+  return failure();
+}
+
+//===----------------------------------------------------------------------===//
+// VMulSF32Op
+//===----------------------------------------------------------------------===//
+
+void VMulSF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
+                       Value lhs, Value rhs, IntegerAttr numElements) {
+  auto resType = lhs.getType();
+  VMulSF32Op::build(builder, state, resType, lhs, rhs, numElements);
 }
 
 //===----------------------------------------------------------------------===//
@@ -172,12 +217,6 @@ void VMaxF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
                       Value lhs, Value rhs, IntegerAttr numElements) {
   auto resType = lhs.getType();
   VMaxF32Op::build(builder, state, resType, lhs, rhs, numElements);
-}
-
-void VAddSF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
-                      Value lhs, Value rhs, IntegerAttr numElements) {
-  auto resType = lhs.getType();
-  VAddSF32Op::build(builder, state, resType, lhs, rhs, numElements);
 }
 
 //===----------------------------------------------------------------------===//
