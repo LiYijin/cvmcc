@@ -234,6 +234,9 @@ def NPU_BlockIdOp : NPU_Op<"block_id", [Pure]> {
     The `npu.block_id` operation returns the block id.
   }];
 
+  let arguments = (ins
+      DefaultValuedOptionalAttr<StrAttr, "\"X\"">:$dimension);
+
   let results = (outs I64:$res);
 }
 
@@ -243,6 +246,9 @@ def NPU_BlockNumOp : NPU_Op<"block_num", [Pure]> {
     The `npu.block_num` operation returns the block num.
   }];
 
+  let arguments = (ins
+      DefaultValuedOptionalAttr<StrAttr, "\"X\"">:$dimension);
+      
   let results = (outs I64:$res);
 }
 

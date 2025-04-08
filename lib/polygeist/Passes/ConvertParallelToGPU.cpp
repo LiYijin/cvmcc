@@ -2520,19 +2520,49 @@ struct WrapAndReplaceBarrierPass
         op->erase();
       }
 
-      // replace and delete gpu.thread_id x.
+      unsigned threadDims = 1;
+      SmallVector<gpu::ThreadIdOp> threadIdOps;
+
+      // check the dim types for gpu.thread_id.
       scfParallelOp->walk([&](gpu::ThreadIdOp gpuThreadIdOp) {
-        if(gpuThreadIdOp.getDimension() != gpu::Dimension::x) {
-          ICT_ERROR("WrapAndReplaceBarrierPass::runOnOperation(): "
-                    "gpuThreadIdOp.getDimension() != gpu::Dimension::x\n");
-          exit(-1);
-        }
-        if(gpuThreadIdOp.getDimension() == gpu::Dimension::x) {
-          Value newOffset = scfParallelOpBlock->getArgument(0);
-          gpuThreadIdOp.replaceAllUsesWith(newOffset);
-          gpuThreadIdOp.erase();
-        }
+        auto dimension = gpuThreadIdOp.getDimension();
+        if (dimension == gpu::Dimension::y && threadDims == 1)
+          threadDims = 2;
+        else if (dimension == gpu::Dimension::z)
+          threadDims = 3;
+        
+        threadIdOps.push_back(gpuThreadIdOp);
       });
+
+      if (threadDims == 3) {
+        ICT_ERROR("WrapAndReplaceBarrierPass::runOnOperation(): "
+                  "gpuThreadIdOp.getDimesion() == gpu::Dimension::z not supported yet!\n");
+        exit(-1);
+      }
+
+      unsigned blockDimY = 1;
+      if (threadDims == 2) {
+        if (char * blockDimYStr = getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE_Y"))
+          blockDimY = ::atoi(blockDimYStr);
+      }
+
+      // replace and delete gpu.thread_id x.
+      Value iterArg = scfParallelOpBlock->getArgument(0);
+
+      for (auto gpuThreadIdOp : threadIdOps) {
+        auto newOffset = iterArg;
+        if (threadDims == 2) {
+          OpBuilder builder(&scfParallelOpBlock->front());
+          auto loc = scfParallelOp.getLoc();
+          auto blockDimYOp = builder.create<arith::ConstantOp>(loc, builder.getIndexAttr(blockDimY));
+          if (gpuThreadIdOp.getDimension() == gpu::Dimension::x)
+            newOffset = builder.create<arith::DivUIOp>(loc, newOffset, blockDimYOp);
+          else
+            newOffset = builder.create<arith::RemUIOp>(loc, newOffset, blockDimYOp); 
+        }
+        gpuThreadIdOp.replaceAllUsesWith(newOffset);
+        gpuThreadIdOp.erase();
+      }
 
       // replace barrier.
       mlir::IRRewriter rewriter(func.getContext());

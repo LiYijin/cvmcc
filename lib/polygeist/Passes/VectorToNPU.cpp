@@ -735,11 +735,16 @@ struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
                   ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("GPUBlockIdToNPULowering: process op: \n");
     blockIdOp.dump();
-    if(blockIdOp.getDimension() != gpu::Dimension::x) {
-      ICT_ERROR("GPUBlockIdToNPULowering: block id dimension is not x\n");
-      exit(-1);
+    // if(blockIdOp.getDimension() != gpu::Dimension::x) {
+    //   ICT_ERROR("GPUBlockIdToNPULowering: block id dimension is not x\n");
+    //   exit(-1);
+    // }
+    if (blockIdOp.getDimension() == gpu::Dimension::x) {
+      rewriter.replaceOpWithNewOp<npu::BlockIdOp>(blockIdOp, rewriter.getI64Type());
+    } else {
+      assert(blockIdOp.getDimension() == gpu::Dimension::y);
+      rewriter.replaceOpWithNewOp<npu::BlockIdOp>(blockIdOp, rewriter.getI64Type(), "Y");
     }
-    rewriter.replaceOpWithNewOp<npu::BlockIdOp>(blockIdOp, rewriter.getI64Type());
     return success();
   }
 };
@@ -788,7 +793,7 @@ struct ArithBinOpToEmitCLowering : public OpConversionPattern<SrcOpTy> {
 // global memory or write data to global memory). Because the typeConverter will
 // convert MemRef type to llvm.ptr with addrspace 1.
 void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
-                                        MLIRContext &ctx, const LLVMTypeConverter &typeConverter) {
+                                       MLIRContext &ctx, const LLVMTypeConverter &typeConverter) {
   patterns.add<MemRefAllocaToNPULowering,
                VectorTransferReadToNPULowering,
                VectorTransferWriteToNPULowering,
