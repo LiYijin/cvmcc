@@ -11,6 +11,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/EmitC/IR/EmitC.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
@@ -19,6 +20,7 @@
 #include "mlir/Support/TypeID.h"
 
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/CommandLine.h"
 
 #include <memory>
 #include <optional>
@@ -26,9 +28,13 @@
 using namespace mlir;
 using namespace npu;
 
+namespace cl = llvm::cl;
+
 namespace {
 
-using ReductionKind = arith::AtomicRMWKind;
+static cl::opt<bool> enableReductionMatcher("enable-reduction-matcher",
+                           cl::desc("Enable to match vector reduction of NPU."),
+                           cl::init(false));
 
 struct ReductionInfo {
   Operation *op;
@@ -287,7 +293,234 @@ struct NPUMlpPattern : public RewritePattern {
 
     return success();
   }
-}; 
+};
+
+static int64_t getVectorSize() {
+  if (auto env = ::getenv("POLYGEIST_VECTORIZE_SIZE")) {
+    return ::atoi(env);
+  }
+  return 32; // Default warp size
+}
+
+static int64_t getBlockSize() {
+  if (auto env = ::getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE"))
+    return ::atoi(env);
+  return getVectorSize();
+}
+
+static bool matchConstForOp(scf::ForOp forOp, int64_t &lb, int64_t &ub, int64_t &step) {
+  if (forOp.getNumResults() != 0)
+    return false;
+
+  auto cstStep = forOp.getConstantStep();
+  if (!cstStep)
+    return false;
+
+  APInt lowerBound, upperBound;
+  if (matchPattern(forOp.getLowerBound(), m_ConstantInt(&lowerBound)) &&
+      matchPattern(forOp.getUpperBound(), m_ConstantInt(&upperBound))) {
+    step = cstStep.value().getSExtValue();
+    lb = lowerBound.getSExtValue();
+    ub = upperBound.getSExtValue();
+    return true;
+  }
+  return false;
+}
+
+/// This pattern was desgined to match CUDA warp-level reduction
+/// using shared memory.
+struct NPUVReductionPattern : public RewritePattern {
+  NPUVReductionPattern(MLIRContext *context)
+    : RewritePattern("scf.for", 1, context) {}
+
+  LogicalResult
+  matchAndRewrite(Operation *op, PatternRewriter &rewriter) const final {
+    auto vectorSize = getVectorSize();
+    auto log2VectorSize = std::log2(vectorSize);
+    auto blockSize = getBlockSize();
+
+    // Step 1: match the outermost for loop, such as:
+    // ```
+    //    for (s = WARP_SIZE/2; s > 0; s >>= 1) { ... }
+    // ```
+    // after loop normalization:
+    // ```
+    //    for (i0 = 0; i0 < log2(WARP_SIZE); i0 += 1) {
+    //        s = (WARP_SIZE/2) >> i0;
+    //        ...
+    //    }
+    // ```
+    auto outerLoop = dyn_cast<scf::ForOp>(op);
+    int64_t step, ub, lb;
+    if (!matchConstForOp(outerLoop, lb, ub, step) ||
+        step != 1 || lb != 0 || ub != log2VectorSize)
+      return failure();
+    
+    Value i0 = outerLoop.getInductionVar();
+
+    // Step 2: try to match the inner loop, the iterator is threadId.
+    // ```
+    //    for (i1 = 0; i1 < BLOCK_SIZE; i1++) { ... }
+    // ```
+    SmallVector<scf::ForOp> innerLoops;
+    outerLoop.getBody()->walk([&](scf::ForOp forOp) {
+      innerLoops.push_back(forOp);
+    });
+
+    if (innerLoops.size() != 1)
+      return failure();
+    
+    if (!matchConstForOp(innerLoops.front(), lb, ub, step) ||
+        step != 1 || lb != 0 || ub != blockSize)
+      return failure();
+
+    SmallVector<Operation*> innerOps;
+    for (auto &op : innerLoops.front().getBody()->without_terminator())
+      innerOps.push_back(&op);
+    
+    // Step 3: try to match the if conditional operation:
+    // ```
+    //    for (i1 = 0; i1 < BLOCK_SIZE; i1++) {
+    //      if (laneId < s) { ... }
+    //    }
+    // ```
+    if (innerOps.size() == 0 || !isa<emitc::IfOp, scf::IfOp>(innerOps.back()) ||
+        innerOps.back()->getNumResults() != 0 || innerOps.back()->getNumRegions() != 2) {
+      return failure();
+    }
+
+    auto ifOp = innerOps.back();
+    auto& thenBlock = ifOp->getRegion(0).front();
+
+    if (!ifOp->getRegion(1).empty() &&
+         ifOp->getRegion(1).front().getOperations().size() > 1)
+      return failure(); 
+
+    auto cond = ifOp->getOperand(0);
+    auto i1 = innerLoops.front().getInductionVar();
+
+    // Step 4.1: match the lhs and rhs of condition expr,
+    // the lhs is `laneId`, rhs is casted from `s`. 
+    Value cmpL, cmpR;
+    arith::CmpIPredicateAttr predicate;
+    if (!matchPattern(cond, m_Op<arith::CmpIOp>(matchers::m_Any(&cmpL),
+                                                matchers::m_Any(&cmpR))) ||
+        !matchPattern(cond, m_Attr<>("predicate", &predicate)) ||
+        predicate.getValue() != arith::CmpIPredicate::ult)
+      return failure();
+
+    Value remL, remR;
+    APInt icst;
+    
+    // Step 4.2: match `laneId`, which equals `i1 % WARP_SIZE`. 
+    if ((!matchPattern(cmpL, m_Op<arith::RemSIOp>(matchers::m_Any(&remL),
+                                                  matchers::m_Any(&remR))) &&
+         !matchPattern(cmpL, m_Op<arith::RemUIOp>(matchers::m_Any(&remL),
+                                                  matchers::m_Any(&remR))))  ||
+        !matchPattern(remR, m_ConstantInt(&icst)) ||
+        icst.getSExtValue() != vectorSize ||
+        !matchPattern(remL, m_Op<arith::IndexCastOp>(matchers::m_Val(i1))))
+      return failure();
+    
+    // Step 4.3: match `s`, which equals `WARP_SIZE/2 >> i0`.
+    Value shrL, shrR;
+    if (!matchPattern(cmpR, m_Op<arith::ShRUIOp>(matchers::m_Any(&shrL),
+                                                 matchers::m_Any(&shrR))) ||
+        !matchPattern(shrL, m_ConstantInt(&icst)) ||
+        icst.getSExtValue() != vectorSize/2 ||
+        !matchPattern(shrR, m_Op<arith::IndexCastOp>(matchers::m_Val(i0))))
+      return failure();
+    
+    // Step 5: match the ops inside if condition.
+    auto* lastOp = thenBlock.back().getPrevNode();
+    if (auto storeOp = dyn_cast<memref::StoreOp>(lastOp)) {
+      // Step 5.1: the last op of then block is a memref.store,
+      // the value is a scalar, with type f32.
+      auto valueToStore = storeOp.getValueToStore();
+      auto memref = storeOp.getMemRef();
+      auto indices = storeOp.getIndices();
+      if (indices.size() != 1 || indices[0] != i1)
+        return failure();
+      
+      // The memref must be a pointer to GPU shared memory space.
+      if (storeOp.getMemRefType().getMemorySpaceAsInt() != 5)
+        return failure();
+      
+      if (auto defOp = valueToStore.getDefiningOp()) {
+        // Step 5.2: try to find the producer of the value to store,
+        // which used to determine the kind of reduction operation.
+        // Only `reduce_max` and `reduce_sum` are supported now.
+        if (!isa<arith::AddFOp>(defOp) && !isa<emitc::AddOp>(defOp) &&
+            !isa<arith::MaximumFOp, arith::MaxNumFOp>(defOp) &&
+            !isa<arith::MinimumFOp, arith::MinNumFOp>(defOp))
+          return failure();
+        
+        // Step 5.3: try to match the operators of reduce op,
+        // both of operands are produced by `memref.load` and
+        // the loading base address should be same with the last
+        // `memref.store`. And the offset of lhs should
+        // also be equal to the offset of store op.
+        auto lhs = defOp->getOperand(0);
+        auto rhs = defOp->getOperand(1);
+
+        auto loadLhs = lhs.getDefiningOp<memref::LoadOp>();
+        auto loadRhs = rhs.getDefiningOp<memref::LoadOp>();
+
+        if (!loadLhs || !loadRhs || loadLhs.getMemRef() != memref ||
+            loadRhs.getMemref() != memref ||
+            loadLhs.getIndices().size() != 1 ||
+            loadRhs.getIndices().size() != 1 ||
+            loadLhs.getIndices().front() != indices.front())
+          return failure();
+        
+        // Step 5.4: match the offset of rhs' loading address should be `landId + s`.
+        auto index = loadRhs.getIndices().front();
+
+        if (!matchPattern(index, m_Op<arith::IndexCastOp>(matchers::m_Any(&lhs))) ||
+            !matchPattern(lhs, m_Op<arith::AddIOp>(matchers::m_Val(remL),
+                                                   matchers::m_Val(cmpR))))
+          return failure();
+        
+        // The warp-reduction has been matched, now we can
+        // replace these nested loops with a vector reduction op.
+        auto loc = outerLoop.getLoc();
+        auto ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
+        auto elemType = loadLhs.getType();
+
+        auto newBase = rewriter.create<UnrealizedConversionCastOp>(loc,
+                                                                   ptrType, memref).getResult(0);
+        
+        auto offset = rewriter.create<arith::ConstantOp>(loc, rewriter.getI64IntegerAttr(0));
+        newBase = rewriter.create<LLVM::GEPOp>(loc,
+                                               ptrType, elemType, newBase, ValueRange{offset});
+        auto inputVector = rewriter.create<npu::MovUBToUBReadOp>(loc,
+                            VectorType::get(ArrayRef<int64_t>{blockSize}, elemType),
+                            newBase, blockSize);
+        
+        StringRef kind = "sum";
+        if (isa<arith::MaximumFOp, arith::MaxNumFOp>(defOp))
+          kind = "max";
+        else if (isa<arith::MinimumFOp, arith::MinNumFOp>(defOp))
+          kind = "min";
+        
+        auto scalar = rewriter.create<npu::VReduceF32Op>(loc, elemType,
+                                                         inputVector, blockSize, kind);
+        
+        IRMapping mapper;
+        mapper.map(i1, rewriter.create<arith::ConstantOp>(loc,
+                                rewriter.getIndexAttr(0)));
+        mapper.map(valueToStore, scalar);
+
+        rewriter.clone(*storeOp.getOperation(), mapper);
+        rewriter.eraseOp(outerLoop);
+
+        return success();
+      }
+
+    }
+    return failure();
+  }
+};
 
 class NPUOptimizationPass : 
     public PassWrapper<NPUOptimizationPass, OperationPass<ModuleOp>> {
@@ -302,6 +535,9 @@ public:
     RewritePatternSet patterns(context);
 
     patterns.add<NPUMlpPattern>(context);
+    
+    if (enableReductionMatcher)
+      patterns.add<NPUVReductionPattern>(context);
 
     if (failed(applyPatternsAndFoldGreedily(getOperation(), std::move(patterns))))
       signalPassFailure();

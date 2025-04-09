@@ -7,6 +7,7 @@
 #ifndef NPU_DIALECT
 #define NPU_DIALECT
 
+include "mlir/IR/EnumAttr.td"
 include "mlir/IR/OpBase.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 include "mlir/Dialect/LLVMIR/LLVMOpBase.td"
@@ -402,6 +403,28 @@ def TransposeOp : NPU_Op<"transpose", [Pure]> {
     I32Attr:$numCols);
   
   let results = (outs AnyVector:$res);
+}
+
+// def NPU_ReductionKindAttr : I64EnumAttr<"ReductionKind", "",
+//     [
+//       I64EnumAttrCase<"SUM", 0, "sum">,
+//       I64EnumAttrCase<"MAX", 1, "max">,
+//       I64EnumAttrCase<"MIN", 2, "min">,
+//       /* TODO */
+//     ]> {
+//   let cppNamespace = "::mlir::npu";
+// }
+
+def VReduceF32Op : NPU_Op<"vreduce_f32", [Pure]> {
+  let summary = "Perform 1D vector reduce operation.";
+  let description = [{}];
+
+  let arguments = (ins
+    AnyVector:$input,
+    I32Attr:$numElems,
+    StrAttr:$kind);
+  
+  let results = (outs F32:$res);
 }
 
 #endif // NPU_DIALECT

@@ -51,6 +51,16 @@ LogicalResult VAddF32Op::canonicalize(VAddF32Op addOp, PatternRewriter &rewriter
                                             addOp.getNumElemsAttr());
     return success();
   }
+
+  DenseFPElementsAttr attr;
+  if (matchPattern(rhs, m_Constant(&attr)) && attr.isSplat()) {
+    Value splatValue = rewriter.create<arith::ConstantOp>(addOp.getLoc(),
+                          rewriter.getF32FloatAttr(attr.getSplatValue<APFloat>().convertToFloat()));
+    rewriter.replaceOpWithNewOp<VAddSF32Op>(addOp,
+                                            lhs, splatValue,
+                                            addOp.getNumElemsAttr());
+    return success(); 
+  } 
   return failure();
 }
 
@@ -92,6 +102,16 @@ LogicalResult VMulF32Op::canonicalize(VMulF32Op mulOp, PatternRewriter &rewriter
                                             lhs, move_f32.getScalar(),
                                             mulOp.getNumElemsAttr());
     return success();
+  }
+
+  DenseFPElementsAttr attr;
+  if (matchPattern(rhs, m_Constant(&attr)) && attr.isSplat()) {
+    Value splatValue = rewriter.create<arith::ConstantOp>(mulOp.getLoc(),
+                          rewriter.getF32FloatAttr(attr.getSplatValue<APFloat>().convertToFloat()));
+    rewriter.replaceOpWithNewOp<VMulSF32Op>(mulOp,
+                                            lhs, splatValue,
+                                            mulOp.getNumElemsAttr());
+    return success(); 
   }
   return failure();
 }
