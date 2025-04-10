@@ -5,6 +5,7 @@
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/EmitC/IR/EmitC.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Dialect.h"
 #include "mlir/IR/Matchers.h"
@@ -12,7 +13,10 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
+
+#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FormatVariadic.h"
 
 using namespace mlir;
 using namespace mlir::npu;
@@ -32,6 +36,142 @@ void NPUDialect::initialize() {
 #define GET_OP_CLASSES
 #include "NPU/NPU.cpp.inc"
 
+
+namespace {
+
+static FailureOr<Value> scalarize(OpBuilder& builder, Value vector) {
+  if (!isa<VectorType>(vector.getType()))
+    return failure();
+  
+  if (auto movevf32 = vector.getDefiningOp<MOVEVF32Op>()) {
+    return movevf32.getScalar();
+  }
+
+  DenseFPElementsAttr attr;
+  if (matchPattern(vector, m_Constant(&attr)) && attr.isSplat()) {
+    Value splatValue = builder.create<arith::ConstantOp>(
+          builder.getUnknownLoc(), builder.getF32FloatAttr(attr.getSplatValue<APFloat>().convertToFloat()));
+    return splatValue;
+  }
+
+  return failure();
+}
+
+template <typename VecF32Op>
+struct ScalarizeRhsPattern : public OpRewritePattern<VecF32Op> {
+  using OpRewritePattern<VecF32Op>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(VecF32Op op, PatternRewriter& rewriter) const override {
+    Value lhs = op.getLhs();
+    Value rhs = op.getRhs();
+
+    auto scalarRhs = scalarize(rewriter, rhs);
+    if (succeeded(scalarRhs)) {
+      rewriter.replaceOpWithNewOp<VecF32Op>(op,
+          lhs, scalarRhs.value(), op.getNumElemsAttr());
+      return success();
+    }
+    return failure();
+  }
+};
+
+struct ScalarizeFusionOp : public OpRewritePattern<VFusionF32Op> {
+  using OpRewritePattern<VFusionF32Op>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(VFusionF32Op fusionOp, PatternRewriter &rewriter) const override {
+    auto src0 = fusionOp.getSrc0();
+    auto src1 = scalarize(rewriter, fusionOp.getSrc1());
+    auto src2 = scalarize(rewriter, fusionOp.getSrc2());
+
+    if (failed(src1) && failed(src2))
+      return failure();
+    
+    auto newSrc1 = src1.value_or(fusionOp.getSrc1());
+    auto newSrc2 = src2.value_or(fusionOp.getSrc2());
+
+    IntegerAttr numSegAttr;
+    if (auto vecType = dyn_cast<VectorType>(newSrc1.getType())) {
+      numSegAttr = rewriter.getI32IntegerAttr(vecType.getNumElements());
+    } else if (auto vecType = dyn_cast<VectorType>(newSrc2.getType())) {
+      numSegAttr = rewriter.getI32IntegerAttr(vecType.getNumElements());
+    }
+
+    rewriter.replaceOpWithNewOp<VFusionF32Op>(fusionOp,
+        fusionOp.getType(), src0, newSrc1, newSrc2,
+        fusionOp.getKind(), fusionOp.getNumSrcElems(), numSegAttr);
+    return success();
+  }
+};
+
+template <typename VecF32Op>
+struct VectorOpFusionPattern : public OpRewritePattern<VecF32Op> {
+  using OpRewritePattern<VecF32Op>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(VecF32Op op, PatternRewriter &rewriter) const override {
+    auto lhs = op.getLhs();
+    auto rhs = op.getRhs();
+
+    auto kind = getOpKind(op.getOperation());
+    auto lhsKind = getOpKind(lhs);
+    auto rhsKind = getOpKind(rhs);
+
+    Value src0, src1, src2;
+    std::string fusionKind;
+
+    if (lhsKind != "") {
+      fusionKind = llvm::formatv("FUSION_F{0}{1}", lhsKind, kind).str();
+      
+      auto lhsOp = lhs.getDefiningOp();
+      src0 = lhsOp->getOperand(0);
+      src1 = lhsOp->getOperand(1);
+      src2 = rhs;
+    } else if (rhsKind != "" && kind != "S") {
+      fusionKind = llvm::formatv("FUSION_F{0}{1}", rhsKind, kind).str();
+
+      auto rhsOp = rhs.getDefiningOp();
+      
+      src0 = rhsOp->getOperand(0);
+      src1 = rhsOp->getOperand(1);
+      src2 = lhs;
+    } else {
+      return failure();
+    }
+
+    auto scalarized = scalarize(rewriter, src1);
+    if (succeeded(scalarized))
+      src1 = scalarized.value();
+  
+    scalarized = scalarize(rewriter, src2);
+    if (succeeded(scalarized))
+      src2 = scalarized.value();
+
+    IntegerAttr numSegElemsAttr;
+    if (isa<VectorType>(src1.getType()) || isa<VectorType>(src2.getType()))
+      numSegElemsAttr = op.getNumElemsAttr();
+    
+    rewriter.replaceOpWithNewOp<VFusionF32Op>(op, op.getType(),
+        src0, src1, src2, fusionKind, op.getNumElems(), numSegElemsAttr);
+    return success();
+  }
+
+private:
+  StringRef getOpKind(Value value) const {
+    return getOpKind(value.getDefiningOp());
+  }
+
+  StringRef getOpKind(Operation *op) const {
+    if (!op) return "";
+
+    return llvm::TypeSwitch<Operation*, StringRef>(op)
+      .Case([](VAddF32Op addOp) { return "A"; })
+      .Case([](VSubF32Op subOp) { return "S"; })
+      .Case([](VMulF32Op mulOp) { return "M"; })
+      .Default([](Operation *op) { return ""; });
+  }
+};
+
+}
+
 //===----------------------------------------------------------------------===//
 // VAddF32Op
 //===----------------------------------------------------------------------===//
@@ -42,36 +182,10 @@ void VAddF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
   VAddF32Op::build(builder, state, resType, lhs, rhs, numElements);
 }
 
-LogicalResult VAddF32Op::canonicalize(VAddF32Op addOp, PatternRewriter &rewriter) {
-  auto lhs = addOp.getLhs();
-  auto rhs = addOp.getRhs();
-
-  if (auto move_f32 = rhs.getDefiningOp<MOVEVF32Op>()) {
-    rewriter.replaceOpWithNewOp<VAddSF32Op>(addOp, lhs, move_f32.getScalar(),
-                                            addOp.getNumElemsAttr());
-    return success();
-  }
-
-  DenseFPElementsAttr attr;
-  if (matchPattern(rhs, m_Constant(&attr)) && attr.isSplat()) {
-    Value splatValue = rewriter.create<arith::ConstantOp>(addOp.getLoc(),
-                          rewriter.getF32FloatAttr(attr.getSplatValue<APFloat>().convertToFloat()));
-    rewriter.replaceOpWithNewOp<VAddSF32Op>(addOp,
-                                            lhs, splatValue,
-                                            addOp.getNumElemsAttr());
-    return success(); 
-  } 
-  return failure();
-}
-
-//===----------------------------------------------------------------------===//
-// VAddSF32Op
-//===----------------------------------------------------------------------===//
-
-void VAddSF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
-  Value lhs, Value rhs, IntegerAttr numElements) {
-  auto resType = lhs.getType();
-  VAddSF32Op::build(builder, state, resType, lhs, rhs, numElements);
+void VAddF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
+                                            MLIRContext *context) {
+  results.add<ScalarizeRhsPattern<VAddF32Op>,
+              VectorOpFusionPattern<VAddF32Op>>(context);
 }
 
 //===----------------------------------------------------------------------===//
@@ -81,6 +195,12 @@ void VSubF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
                       Value lhs, Value rhs, IntegerAttr numElements) {
   auto resType = lhs.getType();
   VSubF32Op::build(builder, state, resType, lhs, rhs, numElements);
+}
+
+void VSubF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
+                                            MLIRContext *context) {
+  results.add<ScalarizeRhsPattern<VSubF32Op>,
+              VectorOpFusionPattern<VSubF32Op>>(context);
 }
 
 //===----------------------------------------------------------------------===//
@@ -93,37 +213,10 @@ void VMulF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
   VMulF32Op::build(builder, state, resType, lhs, rhs, numElements);
 }
 
-LogicalResult VMulF32Op::canonicalize(VMulF32Op mulOp, PatternRewriter &rewriter) {
-  auto lhs = mulOp.getLhs();
-  auto rhs = mulOp.getRhs();
-
-  if (auto move_f32 = rhs.getDefiningOp<MOVEVF32Op>()) {
-    rewriter.replaceOpWithNewOp<VMulSF32Op>(mulOp,
-                                            lhs, move_f32.getScalar(),
-                                            mulOp.getNumElemsAttr());
-    return success();
-  }
-
-  DenseFPElementsAttr attr;
-  if (matchPattern(rhs, m_Constant(&attr)) && attr.isSplat()) {
-    Value splatValue = rewriter.create<arith::ConstantOp>(mulOp.getLoc(),
-                          rewriter.getF32FloatAttr(attr.getSplatValue<APFloat>().convertToFloat()));
-    rewriter.replaceOpWithNewOp<VMulSF32Op>(mulOp,
-                                            lhs, splatValue,
-                                            mulOp.getNumElemsAttr());
-    return success(); 
-  }
-  return failure();
-}
-
-//===----------------------------------------------------------------------===//
-// VMulSF32Op
-//===----------------------------------------------------------------------===//
-
-void VMulSF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
-                       Value lhs, Value rhs, IntegerAttr numElements) {
-  auto resType = lhs.getType();
-  VMulSF32Op::build(builder, state, resType, lhs, rhs, numElements);
+void VMulF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
+                                            MLIRContext *context) {
+  results.add<ScalarizeRhsPattern<VMulF32Op>,
+              VectorOpFusionPattern<VMulF32Op>>(context);
 }
 
 //===----------------------------------------------------------------------===//
@@ -167,8 +260,8 @@ LogicalResult VRecipF32Op::canonicalize(VRecipF32Op recipOp, PatternRewriter &re
   if (auto addOp = operand.getDefiningOp<VAddF32Op>()) {
     // Recognize the sigmoid calculation:
     //    sigmoid(x) = 1 / (1 + expf(0 - x))
-    auto lhs = addOp.getLhs();
-    auto rhs = addOp.getRhs();
+    Value lhs = addOp.getLhs();
+    Value rhs = addOp.getRhs();
     
     if (!matchPattern(lhs, m_OneFloat()))
       std::swap(lhs, rhs);
@@ -273,4 +366,32 @@ LogicalResult LoadF32Op::canonicalize(LoadF32Op loadF32, PatternRewriter &rewrit
     return success();
   }
   return failure();
+}
+
+//===----------------------------------------------------------------------===//
+// VFusionF32Op
+//===----------------------------------------------------------------------===//
+
+void VFusionF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
+                                               MLIRContext *context) {
+  results.add<ScalarizeFusionOp>(context);
+}
+
+//===----------------------------------------------------------------------===//
+// MovUBToUBReadOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult MovUBToUBReadOp::canonicalize(MovUBToUBReadOp op, PatternRewriter &rewriter) {
+  // NOTE: The result of `MovUBToUBReadOp` is readonly, so we can replace it with
+  // the source because both of them will be mapped as nram buffers.
+  // However, since the result is vector typed, which has value semantic, on the contray,
+  // the source has a pointer type, which is buffer semantic. So we must provide an operation
+  // to do this conversion, and we use `builtin.unrealized_conversion_cast` here for simpicitly,
+  // and this cast op will be emitted as a C-styled casting expression by the CppTarget.
+  // BTW, it seems to be better to define a new dialect for lowering the MLU intrinsics,
+  // and the operations in that dialect will all be bufferizer semantics, and the buffers
+  // should be allocated statically. Meanwhile, the dupicated memory moving between nram
+  // could also be eliminated easily by using some alias analysis tools.
+  rewriter.replaceOpWithNewOp<UnrealizedConversionCastOp>(op, op.getType(), op.getSrcAddr());
+  return success();
 }

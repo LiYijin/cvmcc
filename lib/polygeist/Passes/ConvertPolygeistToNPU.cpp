@@ -1385,6 +1385,8 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
                           arith::TruncIOp>();
       target.addIllegalDialect<mlir::polygeist::PolygeistDialect>();
 
+      // FIXME(wcao): It's better to put arith to emitc conversion to the last stage
+      // before mlu code generation.
       target.addIllegalOp<arith::AddFOp, arith::SubFOp, 
                           arith::MulFOp, arith::DivFOp, arith::RemFOp>();
 
@@ -1398,6 +1400,19 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       }
     });
   }
+
+  getOperation()->walk([](UnrealizedConversionCastOp castOp) {
+    if (castOp->getNumResults() == 1) {
+      auto srcType = castOp.getInputs().front().getType();
+      auto dstType = castOp.getOutputs().front().getType();
+      if (isa<IndexType>(srcType) || isa<IndexType>(dstType)) {
+        OpBuilder builder(castOp);
+        auto newCast = builder.create<arith::IndexCastOp>(
+          castOp.getLoc(), dstType, castOp.getInputs().front());
+        castOp->replaceAllUsesWith(newCast->getResults());
+      }
+    }
+  });
 
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to NPU:\n");
   getOperation()->dump();
