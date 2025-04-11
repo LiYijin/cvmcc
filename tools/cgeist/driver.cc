@@ -54,7 +54,6 @@
 #include "mlir/InitAllPasses.h"
 #include "mlir/InitAllTranslations.h"
 #include "mlir/Pass/PassManager.h"
-#include "mlir/Target/Cpp/CppEmitter.h"
 #include "mlir/Target/LLVMIR/Dialect/All.h"
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.h"
@@ -80,6 +79,7 @@
 
 #include "NPU/NPUDialect.h"
 #include "NPU/NPUToLLVMIRTranslation.h"
+#include "NPU/NPUToCppTranslation.h"
 #include "NPU/Passes/Passes.h"
 #include "NPU/MyDebug.h"
 
@@ -1094,7 +1094,7 @@ int main(int argc, char **argv) {
         }
       }
       llvm::raw_fd_ostream &out = os ? *os : llvm::outs();
-      emitc::translateToCpp(module.get(), out, false);
+      mlir::npu::translateToCpp(module.get(), out);
       out.close();
       ICT_DEBUG("driver.cc: After emitc::translateToCpp:\n");
       
