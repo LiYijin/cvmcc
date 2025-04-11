@@ -1,0 +1,175 @@
+__global__ void add(float* in1, float* in2, float* out, int n)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n)
+        out[idx] = in1[idx] + in2[idx];
+}
+template <int batch_size, int channel_num, int image_size>
+__global__ void batchnorm2d_v5(float* in, float* out, float* weight, float* bias, int offset)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x + offset;
+    int channel_idx = idx / image_size % channel_num;
+    out[idx] = in[idx] * weight[channel_idx] + bias[channel_idx];
+}
+
+template __global__ void batchnorm2d_v5<1, 64, 12544>(float* in, float* out, float* weight, float* bias, int offset);
+template __global__ void batchnorm2d_v5<1, 64, 3136>(float* in, float* out, float* weight, float* bias, int offset);
+template __global__ void batchnorm2d_v5<1, 128, 784>(float* in, float* out, float* weight, float* bias, int offset);
+template __global__ void batchnorm2d_v5<1, 256, 196>(float* in, float* out, float* weight, float* bias, int offset);
+template __global__ void batchnorm2d_v5<1, 512, 49>(float* in, float* out, float* weight, float* bias, int offset);
+__global__ void im2colOnDevice(float *matAc, float *matA, unsigned int n, int radiusF, int countF, int L, int M, int H, int W, int K, int C, int S)
+{
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += blockDim.x * gridDim.x) 
+    {
+        int m = (idx / C) / M;  
+        int l = (idx / C) % M;
+        int r = idx % C;
+
+        if (m < L) {
+            int w = m*S + radiusF;
+            if (l < M) {
+                int h = l*S + radiusF;
+                for (int q = 0, oq = -1 * radiusF; oq <= radiusF; q++, oq++) {
+                    for (int p = 0, op = -1 * radiusF; op <= radiusF; p++, op++) {
+                        if (r < C) {
+                            matAc[(r * K * K +  (p + K * q)) + countF * (l + M * m)] = matA[r * H * W + ((h + op) + W * (w + oq))]; 
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+__global__ void paddingNaive(float *A, float *B ,int H, int W, int P)
+{
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int x = idx % (W + 2 * P);
+  int y = idx / (W + 2 * P);
+  if (y < H + 2 * P && x < W + 2 * P) {
+    if (y >= P && y < H + P && x >= P && x < W + P) {
+        B[(y) * (W + 2 * P) + x] = A[(y - P) * W + x - P];
+    } else {
+        B[y * (W + 2 * P) + x] = 0;
+    }
+  }
+}
+#include <cuda_runtime.h>
+
+template <int pool_type, int pool_size, int padding, int stride, int batch_size, int channel_num, int height, int width>
+__global__ void pooling_v2(float * in, float * out)
+{
+    const int output_height = (height - pool_size + 2 * padding) / stride + 1;
+    const int output_width = (width - pool_size + 2 * padding) / stride + 1;
+    float result = 0;
+
+    const int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= batch_size * channel_num * output_height * output_width) {
+        return;
+    }
+    int p = pos;
+    const int pos_y = p % output_width; p /= output_width;
+    const int pos_x = p % output_height; p /= output_height;
+    const int channel_idx = p % channel_num; p /= channel_num;
+    const int batch_idx = p;
+    // [batch_idx][channel_idx][pos_x * stride - padding +: pool_size][pos_y * stride - padding +: pool_size]
+    int avg_count = 0;
+#pragma unroll
+    for (int i = 0; i < pool_size; i++) {
+#pragma unroll
+        for (int j = 0; j < pool_size; j++) {
+            int ii = (pos_x * stride - padding + i);
+            int jj = (pos_y * stride - padding + j);
+            const int idx =     batch_idx * (channel_num * height * width)
+                            +   channel_idx * (height * width)
+                            +   ii * (width)
+                            +   jj;
+            
+            const float d = (ii < 0 || ii >= height || jj < 0 || jj >= width) ? 0 : in[idx];
+            if (pool_type == 0) {
+                result = (result > d ? result : d);
+            } else if (pool_type == 1) {
+                result += d;
+                avg_count++;
+            }
+        }
+    }
+    if (pool_type == 1) {
+        result /= (avg_count);
+    }
+    out[pos] = result;
+}
+
+template __global__ void pooling_v2<0, 3, 1, 2, 1, 64, 112, 112>(float * in, float * out);
+template __global__ void pooling_v2<1, 7, 0, 1, 1, 512, 7, 7>(float * in, float * out);
+#include <cuda_runtime.h>
+
+__global__ void relu(float * in, float * out, const int n)
+{
+    // x = max(0, x)
+    int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos < n) {
+        // out[pos] = max(0.0f, in[pos]);
+        out[pos] = (in[pos] < 0) ? 0 : (in[pos]);
+    }
+}
+#include <cuda_runtime.h>
+
+__global__ void softmax_v4(float * in, float * out) {
+  const int idx = threadIdx.x;
+  float block_sum = 0.0f;
+  block_sum += __expf(in[idx]);
+  const int WarpSize = 32;
+  int lane = threadIdx.x % WarpSize;
+
+  __shared__ volatile float shared[1024];
+
+  shared[threadIdx.x] = block_sum;
+  __syncthreads();
+
+  if(threadIdx.x == 0) {
+    for(int i = 1000; i < 1024; i++) {
+      shared[i] = 0.0f;
+    }
+  }
+  __syncthreads();
+
+  for(unsigned int s = WarpSize / 2; s > 0; s >>= 1) {
+    if(lane < s) {
+      shared[threadIdx.x] = shared[threadIdx.x] + shared[threadIdx.x + s];
+    }
+    __syncthreads();
+  }
+  
+
+  if(lane == 0)
+    block_sum = shared[threadIdx.x];
+  __syncthreads();
+
+  __shared__ float shared_sum;
+  shared_sum = 0;
+  __syncthreads();
+  
+  if (threadIdx.x % WarpSize == 0) {
+      atomicAdd(&shared_sum, block_sum);
+  }
+  __syncthreads();
+  out[idx] = __expf(in[idx]) / shared_sum;
+}
+__global__ void split(float * in, float * out1, float * out2, int n)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        out1[idx] = in[idx];
+        out2[idx] = in[idx];
+    }
+}
+__global__ void transposeNaive(float *A, float *B, int M, int N, int offset)
+{
+  int idx = blockIdx.x * blockDim.x + threadIdx.x + offset;
+  int x = idx / M;
+  int y = idx % M;
+  
+  if (y < M && x < N) {
+    B[x * M + y] = A[y * N + x];
+  }
+}

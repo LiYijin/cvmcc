@@ -1,0 +1,1 @@
+make -C ./gen_results && ./gen_results/bin/_test_kernels  

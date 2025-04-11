@@ -1,0 +1,47 @@
+#include <bang.h>
+
+#define BLOCK 32
+
+__mlu_global__ void transposeNaive(float *A, float *B, int M, int N, int offset)
+{
+    int start = taskId * BLOCK + offset;
+    for (int i = 0; i < BLOCK; i++)
+    {
+        int idx = start + i;
+        int x = idx / M;
+        int y = idx % M;
+
+        if (y < M && x < N)
+        {
+            B[x * M + y] = A[y * N + x];
+        }
+    }
+}
+
+// template <int H, int W>
+// __mlu_global__ void TransposeKernel(float *inp, float *out)
+// {
+//     for (int i = 0; i < H; i++) {
+//         __memcpy(out + taskId * H + i, inp + taskId + i * W, 1 * sizeof(float), GDRAM2GDRAM);
+//     }
+// }
+
+// template __mlu_global__ void TransposeKernel<64, 64>(float *inp, float *out);
+// template __mlu_global__ void TransposeKernel<1, 512>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<784, 128>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<12544, 64>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<128, 576>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<128, 64>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<64, 147>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<196, 256>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<64, 576>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<49, 512>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<256, 2304>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<1000, 1>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<3136, 64>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<128, 1152>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<256, 1152>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<256, 128>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<512, 2304>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<512, 4608>(float* inp, float *out);
+// template __mlu_global__ void TransposeKernel<512, 256>(float* inp, float *out);

@@ -1,0 +1,65 @@
+#include <bang.h>
+#include "common.h"
+
+#define BLOCK_NUM 64
+
+#define NEXT_POW2(x) ( \
+    (x & (x - 1)) == 0 ? (x) : (1 << (32 - __builtin_clz(x))))
+
+template <int M, int N, int K>
+__mlu_global__ void GEMMKernel(float *out, float *inp1, float *inp2)
+{
+    // inp1: M * K
+    // inp2: K * N
+    constexpr int PADDED_K = NEXT_POW2(K);
+    constexpr int REAL_BLK_SIZE = (N / BLOCK_NUM >= 1) ? (N / BLOCK_NUM) : N;
+    constexpr int REAL_BLK_NUM = (N / BLOCK_NUM >= 1) ? BLOCK_NUM : 1;
+    
+    __nram__ float inp1_nram[PADDED_K];
+    __nram__ float inp2_nram[PADDED_K * REAL_BLK_SIZE];
+    __nram__ float inp2_trans_nram[PADDED_K * REAL_BLK_SIZE];
+
+    __memcpy(inp1_nram, inp1 + taskId * K, K * sizeof(float), GDRAM2NRAM);
+    for (int i = K; i < PADDED_K; i++)
+    {
+        inp1_nram[i] = 0.0f;
+        __bang_write_zero(inp2_nram + i * REAL_BLK_SIZE, REAL_BLK_SIZE);
+    }
+
+    out += taskId * N;
+
+    for (int blk_idx = 0; blk_idx < REAL_BLK_NUM; blk_idx++)
+    {
+        float *inp2_ptr = inp2 + blk_idx * REAL_BLK_SIZE;
+        float *out_ptr = out + blk_idx * REAL_BLK_SIZE;
+
+        for (int i = 0; i < K; i++)
+        {
+            __memcpy(inp2_nram + i * REAL_BLK_SIZE, inp2_ptr + i * N, REAL_BLK_SIZE * sizeof(float), GDRAM2NRAM);
+        }
+
+        __bang_transpose(inp2_trans_nram, inp2_nram, PADDED_K, REAL_BLK_SIZE);
+        __bang_cycle_mul(inp2_trans_nram, inp2_trans_nram, inp1_nram, REAL_BLK_SIZE * PADDED_K, PADDED_K);
+        __bang_transpose(inp2_nram, inp2_trans_nram, REAL_BLK_SIZE, PADDED_K);
+
+        for (int j = PADDED_K * REAL_BLK_SIZE / 2; j >= REAL_BLK_SIZE; j >>= 1)
+        {
+            __bang_add(inp2_nram, inp2_nram, inp2_nram + j, j);
+        }
+
+        __memcpy(out_ptr, inp2_nram, REAL_BLK_SIZE * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+template __mlu_global__ void GEMMKernel<112 * 112, 64, 7 * 7 * 3>(float *out, float *inp1, float *inp2);
+template __mlu_global__ void GEMMKernel<1000, 1, 512>(float *out, float *inp1, float *inp2);
+template __mlu_global__ void GEMMKernel<56 * 56, 64, 3 * 3 * 64>(float *out, float *inp1, float *inp2);
+template __mlu_global__ void GEMMKernel<28 * 28, 128, 3 * 3 * 64>(float *out, float *inp1, float *inp2);
+template __mlu_global__ void GEMMKernel<28 * 28, 128, 1 * 1 * 64>(float *out, float *inp1, float *inp2);
+template __mlu_global__ void GEMMKernel<28 * 28, 128, 3 * 3 * 128>(float *out, float *inp1, float *inp2);
+template __mlu_global__ void GEMMKernel<14 * 14, 256, 3 * 3 * 128>(float *out, float *inp1, float *inp2);
+template __mlu_global__ void GEMMKernel<14 * 14, 256, 3 * 3 * 256>(float *out, float *inp1, float *inp2);
+template __mlu_global__ void GEMMKernel<14 * 14, 256, 1 * 1 * 128>(float *out, float *inp1, float *inp2);
+template __mlu_global__ void GEMMKernel<7 * 7, 512, 3 * 3 * 256>(float *out, float *inp1, float *inp2);
+template __mlu_global__ void GEMMKernel<7 * 7, 512, 3 * 3 * 512>(float *out, float *inp1, float *inp2);
+template __mlu_global__ void GEMMKernel<7 * 7, 512, 1 * 1 * 256>(float *out, float *inp1, float *inp2);

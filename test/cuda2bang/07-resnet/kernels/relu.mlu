@@ -1,0 +1,38 @@
+#include <bang.h>
+#include "common.h"
+
+__mlu_global__ void relu(float *inp, float *out, const int block_size)
+{
+    __nram__ uint8_t nram_buffer[MAX_NRAM_SIZE];
+    int op_number = 2;
+
+    int align_num = NFU_ALIGN_SIZE / sizeof(float);
+    int data_nram_num = MAX_NRAM_SIZE / sizeof(float) / op_number / align_num * align_num;
+    float *inp_nram = (float *)nram_buffer;
+    float *zero_nram = inp_nram + data_nram_num;
+    int loop_num = block_size / data_nram_num;
+    int rem_nram_num = block_size % data_nram_num;
+
+    inp += taskId * block_size;
+    out += taskId * block_size;
+
+    __bang_write_zero(zero_nram, data_nram_num);
+
+    for (int i = 0; i < loop_num; i++)
+    {
+        __memcpy(inp_nram, inp + i * data_nram_num,
+                 data_nram_num * sizeof(float), GDRAM2NRAM);
+        __bang_maximum(inp_nram, inp_nram, zero_nram, data_nram_num);
+        __memcpy(out + i * data_nram_num, inp_nram,
+                 data_nram_num * sizeof(float), NRAM2GDRAM);
+    }
+
+    if (rem_nram_num != 0)
+    {
+        __memcpy(inp_nram, inp + loop_num * data_nram_num,
+                 rem_nram_num * sizeof(float), GDRAM2NRAM);
+        __bang_maximum(inp_nram, inp_nram, zero_nram, rem_nram_num);
+        __memcpy(out + loop_num * data_nram_num, inp_nram,
+                 rem_nram_num * sizeof(float), NRAM2GDRAM);
+    }
+}

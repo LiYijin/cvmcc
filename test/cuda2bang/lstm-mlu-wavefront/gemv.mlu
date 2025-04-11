@@ -1,0 +1,59 @@
+#include <bang.h>
+using namespace lstm;
+
+__mlu_device__ static inline void __compute(float *d_input, float *d_input_state_h, float *d_temp, float *d_weights1, float *d_weights2)
+{
+  const int rows = 256;
+  const int cols = 256;
+  __wram__ float weight1_wram[rows * cols];
+  __wram__ float weight2_wram[rows * cols];
+  __nram__ float in_nram[cols];
+  __nram__ float in_state_h_nram[cols];
+  __nram__ float temp_nram[cols * 4];
+  __nram__ float temp1_nram[cols * 4];
+  __nram__ float temp2_nram[cols * 4];
+  __nram__ float tmpw1[rows * cols];
+  __nram__ float tmpw2[rows * cols];
+
+  __memcpy(in_nram, d_input, cols * sizeof(float), GDRAM2NRAM);
+  __memcpy(in_state_h_nram, d_input_state_h, cols * sizeof(float), GDRAM2NRAM);
+
+  __bang_write_zero(temp_nram, cols * 4);
+  __bang_write_zero(temp1_nram, cols * 4);
+  __bang_write_zero(temp2_nram, cols * 4);
+
+  for (int i = 0; i < kLstmGateNumber; i++)
+  {
+    __memcpy(tmpw1, d_weights1 + i * 256 * 256, rows * cols * sizeof(float), GDRAM2NRAM);
+    __bang_transpose(tmpw2, tmpw1, rows, cols);
+    __bang_reshape_filter(tmpw1, tmpw2, rows, 1, 1, cols);
+    __memcpy(weight1_wram, tmpw1, rows * cols * sizeof(float), NRAM2WRAM);
+
+    __memcpy(tmpw1, d_weights2 + i * 256 * 256, rows * cols * sizeof(float), GDRAM2NRAM);
+    __bang_transpose(tmpw2, tmpw1, rows, cols);
+    __bang_reshape_filter(tmpw1, tmpw2, rows, 1, 1, cols);
+    __memcpy(weight2_wram, tmpw1, rows * cols * sizeof(float), NRAM2WRAM);
+
+    __bang_mlp(temp1_nram + 256 * i, in_nram, weight1_wram, rows, cols);
+    __bang_mlp(temp2_nram + 256 * i, in_state_h_nram, weight2_wram, rows, cols);
+    __bang_add(temp_nram + 256 * i, temp1_nram + 256 * i, temp_nram + 256 * i, cols);
+    __bang_add(temp_nram + 256 * i, temp2_nram + 256 * i, temp_nram + 256 * i, cols);
+  }
+
+  __memcpy(d_temp, temp_nram, 4 * cols * sizeof(float), NRAM2GDRAM);
+
+  return;
+}
+
+__mlu_global__ void gemv(ModelParams *d_model_params, CellParams *d_cell_params,
+                         int step_idx, int cell_idx)
+{
+  cell_idx += taskId;
+  step_idx -= taskId;
+  CellState *d_input = &((CellParams *)d_cell_params)->cell_state_h[cell_idx - 1][step_idx];
+  CellState *d_input_state_h =
+      &((CellParams *)d_cell_params)->cell_state_h[cell_idx][step_idx - 1];
+  CellTemp *d_temp = &((CellParams *)d_cell_params)->cell_temp[cell_idx - 1];
+  CellModel *d_model = &((ModelParams *)d_model_params)->cell_model[cell_idx - 1];
+  __compute(d_input->data, d_input_state_h->data, d_temp->data[0], &d_model->weights_w[0][0][0], &d_model->weights_u[0][0][0]);
+}

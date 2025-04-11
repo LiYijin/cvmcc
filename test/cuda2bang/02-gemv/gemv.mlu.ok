@@ -1,0 +1,63 @@
+#include <bang.h>
+// 不使用张量api： __bang_mlp
+__mlu_global__ void gemv(float* in, float* out, float* weight) {
+  const int rows = 256;
+  const int cols = 256;
+  __wram__ float weight_wram[rows * cols];
+  __nram__ float in_nram[cols];
+  __nram__ float out_nram[cols];
+  __nram__ float tmp1_nram[rows * cols];
+  __nram__ float tmp2_nram[rows * cols];
+
+  __memcpy(in_nram, in, cols * sizeof(float), GDRAM2NRAM);
+  __memcpy(tmp1_nram, weight, rows * cols * sizeof(float), GDRAM2NRAM);
+  __bang_transpose(tmp2_nram, tmp1_nram, rows, cols);
+  __bang_reshape_filter(tmp1_nram, tmp2_nram, rows, 1, 1, cols);
+  __memcpy(weight_wram, tmp1_nram, rows * cols *sizeof(float), NRAM2WRAM);
+  // mlu和matmul两个接口都可以
+  // __bang_matmul(out_nram, in_nram, weight_wram, 1, rows, cols);
+  __bang_mlp(out_nram, in_nram, weight_wram, rows, cols);
+
+  __memcpy(out, out_nram, rows * sizeof(float), NRAM2GDRAM);
+  
+  return;
+}
+
+// 仅使用向量api，不使用张量api，可达27us
+__mlu_global__ void gemv(float* in, float* out, float* weight) {
+  const int rows = 256;
+  const int cols = 256;
+ __nram__ float in_nram[rows];
+ __nram__ float weight_nram[rows * cols];
+ __nram__ float weight_nram_trans[cols * rows];
+ __memcpy(in_nram, in, rows * sizeof(float), GDRAM2NRAM);
+ __memcpy(weight_nram, weight, rows * cols * sizeof(float), GDRAM2NRAM);
+ __bang_transpose(weight_nram_trans, weight_nram, rows, cols);
+ __bang_cycle_mul(weight_nram_trans, weight_nram_trans, in_nram, cols * rows, rows);
+ __bang_transpose(weight_nram, weight_nram_trans, cols, rows);
+
+ for (int j = cols * rows / 2; j >= cols; j >>= 1) {
+  __bang_add(weight_nram, weight_nram, weight_nram + j, j);
+ }
+ __memcpy(out, weight_nram, cols * sizeof(float), NRAM2GDRAM);
+}
+
+// 仅使用向量api，不使用张量api
+__mlu_global__ void gemv(float* in, float* out, float* weight) {
+  const int cols = 256;
+  const int rows = 256;
+
+  __nram__ float in_nram[rows];
+  __nram__ float weight_nram[cols * rows];
+  __memcpy(in_nram, in, rows * sizeof(float), GDRAM2NRAM);
+  __memcpy(weight_nram, weight, rows * cols * sizeof(float), GDRAM2NRAM);
+  for (int i = 0; i < rows; i++) {
+    __bang_mul_scalar(weight_nram + i * cols, weight_nram + i * cols, in[i], cols);
+  }
+  for (int j = cols * rows / 2; j >= cols; j >>= 1) {
+    __bang_add(weight_nram, weight_nram, weight_nram + j, j);
+  }
+  __memcpy(out, weight_nram, cols * sizeof(float), NRAM2GDRAM);
+  
+  return;
+}

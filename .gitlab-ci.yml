@@ -1,0 +1,69 @@
+stages:
+  - build
+  - test
+
+variables:
+  GIT_SUBMODULE_STRATEGY: none
+
+default:
+  image:
+    name: cuda2bang:v2
+    pull_policy: never
+
+build:
+  stage: build
+  variables:
+    GIT_SUBMODULE_STRATEGY: recursive
+    CCACHE_BASEDIR: $CI_PROJECT_DIR
+    CCACHE_DIR: $CI_PROJECT_DIR/ccache
+  cache:
+    paths:
+      - ccache
+  before_script:
+    - ccache --zero-stats
+  script:
+    # build mlir
+    - mkdir mlir-build && cd mlir-build
+    - cmake -G Ninja -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS="mlir;clang" -DCMAKE_CXX_FLAGS="-ltinfo" ../llvm-project/llvm
+    - ninja
+    - cd ..
+    # build polygeist
+    - mkdir build && cd build
+    - cmake -G Ninja -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON -DMLIR_DIR=mlir-build/lib/cmake/mlir -DCLANG_DIR=mlir-build/lib/cmake/clang ..
+    - ninja
+  after_script:
+    - ccache --show-stats
+  artifacts:
+    paths:
+      - mlir-build
+      - build
+
+test-bert:
+  stage: test
+  dependencies:
+    - build
+  script:
+    - cd test/cuda2bang/06-bert
+    - bash test.sh
+
+test-resnet:
+  stage: test
+  dependencies:
+    - build
+  before_script:
+      - apt-get update
+      - apt-get install -yq libgtest-dev
+  script:
+    - cd test/cuda2bang/07-resnet/tests/test_bang_gen
+    - bash gen_bang_code.sh
+    - bash test_bang_code.sh
+    - bash test_resnet.sh
+
+test-lstm:
+  stage: test
+  dependencies:
+    - build
+  script:
+    - cd test/cuda2bang/08-lstm
+    - make
+    - make run

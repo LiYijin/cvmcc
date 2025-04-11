@@ -1,0 +1,17 @@
+#include <bang.h>
+__mlu_global__ void transpose(float* v1, float* v2) {
+  size_t c0_3 = 0;
+  size_t c1_4 = 1;
+  size_t c128_5 = 128;
+  for (size_t v6 = c0_3; v6 < c128_5; v6 += c1_4) {
+    size_t v7 = (v6) * (c128_5);
+    for (size_t v8 = c0_3; v8 < c128_5; v8 += c1_4) {
+      size_t v9 = (v8) * (c128_5);
+      size_t v10 = (v9) + (v6);
+      float v11 = v2[v10];
+      size_t v12 = (v8) + (v7);
+      v1[v12] = v11;
+    };
+  }
+  return;
+}

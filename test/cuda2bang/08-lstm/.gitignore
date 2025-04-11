@@ -1,0 +1,4 @@
+kernels/*.mlu
+kernels/*.log
+obj/
+bin/

@@ -1,0 +1,19 @@
+#include <bang.h>
+__mlu_global__ void vecmul(float* v1, float* v2, float* v3) {
+  size_t c0_4 = 0;
+  uint8_t* v5 = (uint8_t*)v2;
+  uint8_t* v6 = (uint8_t*)v3;
+  uint8_t* v7 = (uint8_t*)v1;
+  int64_t v8 = (int64_t)c0_4;
+  float* v9 = (float*) ((int8_t*)v5 + v8 * 4);
+  __nram__ float v10[512];
+  __memcpy(v10, v9, 2048, GDRAM2NRAM);
+  float* v11 = (float*) ((int8_t*)v6 + v8 * 4);
+  __nram__ float v12[512];
+  __memcpy(v12, v11, 2048, GDRAM2NRAM);
+  __nram__ float v13[512];
+  __bang_mul(v13, v10, v12, 512);
+  float* v14 = (float*) ((int8_t*)v7 + v8 * 4);
+  __memcpy(v14, v13, 2048, NRAM2GDRAM);
+  return;
+}
