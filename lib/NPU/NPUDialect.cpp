@@ -18,6 +18,8 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FormatVariadic.h"
 
+#include <cassert>
+
 using namespace mlir;
 using namespace mlir::npu;
 
@@ -58,19 +60,44 @@ static FailureOr<Value> scalarize(OpBuilder& builder, Value vector) {
 }
 
 template <typename VecF32Op>
-struct ScalarizeRhsPattern : public OpRewritePattern<VecF32Op> {
+struct ScalarizeBinaryPattern : public OpRewritePattern<VecF32Op> {
   using OpRewritePattern<VecF32Op>::OpRewritePattern;
 
   LogicalResult matchAndRewrite(VecF32Op op, PatternRewriter& rewriter) const override {
     Value lhs = op.getLhs();
     Value rhs = op.getRhs();
 
+    auto scalarLhs = scalarize(rewriter, lhs);
     auto scalarRhs = scalarize(rewriter, rhs);
+    if (succeeded(scalarLhs) && succeeded(scalarRhs)) {
+      Value res;
+      lhs = scalarLhs.value();
+      rhs = scalarRhs.value();
+
+      if (std::is_same<VecF32Op, npu::VAddF32Op>().value) {
+        res = rewriter.create<arith::AddFOp>(op.getLoc(), lhs, rhs);
+      } else if (std::is_same<VecF32Op, npu::VSubF32Op>().value) {
+        res = rewriter.create<arith::SubFOp>(op.getLoc(), lhs, rhs);
+      } else {
+        assert((std::is_same<VecF32Op, npu::VMulF32Op>().value == true));
+        res = rewriter.create<arith::MulFOp>(op.getLoc(), lhs, rhs);
+      }
+      rewriter.replaceOpWithNewOp<npu::MOVEVF32Op>(op, op.getType(), res, op.getNumElems());
+      return success();
+    }
+
     if (succeeded(scalarRhs)) {
       rewriter.replaceOpWithNewOp<VecF32Op>(op,
           lhs, scalarRhs.value(), op.getNumElemsAttr());
       return success();
     }
+
+    if (succeeded(scalarLhs) && !std::is_same<VecF32Op, npu::VSubF32Op>().value) {
+      rewriter.replaceOpWithNewOp<VecF32Op>(op,
+          rhs, scalarLhs.value(), op.getNumElemsAttr());
+      return success();
+    }
+
     return failure();
   }
 };
@@ -170,6 +197,21 @@ private:
   }
 };
 
+// template <typename T, typename ST>
+// struct ScalarizeUnaryPattern : public OpRewritePattern<T> {
+//   using OpRewritePattern<T>::OpRewritePattern;
+
+//   LogicalResult
+//   matchAndRewrite(T op, PatternRewriter &rewriter) const override {
+//     auto scalarized = scalarize(op->getOperand(0));
+//     if (succeeded(scalarized)) {
+//       auto input = rewriter.create<ST>(op.getLoc(), scalarized.value());
+//       rewriter.replaceOpWithNewOp<npu::MOVEVF32Op>(op, op.getType(), input, op.getNumElems());
+//       return success();
+//     }
+//     return failure();
+//   }
+// };
 }
 
 //===----------------------------------------------------------------------===//
@@ -184,7 +226,7 @@ void VAddF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
 
 void VAddF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
                                             MLIRContext *context) {
-  results.add<ScalarizeRhsPattern<VAddF32Op>,
+  results.add<ScalarizeBinaryPattern<VAddF32Op>,
               VectorOpFusionPattern<VAddF32Op>>(context);
 }
 
@@ -199,7 +241,7 @@ void VSubF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
 
 void VSubF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
                                             MLIRContext *context) {
-  results.add<ScalarizeRhsPattern<VSubF32Op>,
+  results.add<ScalarizeBinaryPattern<VSubF32Op>,
               VectorOpFusionPattern<VSubF32Op>>(context);
 }
 
@@ -215,7 +257,7 @@ void VMulF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
 
 void VMulF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
                                             MLIRContext *context) {
-  results.add<ScalarizeRhsPattern<VMulF32Op>,
+  results.add<ScalarizeBinaryPattern<VMulF32Op>,
               VectorOpFusionPattern<VMulF32Op>>(context);
 }
 
@@ -283,6 +325,16 @@ LogicalResult VRecipF32Op::canonicalize(VRecipF32Op recipOp, PatternRewriter &re
                                                recipOp.getNumElemsAttr());
     return success();
   }
+
+  auto scalarized = scalarize(rewriter, operand);
+  if (succeeded(scalarized)) {
+    auto loc = recipOp.getLoc();
+    auto cst = rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(1.0f));
+    auto res = rewriter.create<arith::DivFOp>(loc, cst, scalarized.value());
+    rewriter.replaceOpWithNewOp<npu::MOVEVF32Op>(recipOp, recipOp.getType(), res, recipOp.getNumElems());
+    return success();
+  }
+
   return failure();
 }
 
@@ -382,16 +434,14 @@ void VFusionF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
 //===----------------------------------------------------------------------===//
 
 LogicalResult MovUBToUBReadOp::canonicalize(MovUBToUBReadOp op, PatternRewriter &rewriter) {
-  // NOTE: The result of `MovUBToUBReadOp` is readonly, so we can replace it with
-  // the source because both of them will be mapped as nram buffers.
-  // However, since the result is vector typed, which has value semantic, on the contray,
-  // the source has a pointer type, which is buffer semantic. So we must provide an operation
-  // to do this conversion, and we use `builtin.unrealized_conversion_cast` here for simpicitly,
-  // and this cast op will be emitted as a C-styled casting expression by the CppTarget.
-  // BTW, it seems to be better to define a new dialect for lowering the MLU intrinsics,
-  // and the operations in that dialect will all be bufferizer semantics, and the buffers
-  // should be allocated statically. Meanwhile, the dupicated memory moving between nram
-  // could also be eliminated easily by using some alias analysis tools.
-  rewriter.replaceOpWithNewOp<UnrealizedConversionCastOp>(op, op.getType(), op.getSrcAddr());
-  return success();
+  // If the `mov_ub_to_ub_read` is following a `mov_ub_to_ub_write` directly and the addresses
+  // are equal to each other's, replace current op with the value to store of prev op.
+  if (auto writeOp = dyn_cast_or_null<MovUBToUBWriteOp>(op->getPrevNode())) {
+    if (writeOp.getDstAddr() == op.getSrcAddr()) {
+      rewriter.replaceOp(op, writeOp.getValueToStore());
+      return success();
+    }
+  }
+
+  return failure();
 }

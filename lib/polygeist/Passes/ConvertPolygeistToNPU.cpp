@@ -1381,8 +1381,11 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       target.addIllegalDialect<mlir::vector::VectorDialect>();
       target.addIllegalOp<mlir::gpu::BlockIdOp, mlir::gpu::ThreadIdOp>();
       target.addIllegalOp<mlir::memref::AllocaOp>();
-      target.addIllegalOp</*arith::IndexCastOp, */arith::ExtSIOp, arith::ExtUIOp,
-                          arith::TruncIOp>();
+      target.addIllegalOp<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>();
+      target.addDynamicallyLegalOp<arith::IndexCastOp>([](arith::IndexCastOp castOp) {
+        return (isa<IndexType>(castOp.getType()) || isa<IndexType>(castOp.getIn().getType()));
+      });
+
       target.addIllegalDialect<mlir::polygeist::PolygeistDialect>();
 
       // FIXME(wcao): It's better to put arith to emitc conversion to the last stage

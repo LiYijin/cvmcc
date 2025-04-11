@@ -7,6 +7,7 @@
 #include "NPU/NPUDialect.h"
 #include "NPU/Passes/Passes.h"
 
+#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/EmitC/IR/EmitC.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -18,6 +19,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/TypeID.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "mlir/Transforms/Passes.h"
 
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/CommandLine.h"
@@ -30,9 +32,9 @@ using namespace npu;
 
 namespace cl = llvm::cl;
 
-// The purpose of this file is using some pattern-driven algorithms after vectorization,
-// to raise a group basic opraitons into a group of more complicated and more effient
-// operations with same semantics.
+// The purpose of this file is using some pattern-driven algorithms after
+// vectorization, to raise a group basic opraitons into a group of more
+// complicated and more effient operations with same semantics.
 
 namespace {
 
@@ -157,7 +159,7 @@ struct NPUMlpPattern : public RewritePattern {
                                 PatternRewriter &rewriter) const final {
     auto forOp = dyn_cast<scf::ForOp>(op);
     auto loc = forOp.getLoc();
-    
+
     // Step 1: try to match the reduction loop.
     auto reduceInfo = matchSerialReductionLoop(forOp);
     if (failed(reduceInfo))
@@ -165,7 +167,7 @@ struct NPUMlpPattern : public RewritePattern {
 
     // Step 2: try to match the reduction FMA operation.
     auto fmaOp = cast<npu::VFusionF32Op>((*reduceInfo).op);
-    
+
     auto lhs = fmaOp.getSrc0();
     auto rhs = fmaOp.getSrc1();
 
@@ -173,10 +175,14 @@ struct NPUMlpPattern : public RewritePattern {
     auto rows = (*reduceInfo).iterNumber;
 
     // Step 3: the reduction op is `<src0> x <src1> + <src2>`
-    //  - `<src2>` is the loop iterator, its value is result of FMA in previous iteration
-    //  - `<src0>` is a row vector of the weight matrix, it was loaded from global memory
-    //  - `<src1>` is a vector with same size of `<src0>`, note each item in this vector
-    //     has the same value, which loaded from one slot of input vector on global memory.
+    //  - `<src2>` is the loop iterator, its value is result of FMA in previous
+    //  iteration
+    //  - `<src0>` is a row vector of the weight matrix, it was loaded from
+    //  global memory
+    //  - `<src1>` is a vector with same size of `<src0>`, note each item in
+    //  this vector
+    //     has the same value, which loaded from one slot of input vector on
+    //     global memory.
     auto pairV = matchVectorLoad(lhs);
     auto pairS = matchScalarLoad(rhs);
 
@@ -190,11 +196,13 @@ struct NPUMlpPattern : public RewritePattern {
     auto ptrType = LLVM::LLVMPointerType::get(rewriter.getContext());
     auto elemType = rhs.getType();
 
-    // Step 4: Got the base address pointers of both input matrix and input vector.
-    //  The pattern of loading pointer of input matrix is like `%BASE_MATRIX[%IV * STRIDE + %OFFSET0]`,
-    //  and the pattern for input vector is `%BASE_VECTOR[%IV + %OFFSET1]`, both `%OFFSET0` and `%OFFSET1`
-    //  might be absent, so we should match above patterns, and replace %IV with lowerBound of the forOp,
-    //  which might always be zero.
+    // Step 4: Got the base address pointers of both input matrix and input
+    // vector.
+    //  The pattern of loading pointer of input matrix is like `%BASE_MATRIX[%IV
+    //  * STRIDE + %OFFSET0]`, and the pattern for input vector is
+    //  `%BASE_VECTOR[%IV + %OFFSET1]`, both `%OFFSET0` and `%OFFSET1` might be
+    //  absent, so we should match above patterns, and replace %IV with
+    //  lowerBound of the forOp, which might always be zero.
     auto inductor = forOp.getInductionVar();
     if (!isa<LLVM::LLVMPointerType>(baseS.getType()))
       baseS = rewriter
@@ -202,7 +210,7 @@ struct NPUMlpPattern : public RewritePattern {
                                                       baseS)
                   .getResult(0);
     // Step 4.1: match the pointer to load input vector inside the loop.
-    
+
     // If the offset expression equals to %IV, the pattern will be matched.
     // Otherwise, continue to match the offset.
     if (offsetS != inductor) {
@@ -229,7 +237,7 @@ struct NPUMlpPattern : public RewritePattern {
                                          ValueRange{offsetS});
 
     // Step 4.2: match the pointer to load matrix inside the loop.
-    
+
     // Firstly, try to match and peel the offset expression.
     Value a, b;
     if (matchArithBinOp<arith::AddIOp>(offsetV, a, b)) {
@@ -246,7 +254,7 @@ struct NPUMlpPattern : public RewritePattern {
       offsetV = b;
     }
 
-    // Then, match the pattern of `%IV * STRIDE`. 
+    // Then, match the pattern of `%IV * STRIDE`.
     if (!matchArithBinOp<arith::MulIOp>(offsetV, a, b))
       return failure();
 
@@ -257,11 +265,13 @@ struct NPUMlpPattern : public RewritePattern {
     if (a != inductor || !matchPattern(b, m_ConstantInt(&stride)))
       return failure();
 
-    // The `STRIDE` must be equal to the vector size of the FMA op recognized previously.
+    // The `STRIDE` must be equal to the vector size of the FMA op recognized
+    // previously.
     if (stride.getSExtValue() != cols)
       return failure();
 
-    // Create a new base pointer to load the matrix, using the lowerBound to replace the inductor.
+    // Create a new base pointer to load the matrix, using the lowerBound to
+    // replace the inductor.
     offsetV = rewriter.create<arith::MulIOp>(loc, forOp.getLowerBound(), b);
     baseV = rewriter.create<LLVM::GEPOp>(loc, ptrType, elemType, baseV,
                                          ValueRange{offsetV});
@@ -523,8 +533,12 @@ struct NPUVReductionPattern : public RewritePattern {
         else if (isa<arith::MinimumFOp, arith::MinNumFOp>(defOp))
           kind = "min";
 
-        auto scalar = rewriter.create<npu::VReduceF32Op>(
-            loc, elemType, inputAddr, blockSize, kind);
+        auto input = rewriter.create<npu::MovUBToUBReadOp>(
+            loc, VectorType::get(ArrayRef<int64_t>{blockSize}, elemType),
+            inputAddr, blockSize);
+
+        auto scalar = rewriter.create<npu::VReduceF32Op>(loc, elemType, input,
+                                                         blockSize, kind);
 
         IRMapping mapper;
         mapper.map(i1, rewriter.create<arith::ConstantOp>(
@@ -541,6 +555,33 @@ struct NPUVReductionPattern : public RewritePattern {
   }
 };
 
+struct NPULoadEliminationPattern : public RewritePattern {
+  NPULoadEliminationPattern(MLIRContext *context)
+      : RewritePattern("memref.load", 1, context) {}
+
+  LogicalResult matchAndRewrite(Operation *op,
+                                PatternRewriter &rewriter) const final {
+    auto loadOp = dyn_cast<memref::LoadOp>(op);
+    if (!loadOp)
+      return failure();
+
+    if (auto storeOp =
+            dyn_cast_or_null<memref::StoreOp>(loadOp->getPrevNode())) {
+      auto memref = loadOp.getMemRef();
+      auto indices = loadOp.getIndices();
+
+      if (memref == storeOp.getMemRef() && indices == storeOp.getIndices()) {
+        // This load is immediately following a store with the same address, so
+        // we can replace this operation directly using the value to store.
+        rewriter.replaceOp(loadOp, storeOp.getValueToStore());
+        return success();
+      }
+    }
+
+    return failure();
+  }
+};
+
 class NPUOptimizationPass
     : public PassWrapper<NPUOptimizationPass, OperationPass<ModuleOp>> {
 public:
@@ -551,16 +592,94 @@ public:
 
   void runOnOperation() override {
     MLIRContext *context = &getContext();
-    RewritePatternSet patterns(context);
 
-    patterns.add<NPUMlpPattern>(context);
+    // Step 1: Raise special ops using a pattern-driven based method.
+    {
+      RewritePatternSet patterns(context);
 
-    if (enableReductionMatcher)
-      patterns.add<NPUVReductionPattern>(context);
+      patterns.add<NPUMlpPattern>(context);
 
-    if (failed(
-            applyPatternsAndFoldGreedily(getOperation(), std::move(patterns))))
-      signalPassFailure();
+      if (enableReductionMatcher)
+        patterns.add<NPUVReductionPattern>(context);
+
+      patterns.add<NPULoadEliminationPattern>(context);
+
+      if (failed(applyPatternsAndFoldGreedily(getOperation(),
+                                              std::move(patterns))))
+        signalPassFailure();
+    }
+
+    // Step 2: Do common optimizations, delete all unused operations as more as
+    // possible.
+    {
+      mlir::PassManager mypm(context);
+
+      mypm.addPass(mlir::createCanonicalizerPass());
+      mypm.addPass(mlir::createCSEPass());
+
+      if (mlir::failed(mypm.run(getOperation()))) {
+        signalPassFailure();
+      }
+    }
+
+    // Step 3: Collect all WRITE-ONLY local UB buffers, and eliminate all store
+    // ops related on those buffers.
+    {
+      getOperation()->walk([&](npu::AllocaOp allocaOp) {
+        SetVector<Operation *> forwardSlice;
+        bool isWriteOnly = true;
+
+        getForwardSlice(allocaOp.getOperation(), &forwardSlice);
+
+        for (auto op : forwardSlice) {
+          if (isa<memref::LoadOp>(op) || isa<LLVM::LoadOp>(op) ||
+              isa<npu::MovUBToUBReadOp>(op)) {
+            isWriteOnly = false;
+            break;
+          }
+        }
+
+        if (isWriteOnly) {
+          for (auto op : forwardSlice) {
+            if (isa<memref::StoreOp>(op) || isa<npu::MovUBToUBWriteOp>(op) ||
+                isa<LLVM::StoreOp>(op)) {
+              op->erase();
+            }
+          }
+        }
+      });
+    }
+
+    // Step 4: Eliminate moving between UB buffers.
+    {
+      SmallVector<Operation *> toRemove;
+      getOperation()->walk([&](npu::MovUBToUBReadOp op) {
+        // NOTE: The result of `MovUBToUBReadOp` is readonly, so we can replace
+        // it with the source because both of them will be mapped as nram
+        // buffers. However, since the result is vector typed, which has value
+        // semantic, on the contray, the source has a pointer type, which is
+        // buffer semantic. So we must provide an operation to do this
+        // conversion, and we use `builtin.unrealized_conversion_cast` here for
+        // simpicitly, and this cast op will be emitted as a C-styled casting
+        // expression by the CppTarget. BTW, it seems to be better to define a
+        // new dialect for lowering the MLU intrinsics, and the operations in
+        // that dialect will all be bufferizer semantics, and the buffers should
+        // be allocated statically. Meanwhile, the dupicated memory moving
+        // between nram could also be eliminated easily by using some alias
+        // analysis tools.
+        OpBuilder builder(op);
+        auto castOp = builder.create<UnrealizedConversionCastOp>(
+            op.getLoc(), op.getType(), op.getSrcAddr());
+        op->replaceAllUsesWith(castOp->getResults());
+        toRemove.push_back(op);
+      });
+
+      for (auto op : toRemove)
+        op->erase();
+    }
+
+    // Dump the final operation
+    getOperation()->dump();
   }
 };
 

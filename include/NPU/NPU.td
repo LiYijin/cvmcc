@@ -436,7 +436,8 @@ def VReduceF32Op : NPU_Op<"vreduce_f32", [Pure]> {
   let description = [{}];
 
   let arguments = (ins
-    LLVM_OpaquePointerInAddressSpace<6>:$input,
+    //LLVM_OpaquePointerInAddressSpace<6>:$input,
+    AnyVector:$input,
     I32Attr:$numElems,
     StrAttr:$kind);
   
