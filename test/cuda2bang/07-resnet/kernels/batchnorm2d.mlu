@@ -1,0 +1,55 @@
+#include <bang.h>
+#include "common.h"
+
+__mlu_global__ void batchnorm2d_v5(float *inp, float *out, float *weight, float *bias,
+                                      int batch_size, int channel_num, int image_size,
+                                      int offset)
+{
+    __nram__ uint8_t nram_buffer[MAX_NRAM_SIZE];
+    int op_number = 3;
+
+    int align_num = NFU_ALIGN_SIZE / sizeof(float);
+    int data_nram_num = MAX_NRAM_SIZE / sizeof(float) / op_number / align_num * align_num;
+    float *inp_nram = (float *)nram_buffer;
+    float *weight_nram = (float *)inp_nram + data_nram_num * 2;
+    float *bias_nram = (float *)weight_nram + 1;
+    int loop_num = image_size / data_nram_num;
+    int rem_nram_num = image_size % data_nram_num;
+
+    int idx_start = offset;
+    inp += idx_start;
+    out += idx_start;
+    int channel_idx = (idx_start / image_size) % channel_num;
+    weight += channel_idx;
+    bias += channel_idx;
+
+    __memcpy(weight_nram, weight,
+             1 * sizeof(float), GDRAM2NRAM);
+    __memcpy(bias_nram, bias,
+             1 * sizeof(float), GDRAM2NRAM);
+
+    // out[taskId] = inp[taskId] * weight[channel_idx] + bias[channel_idx];
+    for (int i = 0; i < loop_num; i++)
+    {
+        __memcpy(inp_nram, inp + i * data_nram_num,
+                 data_nram_num * sizeof(float), GDRAM2NRAM);
+
+        __bang_cycle_mul(inp_nram, inp_nram, weight_nram, data_nram_num, 1);
+        __bang_cycle_add(inp_nram, inp_nram, bias_nram, data_nram_num, 1);
+
+        __memcpy(out + i * data_nram_num, inp_nram,
+                 data_nram_num * sizeof(float), NRAM2GDRAM);
+    }
+
+    if (rem_nram_num != 0)
+    {
+        __memcpy(inp_nram, inp + loop_num * data_nram_num,
+                 rem_nram_num * sizeof(float), GDRAM2NRAM);
+
+        __bang_cycle_mul(inp_nram, inp_nram, weight_nram, rem_nram_num, 1);
+        __bang_cycle_add(inp_nram, inp_nram, bias_nram, rem_nram_num, 1);
+
+        __memcpy(out + loop_num * data_nram_num, inp_nram,
+            rem_nram_num * sizeof(float), NRAM2GDRAM);
+    }
+}

@@ -128,6 +128,18 @@ def GetGPUModulesPass : Pass<"get-gpu-modules", "mlir::ModuleOp"> {
   let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "gpu::GPUDialect"];
 }
 
+def WrapAndReplaceBarrierPass : Pass<"wrap-and-delete-barrier", "mlir::ModuleOp"> {
+  let summary = "Wrap and delete barrier";
+  let constructor = "mlir::polygeist::createWrapAndReplaceBarrierPass()";
+  let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "gpu::GPUDialect"];
+}
+
+def CreateGPUModulePass : Pass<"create-gpu-module-and-gpu-func", "mlir::ModuleOp"> {
+  let summary = "Create gpu module and gpu func";
+  let constructor = "mlir::polygeist::createCreateGPUModulePass()";
+  let dependentDialects = ["func::FuncDialect", "LLVM::LLVMDialect", "gpu::GPUDialect"];
+}
+
 def InnerSerialization : Pass<"inner-serialize"> {
   let summary = "remove scf.barrier";
   let constructor = "mlir::polygeist::createInnerSerializationPass()";
@@ -155,6 +167,11 @@ def ConvertPolygeistToNPU : Pass<"convert-polygeist-to-npu", "mlir::ModuleOp"> {
     "npu::NPUDialect",
     "gpu::GPUDialect",
     "cf::ControlFlowDialect"
+  ];
+  let options = [
+    Option<"vectorizeSize", "vectorize-size", "unsigned",
+           /*vectorize size default=*/"1",
+           "The vectorize size, should be 1(scalar mode) or multiples of 8">
   ];
 }
 

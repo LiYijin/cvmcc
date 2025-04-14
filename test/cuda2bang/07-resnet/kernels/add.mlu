@@ -1,0 +1,77 @@
+#include <bang.h>
+#include "common.h"
+
+__mlu_global__ void add(float *a, float *b, float *output, int block_size)
+{
+    __nram__ uint8_t nram_buffer[MAX_NRAM_SIZE];
+    int op_number = 2;
+
+    int align_num = NFU_ALIGN_SIZE / sizeof(float);
+    int data_nram_num = MAX_NRAM_SIZE / sizeof(float) / op_number / align_num * align_num;
+    float *a_nram = (float *)nram_buffer;
+    float *b_nram = (float *)a_nram + data_nram_num;
+    int loop_num = block_size / data_nram_num;
+    int rem_nram_num = block_size % data_nram_num;
+
+    a += taskId * block_size;
+    b += taskId * block_size;
+    output += taskId * block_size;
+
+    for (int i = 0; i < loop_num; i++)
+    {
+        __memcpy(a_nram, a + i * data_nram_num,
+                 data_nram_num * sizeof(float), GDRAM2NRAM);
+        __memcpy(b_nram, b + i * data_nram_num,
+                 data_nram_num * sizeof(float), GDRAM2NRAM);
+        __bang_add(a_nram, a_nram, b_nram, data_nram_num);
+        __memcpy(output + i * data_nram_num, a_nram,
+                 data_nram_num * sizeof(float), NRAM2GDRAM);
+    }
+
+    if (rem_nram_num != 0)
+    {
+        __memcpy(a_nram, a + loop_num * data_nram_num,
+                 rem_nram_num * sizeof(float), GDRAM2NRAM);
+        __memcpy(b_nram, b + loop_num * data_nram_num,
+                 rem_nram_num * sizeof(float), GDRAM2NRAM);
+        __bang_add(a_nram, a_nram, b_nram, rem_nram_num);
+        __memcpy(output + loop_num * data_nram_num, a_nram,
+                 rem_nram_num * sizeof(float), NRAM2GDRAM);
+    }
+}
+
+// Multi Core Parallel Template: For all the "Output[tid] = op(Input[tid])" op
+// // block_size = Elememt_Number of input tensor
+// // input and output should be in the same shape
+// -------------------------------------------------
+// __nram__ uint8_t nram_buffer[MAX_NRAM_SIZE];
+// int op_number = 2;
+
+// int align_num = NFU_ALIGN_SIZE / sizeof(float);
+// int data_nram_num = MAX_NRAM_SIZE / sizeof(float) / op_number / align_num * align_num;
+// float *input_nram = (float *)nram_buffer;
+// float *result_nram = (float *)input_nram + data_nram_num;
+// int loop_num = block_size / data_nram_num;
+// int rem_nram_num = block_size % data_nram_num;
+
+// input += taskId * block_size;
+// output += taskId * block_size;
+
+// for (int i = 0; i < loop_num; i++)
+// {
+//     __memcpy(input_nram, input + i * data_nram_num,
+//              data_nram_num * sizeof(float), GDRAM2NRAM);
+//     ...(do something)
+//         __memcpy(output + i * data_nram_num, result_nram,
+//                  data_nram_num * sizeof(float), NRAM2GDRAM);
+// }
+
+// if (rem_nram_num != 0)
+// {
+//     int rem_nram_num = (rem_nram_num + align_num - 1) / align_num * align_num;  // Rest data num
+//     __memcpy(input_nram, input + loop_num * data_nram_num,
+//              rem_nram_num * sizeof(float), GDRAM2NRAM);
+//     ...(do something)
+//         __memcpy(output + loop_num * data_nram_num, result_nram,
+//                  rem_nram_num * sizeof(float), NRAM2GDRAM);
+// }

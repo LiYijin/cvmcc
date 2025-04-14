@@ -1826,13 +1826,59 @@ MLIRScanner::EmitBuiltinOps(clang::CallExpr *expr) {
       }
       if (sr->getDecl()->getIdentifier() &&
           (sr->getDecl()->getName() == "expf" ||
-           sr->getDecl()->getName() == "exp")) {
+           sr->getDecl()->getName() == "exp" || 
+           sr->getDecl()->getName() == "__expf")) {
         std::vector<mlir::Value> args;
         for (auto a : expr->arguments()) {
           args.push_back(Visit(a).getValue(loc, builder));
         }
         return make_pair(
             ValueCategory(builder.create<mlir::math::ExpOp>(loc, args[0]),
+                          /*isReference*/ false),
+            true);
+      }
+      // add tanh
+      if (sr->getDecl()->getIdentifier() && (sr->getDecl()->getName() == "tanh" || sr->getDecl()->getName() == "tanhf")){
+        std::vector<mlir::Value> args;
+        for (auto a : expr->arguments()) {
+          args.push_back(Visit(a).getValue(loc, builder));
+        }
+        return make_pair(
+            ValueCategory(builder.create<mlir::math::TanhOp>(loc, args[0]),
+                          /*isReference*/ false),
+            true);
+      }
+      // add max
+      if (sr->getDecl()->getIdentifier() && (sr->getDecl()->getName() == "max" || (sr->getDecl()->getName() == "fmaxf"))) {
+        std::vector<mlir::Value> args;
+        for (auto a : expr->arguments()) {
+          args.push_back(Visit(a).getValue(loc, builder));
+        }
+        return make_pair(ValueCategory(builder.create<mlir::arith::MaxNumFOp>(
+                                           loc, args[0], args[1]),
+                                       /*isReference*/ false),
+                         true);
+      }
+      // add rsqrtf
+      if (sr->getDecl()->getIdentifier() && sr->getDecl()->getName() == "rsqrtf") {
+        std::vector<mlir::Value> args;
+        for (auto a : expr->arguments()) {
+          args.push_back(Visit(a).getValue(loc, builder));
+        }
+        return make_pair(
+            ValueCategory(builder.create<mlir::math::RsqrtOp>(loc, args[0]),
+                          /*isReference*/ false),
+            true);
+      }
+      // add sqrtf
+      if (sr->getDecl()->getIdentifier() &&
+          (sr->getDecl()->getName() == "sqrtf" || sr->getDecl()->getName() == "sqrt")) {
+        std::vector<mlir::Value> args;
+        for (auto a : expr->arguments()) {
+          args.push_back(Visit(a).getValue(loc, builder));
+        }
+        return make_pair(
+            ValueCategory(builder.create<mlir::math::SqrtOp>(loc, args[0]),
                           /*isReference*/ false),
             true);
       }
@@ -3564,6 +3610,18 @@ ValueCategory MLIRScanner::VisitMemberExpr(MemberExpr *ME) {
     llvm::errs() << "base value: " << base.val << "\n";
   }
   assert(base.isReference);
+  
+  if (auto ED = dyn_cast<EnumConstantDecl>(ME->getMemberDecl())) {
+    auto ty = getMLIRType(ED->getType()).cast<mlir::IntegerType>();
+    return ValueCategory(
+        builder.create<ConstantIntOp>(loc, ED->getInitVal().getExtValue(), ty),
+        /*isReference*/ false);
+
+    if (!ED->getInitExpr())
+      ED->dump();
+    return Visit(ED->getInitExpr());
+  }
+
   const FieldDecl *field = cast<FieldDecl>(ME->getMemberDecl());
   return CommonFieldLookup(
       loc, OT, field, base.val,
@@ -5574,7 +5632,7 @@ mlir::Type MLIRASTConsumer::getMLIRType(clang::QualType qt, bool *implicitRef,
     allowMerge); return subT;
     }
     */
-    bool recursive = isRecursiveStruct(RT);
+    bool recursive = true; // isRecursiveStruct(RT);
     if (recursive)
       typeCache[RT] = LLVM::LLVMStructType::getIdentified(
           module->getContext(), ("polygeist@mlir@" + ST->getName()).str());

@@ -27,6 +27,8 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Demangle/Demangle.h"
+#include "llvm/IR/IntrinsicsHivm.h"
+#include "llvm/IR/IRBuilder.h"
 
 
 using namespace mlir;
@@ -34,9 +36,31 @@ using namespace npu;
 
 namespace TranslateNPUToLLVMSpace{
   void clearMLIRValueToLLVMValueMap();
+  void replacePHIPtr(llvm::Function *F);
+  extern unsigned nameSpaceBurstLen;
 
   struct TranslateNPUToLLVMPass : public TranslateNPUToLLVMBase<TranslateNPUToLLVMPass> {
-    TranslateNPUToLLVMPass(std::string npuIRDumpFile) {this->npuIRDumpFile = npuIRDumpFile;}
+    TranslateNPUToLLVMPass(std::string npuIRDumpFile, unsigned vectorizeSize) {
+      this->npuIRDumpFile = npuIRDumpFile;
+      this->vectorizeSize = vectorizeSize;
+      if(vectorizeSize == 1) {
+        // If vectorizeSize is 1, it means we use scalar unit to compute, but we
+        // still need vector unit to execute some compute which scalar unit do
+        // not support(such as expf), in such case, we load a scalar value from
+        // GM -> broadcast to a minimized veector(i.e. element number is 8) ->
+        // execute vector compute -> load scalar value from vector -> store
+        // scalar value to GM. So when vectorizeSize is 1, we set
+        // nameSpaceBurstLen = 1.
+        nameSpaceBurstLen = 1;
+      } else {
+        nameSpaceBurstLen = vectorizeSize / 8;
+        if(vectorizeSize % 8 != 0) {
+          ICT_ERROR("Error! TranslateNPUToLLVMPass::TranslateNPUToLLVMPass(): "
+                    "vectorizeSize should be multiple of 8, but got: " << vectorizeSize);
+          exit(-1);
+        }
+      }
+    }
     void runOnOperation() override;
     void processMetadatas(llvm::Function *F);
     void callOtherPasses(llvm::Function *F);
@@ -51,6 +75,7 @@ using namespace TranslateNPUToLLVMSpace;
 // Demangle function name.
 void TranslateNPUToLLVMPass::demangleName(const std::string &mangledName,
                               std::string &demangledName) {
+  ICT_DEBUG("TranslateNPUToLLVMPass::demangleName(): entering, mangledName: " << mangledName);
   size_t size = 1;
   char *buf = static_cast<char *>(std::malloc(size));
 
@@ -182,6 +207,14 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
   llvm::Function *F = llvmModule->getFunction(funcName);
   CHECK_NULLPTR(F);
 
+  replacePHIPtr(F);
+
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGpuModule(): after replacePHIPtr, "
+            "llvmModule: \n");
+  llvm::errs() << *llvmModule;
+  ICT_DEBUG("TranslateNPUToLLVMPass::processGpuModule(): after replacePHIPtr, "
+            "llvmModule: end\n");
+
   callOtherPasses(F);
   if(llvm::verifyFunction(*F, &llvm::errs())) {
     ICT_ERROR("Error! TranslateNPUToLLVMPass::runOnOperation(): verifyFunction failed\n");
@@ -195,12 +228,31 @@ void TranslateNPUToLLVMPass::processGpuModule(mlir::gpu::GPUModuleOp gpuModule, 
 
   // Demangle the function name
   std::string manglingName = F->getName().str();
-  manglingName = manglingName.substr(0, manglingName.size() -
+  bool hasKernelSuffix = false;
+  if(F->getName().ends_with("_kernel")) {
+    hasKernelSuffix = true;
+    manglingName = manglingName.substr(0, manglingName.size() -
                                             std::string("_kernel").size());
-  std::string demangledName;
-  demangleName(manglingName, demangledName);
-  demangledName += "_kernel";
-  F->setName(demangledName);
+  }
+
+  // std::string demangledName;
+  // demangleName(manglingName, demangledName);
+  // demangledName += "_kernel";
+  // F->setName(demangledName);
+
+  // Append blocksize to function name
+  char *blockSizeStr = std::getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE");
+  if (blockSizeStr == NULL) {
+    ICT_ERROR(
+        "TranslateNPUToLLVMPass::processGpuModel: Cannot get POLYGEIST_GPU_KERNEL_BLOCK_SIZE from environment variable.");
+    exit(-1);
+  }
+  unsigned blockSize = std::stoi(blockSizeStr);
+
+  manglingName += "_blocksize" + std::to_string(blockSize);
+  if (hasKernelSuffix)
+    manglingName += "_kernel";
+  F->setName(manglingName);
 
   // Print llvmModule to `npuIRDumpFile`
   // Note:: now only the last gpuModule will be printed to file, because it
@@ -229,6 +281,8 @@ void TranslateNPUToLLVMPass::runOnOperation() {
   }
 }
 
-std::unique_ptr<mlir::Pass> mlir::npu::createTranslateNPUToLLVMPass(std::string npuIRDumpFile) {
-  return std::make_unique<TranslateNPUToLLVMPass>(npuIRDumpFile);
+std::unique_ptr<mlir::Pass>
+mlir::npu::createTranslateNPUToLLVMPass(std::string npuIRDumpFile,
+                                        unsigned vectorizeSize) {
+  return std::make_unique<TranslateNPUToLLVMPass>(npuIRDumpFile, vectorizeSize);
 }

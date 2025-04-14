@@ -1,0 +1,19 @@
+#include "common.h"
+#include <bang.h>
+#define ELEM_NUM 64
+__mlu_global__ void kernel(float *out, const float *in1, const float *in2) {
+
+  int32_t n = 1024;
+  int32_t step = 64;
+  int32_t iters = 16;
+  float in1_nram[ELEM_NUM];
+  float in2_nram[ELEM_NUM];
+  float out_nram[ELEM_NUM];
+  for (int32_t i = 0; i < n; i += step) {
+    __memcpy(in1_nram, in1 + i * step, step * sizeof(float), GDRAM2NRAM);
+    __memcpy(in2_nram, in2 + i * step, step * sizeof(float), GDRAM2NRAM);
+    __bang_add(out_nram, in1_nram, in2_nram, step);
+    __memcpy(out + i * step, out_nram, step * sizeof(float), NRAM2GDRAM);
+  }
+  return;
+}

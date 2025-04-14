@@ -1,0 +1,37 @@
+#include <bang.h>
+#include "common.h"
+
+__mlu_global__ void Im2ColKernel(float *matAc, float *matA,
+                                 int n, int radiusF, int countF,
+                                 int L, int M, int H, int W, int K, int C, int S)
+{
+    for (int m = 0; m < L; m++)
+    {
+        for (int idx_m = 0; idx_m < M; idx_m++)
+        {
+            int r = taskId;
+
+            if (m < L)
+            {
+                int w = m * S + radiusF;
+                if (idx_m < M)
+                {
+                    int h = idx_m * S + radiusF;
+                    for (int q = 0, oq = -radiusF; oq <= radiusF; q++, oq++)
+                    {
+                        for (int p = 0, op = -radiusF; op <= radiusF; p++, op++)
+                        {
+                            if (r < C)
+                            {
+                                __memcpy(matAc + ((r * K * K + (p + K * q)) + countF * (idx_m + M * m)),
+                                         matA + (r * H * W + ((h + op) + W * (w + oq))),
+                                         1 * sizeof(float),
+                                         GDRAM2GDRAM);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

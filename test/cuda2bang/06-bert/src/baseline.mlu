@@ -1,0 +1,198 @@
+#include "bang_op.h"
+#include <bang.h>
+
+constexpr size_t NRAM_SIZE = __MLU_NRAM_SIZE__ * 1000;
+__nram__ uint8_t nram_buffer[NRAM_SIZE];
+
+// inout: [kSeqLength, kHiddenDim]
+// gamma: [kHiddenDim]
+// beta: [kHiddenDim]
+// taskDim: kSeqLength % taskDim == 0
+__mlu_global__ void layernorm(float *inout, float *gamma, float *beta) {
+  constexpr float eps = 1e-6f;
+  constexpr int rows = kSeqLength, cols = kHiddenDim;
+  const int tid = taskId, rows_per_task = rows / taskDim;
+  const float *src = (const float *)inout + tid * rows_per_task * cols;
+  float *dst = (float *)inout + tid * rows_per_task * cols;
+
+  float *src_nram = (float *)nram_buffer;              // [rows_per_task * cols]
+  float *gamma_nram = src_nram + rows_per_task * cols; // [cols]
+  float *beta_nram = gamma_nram + cols;                // [cols]
+  float *tmp_nram = beta_nram + cols;                  // [cols]
+  __memcpy(src_nram, src, rows_per_task * cols * sizeof(float), GDRAM2NRAM);
+  __memcpy(gamma_nram, gamma, cols * sizeof(float), GDRAM2NRAM);
+  __memcpy(beta_nram, beta, cols * sizeof(float), GDRAM2NRAM);
+  for (int i = 0; i < rows_per_task; ++i) {
+    // x = x - mean(x, axis=1)
+    float *src_row_nram = src_nram + i * cols;
+    const float row_mean = __cn_vector_reduce_mean_f32(cols, src_row_nram);
+    __bang_sub_scalar(src_row_nram, src_row_nram, row_mean, cols);
+    // x = x / sqrt(var(x, axis=1) + eps)
+    __bang_square(tmp_nram, src_row_nram, cols);
+    const float row_var = __cn_vector_reduce_mean_f32(cols, tmp_nram);
+    __bang_mul_scalar(src_row_nram, src_row_nram,
+                      __cn_scalar_rsqrt_f32(row_var + eps), cols);
+  }
+  // x = x * gamma + beta
+  __bang_fusion(FUSION_FMA, src_nram, src_nram, gamma_nram, beta_nram,
+                rows_per_task * cols, cols);
+  __memcpy(dst, src_nram, rows_per_task * cols * sizeof(float), NRAM2GDRAM);
+}
+
+// inout: [kSeqLength, kHiddenSize*kHiddenDim]
+// taskDim: kSeqLength*kHiddenSize*kHiddenDim % taskDim == 0
+__mlu_global__ void activate(float *inout) {
+  constexpr float coeff1 = 0.7978845608028654f, coeff2 = 0.044715f;
+  constexpr int len = kSeqLength * kHiddenSize * kHiddenDim;
+  const int tid = taskId, len_per_task = len / taskDim;
+  const float *src = (const float *)inout + tid * len_per_task;
+  float *dst = (float *)inout + tid * len_per_task;
+
+  float *src_nram = (float *)nram_buffer;    // [len_per_task]
+  float *dst_nram = src_nram + len_per_task; // [len_per_task]
+  __memcpy(src_nram, src, len_per_task * sizeof(float), GDRAM2NRAM);
+  // 0.044715 * x^3
+  __bang_square(dst_nram, src_nram, len_per_task);
+  __bang_mul(dst_nram, dst_nram, src_nram, len_per_task);
+  __bang_mul_scalar(dst_nram, dst_nram, coeff2, len_per_task);
+  // tanh(sqrt(2.0 / pi) * (x + 0.044715 * x^3))
+  __bang_add(dst_nram, dst_nram, src_nram, len_per_task);
+  __bang_mul_scalar(dst_nram, dst_nram, coeff1, len_per_task);
+  __bang_active_tanh(dst_nram, dst_nram, len_per_task);
+  // 0.5 * x * (1 + tanh(sqrt(2.0 / pi) * (x + 0.044715 * x^3))
+  __bang_add_scalar(dst_nram, dst_nram, 1.0f, len_per_task);
+  __bang_mul(dst_nram, dst_nram, src_nram, len_per_task);
+  __bang_mul_scalar(dst_nram, dst_nram, 0.5f, len_per_task);
+  __memcpy(dst, dst_nram, len_per_task * sizeof(float), NRAM2GDRAM);
+}
+
+// input: [kSeqLength, kHiddenDim]
+// bias: [kHiddenDim]
+// output: [kSeqLength, kHiddenDim]
+// taskDim: kSeqLength % taskDim == 0
+__mlu_global__ void add_bias(float *input, float *bias, float *output) {
+  constexpr int rows = kSeqLength, cols = kHiddenDim;
+  const int tid = taskId, rows_per_task = rows / taskDim;
+  const float *src = (const float *)input + tid * rows_per_task * cols;
+  float *dst = (float *)output + tid * rows_per_task * cols;
+
+  float *src_nram = (float *)nram_buffer;             // [rows_per_task * cols]
+  float *bias_nram = src_nram + rows_per_task * cols; // [cols]
+  __memcpy(src_nram, src, rows_per_task * cols * sizeof(float), GDRAM2NRAM);
+  __memcpy(bias_nram, bias, cols * sizeof(float), GDRAM2NRAM);
+  __bang_cycle_add(src_nram, src_nram, bias_nram, rows_per_task * cols, cols);
+  __memcpy(dst, src_nram, rows_per_task * cols * sizeof(float), NRAM2GDRAM);
+}
+
+// input: [kSeqLength, kHiddenSize*kHiddenDim]
+// bias: [kHiddenSize*kHiddenDim]
+// output: [kSeqLength, kHiddenSize*kHiddenDim]
+// taskDim: kSeqLength % taskDim == 0
+__mlu_global__ void add_bias_large(float *input, float *bias, float *output) {
+  constexpr int rows = kSeqLength, cols = kHiddenSize * kHiddenDim;
+  const int tid = taskId, rows_per_task = rows / taskDim;
+  const float *src = (const float *)input + tid * rows_per_task * cols;
+  float *dst = (float *)output + tid * rows_per_task * cols;
+
+  float *src_nram = (float *)nram_buffer;             // [rows_per_task * cols]
+  float *bias_nram = src_nram + rows_per_task * cols; // [cols]
+  __memcpy(src_nram, src, rows_per_task * cols * sizeof(float), GDRAM2NRAM);
+  __memcpy(bias_nram, bias, cols * sizeof(float), GDRAM2NRAM);
+  __bang_cycle_add(src_nram, src_nram, bias_nram, rows_per_task * cols, cols);
+  __memcpy(dst, src_nram, rows_per_task * cols * sizeof(float), NRAM2GDRAM);
+}
+
+// output: [kSeqLength, kHiddenDim]
+// input: [kSeqLength, kHiddenDim]
+// taskDim: kSeqLength*kHiddenDim % taskDim == 0
+__mlu_global__ void add_input(float *output, float *input) {
+  constexpr int len = kSeqLength * kHiddenDim;
+  const int tid = taskId, len_per_task = len / taskDim;
+  const float *src = (const float *)input + tid * len_per_task;
+  float *dst = (float *)output + tid * len_per_task;
+
+  float *src_nram = (float *)nram_buffer;    // [len_per_task]
+  float *dst_nram = src_nram + len_per_task; // [len_per_task]
+  __memcpy(src_nram, src, len_per_task * sizeof(float), GDRAM2NRAM);
+  __memcpy(dst_nram, dst, len_per_task * sizeof(float), GDRAM2NRAM);
+  __bang_add(dst_nram, src_nram, dst_nram, len_per_task);
+  __memcpy(dst, dst_nram, len_per_task * sizeof(float), NRAM2GDRAM);
+}
+
+// qk_buffer: [kHeadNum, kSeqLength, kSeqLength]
+// attr_mask: [kSeqLength, kSeqLength]
+// scalar: 1.0f / sqrt(kHeadSize)
+// taskDim: kSeqLength % taskDim == 0
+__mlu_global__ void softmax(float *qk_buffer, float *attr_mask, float scalar) {
+  constexpr float eps = 1e-6f, inf = 10000.0f;
+  constexpr int batch = kHeadNum, rows = kSeqLength, cols = kSeqLength;
+  const int tid = taskId, rows_per_task = rows / taskDim;
+  const float *src = qk_buffer + tid * rows_per_task * cols;
+  const float *mask = attr_mask + tid * rows_per_task * cols;
+  float *dst = qk_buffer + tid * rows_per_task * cols;
+
+  float *src_nram = (float *)nram_buffer; // [batch * rows_per_task * cols]
+  float *mask_nram =
+      src_nram + batch * rows_per_task * cols; // [rows_per_task * cols]
+  // 2d memcpy
+  __memcpy(src_nram, src, rows_per_task * cols * sizeof(float), GDRAM2NRAM,
+           /*dst_stride*/ rows_per_task * cols * sizeof(float),
+           /*src_stride*/ rows * cols * sizeof(float), batch - 1);
+  __memcpy(mask_nram, mask, rows_per_task * cols * sizeof(float), GDRAM2NRAM);
+  // mask = (1 - mask) * -inf = inf * (mask - 1)
+  __bang_fusion(FUSION_FSM, mask_nram, mask_nram, 1.0f, inf,
+                rows_per_task * cols);
+  // x = x * scalar + mask
+  __bang_fusion(FUSION_FMA, src_nram, src_nram, scalar, mask_nram,
+                batch * rows_per_task * cols, rows_per_task * cols);
+  // x = exp(x - max(x, axis=1))
+  for (int i = 0; i < batch * rows_per_task; ++i) {
+    float *src_row_nram = src_nram + i * cols;
+    const float row_max = __cn_vector_reduce_max_f32(cols, src_row_nram);
+    __bang_sub_scalar(src_row_nram, src_row_nram, row_max, cols);
+  }
+  __bang_active_exp(src_nram, src_nram, batch * rows_per_task * cols);
+
+  // x = x / (sum(x, axis=1) + eps)
+  for (int i = 0; i < batch * rows_per_task; ++i) {
+    float *src_row_nram = src_nram + i * cols;
+    const float row_sum = __cn_vector_reduce_sum_f32(cols, src_row_nram);
+    __bang_mul_scalar(src_row_nram, src_row_nram, 1.0f / (row_sum + eps), cols);
+  }
+  // 2d memcpy
+  __memcpy(dst, src_nram, rows_per_task * cols * sizeof(float), NRAM2GDRAM,
+           /*dst_stride*/ rows * cols * sizeof(float),
+           /*src_stride*/ rows_per_task * cols * sizeof(float), batch - 1);
+}
+
+// input: [kSeqLength, kHiddenDim]=[kSeqLength, kHeadNum, kHeadSize]
+// output: [kHeadNum, kSeqLength, kHeadSize]
+// taskDim: kSeqLength % taskDim == 0
+__mlu_global__ void reshape_384768_1238464(float *input, float *output) {
+  constexpr int depth = kSeqLength, rows = kHeadNum, cols = kHeadSize;
+  const int tid = taskId, depth_per_task = depth / taskDim;
+  const float *src = (const float *)input + tid * depth_per_task * rows * cols;
+  float *dst = (float *)output + tid * depth_per_task * cols;
+  // 3d memcpy
+  __memcpy(dst, src, cols * sizeof(float), GDRAM2GDRAM,
+           /*dst_stride0*/ depth * cols * sizeof(float), rows - 1,
+           /*dst_stride1*/ cols * sizeof(float), depth_per_task - 1,
+           /*src_stride0*/ cols * sizeof(float), rows - 1,
+           /*src_stride1*/ rows * cols * sizeof(float), depth_per_task - 1);
+}
+
+// input: [kHeadNum, kSeqLength, kHeadSize]
+// output: [kSeqLength, kHiddenDim]=[kSeqLength, kHeadNum, kHeadSize]
+// taskDim: kSeqLength % taskDim == 0
+__mlu_global__ void transpose(float *input, float *output) {
+  constexpr int depth = kSeqLength, rows = kHeadNum, cols = kHeadSize;
+  const int tid = taskId, depth_per_task = depth / taskDim;
+  const float *src = (const float *)input + tid * depth_per_task * cols;
+  float *dst = (float *)output + tid * depth_per_task * rows * cols;
+  // 3d memcpy
+  __memcpy(dst, src, cols * sizeof(float), GDRAM2GDRAM,
+           /*dst_stride0*/ cols * sizeof(float), rows - 1,
+           /*dst_stride1*/ rows * cols * sizeof(float), depth_per_task - 1,
+           /*src_stride0*/ depth * cols * sizeof(float), rows - 1,
+           /*src_stride1*/ cols * sizeof(float), depth_per_task - 1);
+}

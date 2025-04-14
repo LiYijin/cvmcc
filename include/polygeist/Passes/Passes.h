@@ -49,8 +49,11 @@ createConvertPolygeistToLLVMPass(const LowerToLLVMOptions &options,
                                  bool useCStyleMemRef, bool onlyGpuModules,
                                  std::string gpuTarget);
 std::unique_ptr<Pass> createConvertPolygeistToLLVMPass();
-std::unique_ptr<Pass> createConvertPolygeistToNPUPass();
+std::unique_ptr<Pass>
+createConvertPolygeistToNPUPass(unsigned vectorizeSize = 1);
 std::unique_ptr<Pass> createGetGPUModulesPass();
+std::unique_ptr<Pass> createWrapAndReplaceBarrierPass();
+std::unique_ptr<Pass> createCreateGPUModulePass();
 std::unique_ptr<Pass> createForBreakToWhilePass();
 std::unique_ptr<Pass>
 createConvertParallelToGPUPass1(std::string arch = "sm_60");

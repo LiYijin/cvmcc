@@ -1,0 +1,49 @@
+#include<bang.h>
+enum LSTMScaleParams {
+  kLstmGateNumber = 4,
+  kHiddenSize = 256,
+  kInputSize = 256,
+  kCellNumber = 10,
+  kLstmTimestep = 100,
+};
+
+enum LSTMKernelScaleParams {
+  kThreadsPerWarp = 32,
+  kWarpsPerBlock = 8,
+  kColumnsPerBlock = kThreadsPerWarp,
+  kGemvBlockNumber = kHiddenSize / kColumnsPerBlock,
+  kRowsPerWarp = kHiddenSize / kWarpsPerBlock,
+};
+
+__mlu_global__ void solve(float *d_output, float *d_state_c, float *d_gemvw_0, float *d_gemvw_1,
+      float *d_gemvw_2, float *d_gemvw_3, float *d_gemvu_0, float *d_gemvu_1,
+      float *d_gemvu_2, float *d_gemvu_3, float *d_bias_0, float *d_bias_1,
+      float *d_bias_2, float *d_bias_3 ) {
+    void *d_temp = d_gemvw_0;
+    __nram__ float input_gate_x_nram[256 * 4], d_temp_nram[256 * 8], bias_nram[256 * 4];
+    float *input_gate_y_nram = input_gate_x_nram + 256;
+    float *forget_gate_nram = input_gate_x_nram + 256 * 2;
+    float *output_gate_nram = input_gate_x_nram + 256 * 3;
+    __memcpy(d_temp_nram, d_temp, 256 * 8 * sizeof(float), GDRAM2NRAM);
+    __memcpy(bias_nram, d_bias_0, 256 * 4 * sizeof(float), GDRAM2NRAM);
+    __bang_add(d_temp_nram, d_temp_nram, d_temp_nram + 256 * 4, 256 * 4);
+    __bang_add(input_gate_x_nram, d_temp_nram, bias_nram, 256 * 4);
+    __bang_active_sigmoid(input_gate_x_nram, input_gate_x_nram, 256);
+    __bang_active_tanh(input_gate_y_nram, input_gate_y_nram, 256);
+    __bang_active_sigmoid(output_gate_nram, output_gate_nram, 256);
+    // forget_gate = sigmoid(forget_gate + 1.0f) * d_state_c->data[col_idx]
+    __nram__ float ones[256], d_state_c_nram[256], d_output_nram[256];
+    __bang_write_value(ones, 256, 1.0f);
+    __bang_add(forget_gate_nram, forget_gate_nram, ones, 256);
+    __bang_active_sigmoid(forget_gate_nram, forget_gate_nram, 256);
+    __memcpy(d_state_c_nram, d_state_c, 256 * sizeof(float), GDRAM2NRAM);
+    __bang_mul(forget_gate_nram, forget_gate_nram, d_state_c_nram, 256);
+    // input_gate_x * input_gate_y + forget_gate
+    __bang_mul(d_state_c_nram, input_gate_x_nram, input_gate_y_nram, 256);
+    __bang_add(d_state_c_nram, d_state_c_nram, forget_gate_nram, 256);
+    // tanh(d_state_c_nram) * output_gate
+    __bang_active_tanh(d_output_nram, d_state_c_nram, 256);
+    __bang_mul(d_output_nram, d_output_nram, output_gate_nram, 256);
+    __memcpy(d_state_c, d_state_c_nram, 256 * sizeof(float), NRAM2GDRAM); 
+    __memcpy(d_output, d_output_nram, 256 * sizeof(float), NRAM2GDRAM); 
+}

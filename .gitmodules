@@ -1,3 +1,4 @@
 [submodule "llvm-project"]
 	path = llvm-project
-	url = git@10.3.2.105:liuchuan/llvm.git
+	url = http://git.xcoresigma.com/liyijin/llvm-project.git
+    branch = wcao-gemv

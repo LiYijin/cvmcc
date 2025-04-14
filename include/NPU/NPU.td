@@ -7,6 +7,7 @@
 #ifndef NPU_DIALECT
 #define NPU_DIALECT
 
+include "mlir/IR/EnumAttr.td"
 include "mlir/IR/OpBase.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 include "mlir/Dialect/LLVMIR/LLVMOpBase.td"
@@ -28,12 +29,18 @@ def VAddF32Op : NPU_Op<"vadd", [Pure]> {
     The `vadd` operation adds two vectors element-wise.
   }];
 
-  let arguments = (ins AnyVector:$lhs, AnyVector:$rhs, I32Attr:$numElems);
+  let arguments = (ins
+      AnyVector:$lhs,
+      AnyTypeOf<[AnyVector, F32]>:$rhs,
+      I32Attr:$numElems);
+
   let results = (outs AnyVector:$res);
 
   let builders = [
     OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
   ];
+
+  let hasCanonicalizer = 1;
 }
 
 def VSubF32Op : NPU_Op<"vsub_f32", [Pure]> {
@@ -42,12 +49,18 @@ def VSubF32Op : NPU_Op<"vsub_f32", [Pure]> {
     The `vsub_f32` operation subs two vectors element-wise.
   }];
 
-  let arguments = (ins AnyVector:$lhs, AnyVector:$rhs, I32Attr:$numElems);
+  let arguments = (ins
+      AnyVector:$lhs,
+      AnyTypeOf<[AnyVector, F32]>:$rhs,
+      I32Attr:$numElems);
+
   let results = (outs AnyVector:$res);
 
   let builders = [
     OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
   ];
+
+  let hasCanonicalizer = 1;
 }
 
 def VMulF32Op : NPU_Op<"vmul_f32", [Pure]> {
@@ -56,12 +69,18 @@ def VMulF32Op : NPU_Op<"vmul_f32", [Pure]> {
     The `vmul_f32` operation muls two vectors element-wise.
   }];
 
-  let arguments = (ins AnyVector:$lhs, AnyVector:$rhs, I32Attr:$numElems);
+  let arguments = (ins
+      AnyVector:$lhs,
+      AnyTypeOf<[AnyVector, F32]>:$rhs,
+      I32Attr:$numElems);
+
   let results = (outs AnyVector:$res);
 
   let builders = [
     OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
   ];
+
+  let hasCanonicalizer = 1;
 }
 
 def VDivF32Op : NPU_Op<"vdiv_f32", [Pure]> {
@@ -76,6 +95,8 @@ def VDivF32Op : NPU_Op<"vdiv_f32", [Pure]> {
   let builders = [
     OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
   ];
+
+  let hasCanonicalizeMethod = 1;
 }
 
 def VExpF32Op : NPU_Op<"vexp_f32", [Pure]> {
@@ -92,6 +113,92 @@ def VExpF32Op : NPU_Op<"vexp_f32", [Pure]> {
   ];
 }
 
+def VRsqrtF32Op : NPU_Op<"vrsqrt_f32", [Pure]> {
+  let summary = "Vector float32 rsqrt operation";
+  let description = [{
+    The `vrsqrt_f32` operation compute rsqrt value of input vector element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$operand, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$operand, "IntegerAttr":$numElems)>
+  ];
+}
+
+def VSqrtF32Op : NPU_Op<"vsqrt_f32", [Pure]> {
+  let summary = "Vector float32 sqrt operation";
+  let description = [{
+    The `vsqrt_f32` operation compute sqrt value of input vector element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$operand, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$operand, "IntegerAttr":$numElems)>
+  ];
+}
+
+def SSQRTF32Op : NPU_Op<"ssqrt_f32", [Pure]> {
+  let summary = "Scalar float32 sqrt operation";
+  let description = [{
+    The `ssqrt_f32` operation compute sqrt value of input scalar.
+  }];
+
+  let arguments = (ins F32:$operand);
+  let results = (outs F32:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$operand)>
+  ];
+}
+
+def VMaxF32Op : NPU_Op<"vmax_f32", [Pure]> {
+  let summary = "Vector float32 max operation";
+  let description = [{
+    The `vmax_f32` operation compute max value of input vector element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$lhs, AnyVector:$rhs, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
+  ];
+}
+
+// // Note: Now VAddSF32Op and VMulSF32Op are not used in the codebase, 
+// // waiting for further optimization.
+// def VAddSF32Op : NPU_Op<"vadds_f32", [Pure]> {
+//   let summary = "Vector float32 add scalar operation";
+//   let description = [{
+//     The `vadds_f32` operation adds a scalar to a vector element-wise.
+//   }];
+
+//   let arguments = (ins AnyVector:$lhs, F32:$rhs, I32Attr:$numElems);
+//   let results = (outs AnyVector:$res);
+
+//   let builders = [
+//     OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
+//   ];
+// }
+
+// def VMulSF32Op : NPU_Op<"vmuls_f32", [Pure]> {
+//   let summary = "Vector float32 mul scalar operation";
+//   let description = [{
+//     The `vmuls_f32` operation muls a scalar to a vector element-wise.
+//   }];
+
+//   let arguments = (ins AnyVector:$lhs, F32:$rhs, I32Attr:$numElems);
+//   let results = (outs AnyVector:$res);
+
+//   let builders = [
+//     OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
+//   ];
+// }
+
 def VTanhF32Op : NPU_Op<"vtanh_f32", [Pure]> {
   let summary = "Vector float32 tanh operation";
   let description = [{
@@ -106,13 +213,84 @@ def VTanhF32Op : NPU_Op<"vtanh_f32", [Pure]> {
   ];
 }
 
+def VSigmoidF32Op : NPU_Op<"vsigmoid_f32", [Pure]> {
+  let summary = "Vector float32 sigmoid operation";
+  let description = [{
+    The `vsigmoid_f32` operation compute sigmoid value of input vector element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$operand, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$operand, "IntegerAttr":$numElems)>
+  ];
+}
+
+def VRecipF32Op : NPU_Op<"vrecip_f32", [Pure]> {
+  let summary = "Vector float32 recip operation";
+  let description = [{
+    The `vrecip_f32` operation compute reciprocal value of input vector element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$operand, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$operand, "IntegerAttr":$numElems)>
+  ];
+
+  let hasCanonicalizeMethod = 1;
+}
+
 def NPU_BlockIdOp : NPU_Op<"block_id", [Pure]> {
   let summary = "Get block id";
   let description = [{
     The `npu.block_id` operation returns the block id.
   }];
 
+  let arguments = (ins
+      DefaultValuedOptionalAttr<StrAttr, "\"X\"">:$dimension);
+
   let results = (outs I64:$res);
+}
+
+def NPU_BlockNumOp : NPU_Op<"block_num", [Pure]> {
+  let summary = "Get block num";
+  let description = [{
+    The `npu.block_num` operation returns the block num.
+  }];
+
+  let arguments = (ins
+      DefaultValuedOptionalAttr<StrAttr, "\"X\"">:$dimension);
+      
+  let results = (outs I64:$res);
+}
+
+def AtomicAddF32Op : NPU_Op<"atomic_add_f32", [MemoryEffects<[MemWrite, MemWrite]>]> {
+  let summary = "Atomic add f32 operation";
+  // NOTE: Is scalar atomic_add_f32 possible? Or only vector type?
+  let description = [{
+    The `atomic_add_f32` operation atomically adds a float32 vector to a 
+    float32 vector in memory.
+  }];
+  let arguments = (ins 
+    Arg<LLVM_AnyPointer, "the address to add to", [MemWrite]>:$dstAddr, 
+    AnyVector:$valueToAdd, 
+    I32Attr:$numElems
+  );
+}
+
+def LoadF32Op : NPU_Op<"load_f32", [MemoryEffects<[MemRead]>]> {
+  let summary = "Load float32 from vector(ub memory)";
+  let description = [{
+    The `load_f32` operation loads vector(ub memory)'s first scalar float32 value.
+  }];
+
+  let arguments = (ins AnyVector:$srcVector);
+  let results = (outs F32:$res);
+
+  let hasCanonicalizeMethod = 1;
 }
 
 def NPU_MOVEVF32Op : NPU_Op<"movev_f32", [Pure]> {
@@ -123,6 +301,48 @@ def NPU_MOVEVF32Op : NPU_Op<"movev_f32", [Pure]> {
 
   let arguments = (ins F32:$scalar, I32Attr:$numElems);
   let results = (outs AnyVector:$res);
+}
+
+def AllocaOp : NPU_Op<"alloca", [MemoryEffects<[MemAlloc]>]> {
+  let summary = "Allocate memory on ub";
+  let description = [{
+    The `alloca` operation allocates memory on ub.
+  }];
+
+  let arguments = (ins I32Attr:$numElems);
+  let results = (outs Res<LLVM_AnyPointer, "", [MemAlloc<AutomaticAllocationScopeResource>]>:$addrPtr);
+}
+
+// The reason why there are 2 types `mov_ub_to_ub`, is that at the beginning, 
+// the ub variable in NPU dialect is in the form of vector, after introducing
+// shared memory, the ub has another form: pointer, so design 2 `move_ub_to_ub`
+// to move data between these 2 forms ub.
+def MovUBToUBReadOp : NPU_Op<"mov_ub_to_ub_read", [MemoryEffects<[MemRead]>]> {
+  let summary = "Move/Read data from ub(ptr) to ub(vector)";
+  let description = [{
+    The `npu.mov_ub_to_ub_read` op represents moving data from ub memory to ub vector.
+  }];
+
+  let arguments = (ins 
+    Arg<LLVM_AnyPointer, "the ub address to move data from", [MemRead]>:$srcAddr, 
+    I32Attr:$numElems
+  );
+  let results = (outs AnyVector:$res);
+
+  let hasCanonicalizeMethod = 1;
+}
+
+def MovUBToUBWriteOp : NPU_Op<"mov_ub_to_ub_write", [MemoryEffects<[MemWrite]>]> {
+  let summary = "Move/Write data from ub(vector) to ub(ptr)";
+  let description = [{
+    The `npu.mov_ub_to_ub_write` op represents moving data from ub vector to ub memory.
+  }];
+
+  let arguments = (ins 
+    Arg<LLVM_AnyPointer, "the ub address to move data to", [MemWrite]>:$dstAddr,
+    AnyVector:$valueToStore,
+    I32Attr:$numElems
+  );
 }
 
 
@@ -160,6 +380,105 @@ def MovUBToOutOp : NPU_Op<"mov_ub_to_out", [MemoryEffects<[MemWrite]>]> {
     I32Attr:$numElems
   );
 
+}
+
+def MlpOp : NPU_Op<"mlp", [Pure]> {
+  let summary = "Perform a Cambricon NPU mlp operation.";
+  let description = [{}];
+
+  let arguments = (ins
+    AnyVector:$input,
+    AnyVector:$filter,
+    I32Attr:$numRows,
+    I32Attr:$numCols);
+
+  let results = (outs AnyVector:$res);
+}
+
+def ReshapeFilterOp : NPU_Op<"reshape_filter", [Pure]> {
+  let summary = "Perform a Cambricon NPU reshape filter operation.";
+  let description = [{}];
+
+  let arguments = (ins
+    AnyVector:$input,
+    I32Attr:$batch,
+    I32Attr:$channels,
+    I32Attr:$height,
+    I32Attr:$width);
+
+  let results = (outs AnyVector:$res);
+}
+
+def TransposeOp : NPU_Op<"transpose", [Pure]> {
+  let summary = "Perform a 2D transpose operation.";
+  let description = [{}];
+
+  let arguments = (ins
+    AnyVector:$input,
+    I32Attr:$numRows,
+    I32Attr:$numCols);
+  
+  let results = (outs AnyVector:$res);
+}
+
+// def NPU_ReductionKindAttr : I64EnumAttr<"ReductionKind", "",
+//     [
+//       I64EnumAttrCase<"SUM", 0, "sum">,
+//       I64EnumAttrCase<"MAX", 1, "max">,
+//       I64EnumAttrCase<"MIN", 2, "min">,
+//       /* TODO */
+//     ]> {
+//   let cppNamespace = "::mlir::npu";
+// }
+
+def VReduceF32Op : NPU_Op<"vreduce_f32", [Pure]> {
+  let summary = "Perform 1D vector reduce operation.";
+  let description = [{}];
+
+  let arguments = (ins
+    //LLVM_OpaquePointerInAddressSpace<6>:$input,
+    AnyVector:$input,
+    I32Attr:$numElems,
+    StrAttr:$kind);
+  
+  let results = (outs F32:$res);
+}
+
+def VFusionF32Op : NPU_Op<"vfusion_f32", [Pure]> {
+  let summary = "Perform  fused arithmetic calculation on vectors according to `op_code`.";
+  
+  let description = [{
+    This function performs fused arithmetic calculation on vectors <src0> , <src1> and <src2> element-wisely
+    according to <op_code> and saves the result in <dst>. <op_code> indicates the type of operator. 
+    <op_code> is assigned to an enumerated type called mluFusionOpCode that contains eight enumerators.
+
+    /------------+-----------------------------------------------\
+    | Type       |   Semantic                                    |
+    +------------+-----------------------------------------------+
+    | FUSION_FMA | <dst> = <src0> x <src1> + <src2>              |
+    +------------+-----------------------------------------------+
+    | FUSION_FMS | <dst> = <src0> x <src1> - <src2>              |
+    +------------+-----------------------------------------------+
+    + ... ...    + ... ...                                       |
+    +------------+-----------------------------------------------+
+    | FUSION_FSA | <dst> = <src0> - <src1> + <src2>              |
+    \------------+-----------------------------------------------/
+
+    NOTE: For the last two characters of enumerators,
+    `M` means multiplication, `A` means addition and `S` means subtraction.
+  }];
+
+  let arguments = (ins
+    AnyVector:$src0,
+    AnyTypeOf<[AnyVector, F32]>:$src1,
+    AnyTypeOf<[AnyVector, F32]>:$src2,
+    StrAttr:$kind,
+    I32Attr:$numSrcElems,
+    OptionalAttr<I32Attr>:$numSegElems);
+  
+  let results = (outs AnyVector:$res);
+
+  let hasCanonicalizer = 1;
 }
 
 #endif // NPU_DIALECT

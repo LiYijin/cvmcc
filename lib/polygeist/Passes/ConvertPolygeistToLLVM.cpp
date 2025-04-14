@@ -192,9 +192,10 @@ struct SubIndexOpLowering : public ConvertOpToLLVMPattern<SubIndexOp> {
       auto ptr = rewriter.create<LLVM::GEPOp>(loc, t, elTy,
                                               transformed.getSource(), indices);
       std::vector ptrs = {ptr.getResult()};
-      rewriter.replaceOpWithNewOp<LLVM::BitcastOp>(
+      auto bitcastOp = rewriter.replaceOpWithNewOp<LLVM::BitcastOp>(
           subViewOp, getTypeConverter()->convertType(subViewOp.getType()),
           ptrs);
+      (void)bitcastOp;
       return success();
     }
 

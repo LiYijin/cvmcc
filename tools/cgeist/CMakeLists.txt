@@ -71,6 +71,8 @@ target_link_libraries(cgeist PRIVATE
   MLIRGPUTransforms
   MLIRTransforms
   MLIRSCFToControlFlow
+  MLIRSCFToEmitC
+  MLIREmitCDialect
   MLIRFuncToLLVM
   MLIRFunctionInterfaces
   MLIRAffineTransforms
@@ -109,6 +111,8 @@ target_link_libraries(cgeist PRIVATE
   clangFrontendTool
   clangLex
   clangSerialization
+
+  LLVMDemangle
 )
 add_dependencies(cgeist MLIRPolygeistOpsIncGen MLIRPolygeistPassIncGen MLIRNPUIncGen MLIRNPUPassIncGen)
 add_subdirectory(Test)

@@ -30,6 +30,7 @@
 #include "mlir/Conversion/MathToLLVM/MathToLLVM.h"
 #include "mlir/Conversion/OpenMPToLLVM/ConvertOpenMPToLLVM.h"
 #include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
+#include "mlir/Conversion/SCFToEmitC/SCFToEmitC.h"
 #include "mlir/Conversion/SCFToOpenMP/SCFToOpenMP.h"
 #include "mlir/Dialect/Affine/Passes.h"
 #include "mlir/Dialect/Async/IR/Async.h"
@@ -43,6 +44,7 @@
 #include "mlir/Dialect/OpenMP/OpenMPDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Transforms/Passes.h"
+#include "mlir/Dialect/EmitC/IR/EmitC.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OpImplementation.h"
@@ -52,6 +54,7 @@
 #include "mlir/InitAllPasses.h"
 #include "mlir/InitAllTranslations.h"
 #include "mlir/Pass/PassManager.h"
+#include "mlir/Target/Cpp/CppEmitter.h"
 #include "mlir/Target/LLVMIR/Dialect/All.h"
 #include "mlir/Target/LLVMIR/Dialect/Builtin/BuiltinToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/OpenMP/OpenMPToLLVMIRTranslation.h"
@@ -105,9 +108,17 @@ static cl::opt<std::string> EmitNPU("emit-npu", cl::init(""),
 static cl::opt<bool> UseMyPass("use-my-pass", cl::init(false),
                                cl::desc("Use my pass"));
 
+static cl::opt<bool> WrapAndDeleteBarrier("wrap-and-delete-barrier",
+                                          cl::init(false),
+                                          cl::desc("Wrap and delete barrier"));
+
 static cl::opt<std::string> NPUIRDumpFile("npu-ir-dump-file", cl::init(""),
                                           cl::desc("NPU IR dump file"));
 
+static cl::opt<std::string> CCEDumpFile("cce-dump-file", cl::init(""),
+                                        cl::desc("CCE dump file"));
+static cl::opt<std::string> BANGDumpFile("bang-dump-file", cl::init(""),
+                                        cl::desc("BANG dump file"));
 static cl::opt<bool>
     OutputIntermediateGPU("output-intermediate-gpu", cl::init(false),
                           cl::desc("Output intermediate gpu code"));
@@ -542,7 +553,7 @@ int main(int argc, char **argv) {
   mlir::func::registerInlinerExtension(registry);
   polygeist::registerGpuSerializeToCubinPass();
   polygeist::registerGpuSerializeToHsacoPass();
-  mlir::registerNPUDialectTranslation(registry);
+  // mlir::registerNPUDialectTranslation(registry);
   mlir::registerAllDialects(registry);
   mlir::registerAllExtensions(registry);
   mlir::registerAllFromLLVMIRTranslations(registry);
@@ -566,6 +577,7 @@ int main(int argc, char **argv) {
   context.getOrLoadDialect<mlir::polygeist::PolygeistDialect>();
   context.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
   context.getOrLoadDialect<mlir::npu::NPUDialect>();
+  context.getOrLoadDialect<mlir::emitc::EmitCDialect>();
 
   LLVM::LLVMFunctionType::attachInterface<MemRefInsider>(context);
   LLVM::LLVMPointerType::attachInterface<MemRefInsider>(context);
@@ -710,8 +722,14 @@ int main(int argc, char **argv) {
       return 5;
     }
 
+    ICT_DEBUG("driver.cc: After return 5, module:\n");
+    module->dump();
+    ICT_DEBUG("driver.cc: After return 5, module: end\n");
+
 #define optPM optPM2
 #define pm pm2
+    // I need inline, for device-only functions(such sigmoid() and tanh() for
+    // solve.cu) inlining.
     {
       // inline
       mlir::PassManager pm(&context);
@@ -757,6 +775,11 @@ int main(int argc, char **argv) {
         return 6;
       }
     }
+
+    ICT_DEBUG("driver.cc: After return 6, module:\n");
+    module->dump();
+    ICT_DEBUG("driver.cc: After return 6, module: end\n");
+
     // //TODO: maybe can use command line params
     // bool emitMockLaunch = true;
     // if(emitMockLaunch) {
@@ -776,70 +799,95 @@ int main(int argc, char **argv) {
       optPM.addPass(mlir::createLowerAffinePass());
       optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
-      if (CudaLower) {
-        pm.addPass(polygeist::createParallelLowerPass(
-            /* wrapParallelOps */ EmitGPU, GPUKernelStructureMode));
-      }
-      pm.addPass(polygeist::createConvertCudaRTtoGPUPass());
-      if (ToCPU.size() > 0) {
-        pm.addPass(polygeist::createConvertCudaRTtoCPUPass());
-      } else if (EmitROCM) {
-        pm.addPass(polygeist::createConvertCudaRTtoHipRTPass());
-      }
-      pm.addPass(mlir::createSymbolDCEPass());
-      mlir::OpPassManager &noptPM = pm.nest<mlir::func::FuncOp>();
-      noptPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+
+      // Newly added passes.
+      optPM.addPass(mlir::createCSEPass());
+      optPM.addPass(polygeist::createPolygeistMem2RegPass());
+
+      pm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
-      noptPM.addPass(polygeist::createPolygeistMem2RegPass());
-      noptPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      pm.addPass(mlir::createCSEPass());
+      pm.addPass(polygeist::createPolygeistMem2RegPass());
+      pm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
-      pm.addPass(mlir::createInlinerPass());
-      mlir::OpPassManager &noptPM2 = pm.nest<mlir::func::FuncOp>();
-      noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-          canonicalizerConfig, {}, {}));
-      noptPM2.addPass(polygeist::createPolygeistMem2RegPass());
-      noptPM2.addPass(polygeist::createCanonicalizeForPass());
-      noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-          canonicalizerConfig, {}, {}));
-      noptPM2.addPass(mlir::createCSEPass());
-      addLICM(noptPM2);
-      noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-          canonicalizerConfig, {}, {}));
-      if (RaiseToAffine) {
-        noptPM2.addPass(polygeist::createCanonicalizeForPass());
-        noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        addLICM(noptPM2);
-        noptPM2.addPass(polygeist::createRaiseSCFToAffinePass());
-        noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        noptPM2.addPass(polygeist::replaceAffineCFGPass());
-        noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        if (LoopUnroll)
-          noptPM2.addPass(
-              mlir::affine::createLoopUnrollPass(unrollSize, false, true));
-        noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        noptPM2.addPass(mlir::createCSEPass());
-        noptPM2.addPass(polygeist::createPolygeistMem2RegPass());
-        noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        addLICM(noptPM2);
-        noptPM2.addPass(polygeist::createRaiseSCFToAffinePass());
-        noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        noptPM2.addPass(polygeist::replaceAffineCFGPass());
-        noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        if (ScalarReplacement)
-          noptPM2.addPass(mlir::affine::createAffineScalarReplacementPass());
-      }
+      pm.addPass(mlir::createCSEPass());
+
+      
+      pm.addPass(polygeist::createWrapAndReplaceBarrierPass());
+
+      // Note: the reason I comment out the following lots of passes is that We
+      // want to minimize the number of passes we don’t need.
+
+      // if (CudaLower) {
+      //   pm.addPass(polygeist::createParallelLowerPass(
+      //       /* wrapParallelOps */ EmitGPU, GPUKernelStructureMode));
+      // }
+      // pm.addPass(polygeist::createConvertCudaRTtoGPUPass());
+      // if (ToCPU.size() > 0) {
+      //   pm.addPass(polygeist::createConvertCudaRTtoCPUPass());
+      // } else if (EmitROCM) {
+      //   pm.addPass(polygeist::createConvertCudaRTtoHipRTPass());
+      // }
+
+      // pm.addPass(mlir::createSymbolDCEPass());
+      // mlir::OpPassManager &noptPM = pm.nest<mlir::func::FuncOp>();
+      // noptPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //     canonicalizerConfig, {}, {}));
+      // noptPM.addPass(polygeist::createPolygeistMem2RegPass());
+      // noptPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //     canonicalizerConfig, {}, {}));
+
+      // pm.addPass(mlir::createInlinerPass());
+      // mlir::OpPassManager &noptPM2 = pm.nest<mlir::func::FuncOp>();
+      // noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //     canonicalizerConfig, {}, {}));
+      // noptPM2.addPass(polygeist::createPolygeistMem2RegPass());
+      // noptPM2.addPass(polygeist::createCanonicalizeForPass());
+      // noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //     canonicalizerConfig, {}, {}));
+      // noptPM2.addPass(mlir::createCSEPass());
+      // addLICM(noptPM2);
+      // noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //     canonicalizerConfig, {}, {}));
+      // if (RaiseToAffine) {
+      //   noptPM2.addPass(polygeist::createCanonicalizeForPass());
+      //   noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   addLICM(noptPM2);
+      //   noptPM2.addPass(polygeist::createRaiseSCFToAffinePass());
+      //   noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   noptPM2.addPass(polygeist::replaceAffineCFGPass());
+      //   noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   if (LoopUnroll)
+      //     noptPM2.addPass(
+      //         mlir::affine::createLoopUnrollPass(unrollSize, false, true));
+      //   noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   noptPM2.addPass(mlir::createCSEPass());
+      //   noptPM2.addPass(polygeist::createPolygeistMem2RegPass());
+      //   noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   addLICM(noptPM2);
+      //   noptPM2.addPass(polygeist::createRaiseSCFToAffinePass());
+      //   noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   noptPM2.addPass(polygeist::replaceAffineCFGPass());
+      //   noptPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   if (ScalarReplacement)
+      //     noptPM2.addPass(mlir::affine::createAffineScalarReplacementPass());
+      // }
       if (mlir::failed(pm.run(module.get()))) {
         module->dump();
         return 7;
       }
     }
+
+    ICT_DEBUG("driver.cc: After return 7, module:\n");
+    module->dump();
+    ICT_DEBUG("driver.cc: After return 7, module: end\n");
 
     mlir::PassManager pm(&context);
     enablePrinting(pm);
@@ -852,26 +900,26 @@ int main(int argc, char **argv) {
       optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
       optPM.addPass(mlir::createCSEPass());
-      optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-          canonicalizerConfig, {}, {}));
-      optPM.addPass(polygeist::createCanonicalizeForPass());
-      optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-          canonicalizerConfig, {}, {}));
+      // optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //     canonicalizerConfig, {}, {}));
+      // optPM.addPass(polygeist::createCanonicalizeForPass());
+      // optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //     canonicalizerConfig, {}, {}));
 
-      if (RaiseToAffine) {
-        optPM.addPass(polygeist::createCanonicalizeForPass());
-        optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        addLICM(optPM);
-        optPM.addPass(polygeist::createRaiseSCFToAffinePass());
-        optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        optPM.addPass(polygeist::replaceAffineCFGPass());
-        optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        if (ScalarReplacement)
-          optPM.addPass(mlir::affine::createAffineScalarReplacementPass());
-      }
+      // if (RaiseToAffine) {
+      //   optPM.addPass(polygeist::createCanonicalizeForPass());
+      //   optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   addLICM(optPM);
+      //   optPM.addPass(polygeist::createRaiseSCFToAffinePass());
+      //   optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   optPM.addPass(polygeist::replaceAffineCFGPass());
+      //   optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   if (ScalarReplacement)
+      //     optPM.addPass(mlir::affine::createAffineScalarReplacementPass());
+      // }
       if (ToCPU == "continuation") {
         optPM.addPass(polygeist::createBarrierRemovalContinuation());
         // pm.nest<mlir::FuncOp>().addPass(mlir::polygeist::createPolygeistCanonicalizePass());
@@ -892,41 +940,41 @@ int main(int argc, char **argv) {
       optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
       optPM.addPass(mlir::createCSEPass());
-      if (RaiseToAffine) {
-        optPM.addPass(polygeist::createCanonicalizeForPass());
-        optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        addLICM(optPM);
-        if (EarlyInnerSerialize) {
-          optPM.addPass(mlir::createLowerAffinePass());
-          optPM.addPass(polygeist::createInnerSerializationPass());
-          optPM.addPass(polygeist::createCanonicalizeForPass());
-        }
-        optPM.addPass(polygeist::createRaiseSCFToAffinePass());
-        optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        optPM.addPass(polygeist::replaceAffineCFGPass());
-        optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        if (LoopUnroll)
-          optPM.addPass(
-              mlir::affine::createLoopUnrollPass(unrollSize, false, true));
-        optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        optPM.addPass(mlir::createCSEPass());
-        optPM.addPass(polygeist::createPolygeistMem2RegPass());
-        optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        addLICM(optPM);
-        optPM.addPass(polygeist::createRaiseSCFToAffinePass());
-        optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        optPM.addPass(polygeist::replaceAffineCFGPass());
-        optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
-            canonicalizerConfig, {}, {}));
-        if (ScalarReplacement)
-          optPM.addPass(mlir::affine::createAffineScalarReplacementPass());
-      }
+      // if (RaiseToAffine) {
+      //   optPM.addPass(polygeist::createCanonicalizeForPass());
+      //   optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   addLICM(optPM);
+      //   if (EarlyInnerSerialize) {
+      //     optPM.addPass(mlir::createLowerAffinePass());
+      //     optPM.addPass(polygeist::createInnerSerializationPass());
+      //     optPM.addPass(polygeist::createCanonicalizeForPass());
+      //   }
+      //   optPM.addPass(polygeist::createRaiseSCFToAffinePass());
+      //   optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   optPM.addPass(polygeist::replaceAffineCFGPass());
+      //   optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   if (LoopUnroll)
+      //     optPM.addPass(
+      //         mlir::affine::createLoopUnrollPass(unrollSize, false, true));
+      //   optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   optPM.addPass(mlir::createCSEPass());
+      //   optPM.addPass(polygeist::createPolygeistMem2RegPass());
+      //   optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   addLICM(optPM);
+      //   optPM.addPass(polygeist::createRaiseSCFToAffinePass());
+      //   optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   optPM.addPass(polygeist::replaceAffineCFGPass());
+      //   optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //       canonicalizerConfig, {}, {}));
+      //   if (ScalarReplacement)
+      //     optPM.addPass(mlir::affine::createAffineScalarReplacementPass());
+      // }
     }
     pm.addPass(mlir::createSymbolDCEPass());
 
@@ -949,19 +997,39 @@ int main(int argc, char **argv) {
 
     /** Add my pass here.**/
     if(UseMyPass) {
+      // Get vectorizeSize from "POLYGEIST_VECTORIZE_SIZE" environment variable.
+      char *vectorizeSizeStr = std::getenv("POLYGEIST_VECTORIZE_SIZE");
+      if (vectorizeSizeStr == NULL) {
+        ICT_ERROR(
+            "driver.cc: Cannot get vectorizeSize from environment variable.");
+        exit(-1);
+      }
+      unsigned vectorizeSize = std::stoi(vectorizeSizeStr);
+      // The vectorizeSize should be 1 or multiple of 8.
+      if (vectorizeSize == 1 || (vectorizeSize > 0 && vectorizeSize % 8 == 0)) {
+        ICT_DEBUG("driver.cc: vectorizeSize = " << vectorizeSize << "\n");
+      } else {
+        ICT_ERROR("driver.cc: vectorizeSize = " << vectorizeSize
+                                                << " is invalid.\n");
+        exit(-1);
+      }
+
       mlir::PassManager mypm(&context);
       enablePrinting(mypm);
-      // add convertParallelToGPU1Pass
-      if (CudaLower) {
-        mypm.addPass(polygeist::createConvertParallelToGPUPass1(CUDAGPUArch));
-      }
-      mypm.addPass(mlir::createGpuKernelOutliningPass());
+      // Note: because we do not need inline into host codes and outline, so we
+      // do not need this pass.
+      // // add convertParallelToGPU1Pass
+      // if (CudaLower) {
+      //   mypm.addPass(polygeist::createConvertParallelToGPUPass1(CUDAGPUArch));
+      // }
+      // mypm.addPass(mlir::createGpuKernelOutliningPass());
+      mypm.addPass(polygeist::createCreateGPUModulePass());
       mypm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
       mypm.addPass(mlir::createSymbolDCEPass());
       mypm.addPass(mlir::createCSEPass());
 
-      mypm.addPass(mlir::polygeist::createConvertPolygeistToNPUPass());
+      mypm.addPass(mlir::polygeist::createConvertPolygeistToNPUPass(vectorizeSize));
 
       mypm.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
@@ -977,26 +1045,81 @@ int main(int argc, char **argv) {
         return 5;
       }
 
-      // Execute the 2 passes separately, to verify the correctness of the
-      // single pass.
+      // Convert scf, arith, etc. to EmitC dialect.
+      ICT_DEBUG("driver.cc: Before convert to EmitC dialect:\n");
+      module->dump();
+      ICT_DEBUG("driver.cc: Before convert to EmitC dialect: end\n");
 
-      mlir::PassManager mypm2(&context);
-      enablePrinting(mypm2);
-      mypm2.addPass(mlir::npu::createTranslateNPUToLLVMPass(NPUIRDumpFile));
-
-      mypm2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      mlir::PassManager mypm1(&context);
+      enablePrinting(mypm1);
+      mypm1.addPass(mlir::createConvertSCFToEmitCPass());
+      mypm1.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
-      mypm2.addPass(mlir::createSymbolDCEPass());
-      mypm2.addPass(mlir::createCSEPass());
-
-      if (mlir::failed(mypm2.run(module.get()))) {
+      mypm1.addPass(mlir::createSymbolDCEPass());
+      mypm1.addPass(mlir::createLoopInvariantCodeMotionPass());
+      mypm1.addPass(mlir::npu::createNPUOptimizationPass());
+      mypm1.addPass(mlir::createCSEPass());
+      mypm1.addPass(mlir::createCanonicalizerPass());
+      if(mlir::failed(mypm1.run(module.get()))) {
         module->dump();
-        return 13;
+        return 14;
       }
       if (mlir::failed(mlir::verify(module.get()))) {
         module->dump();
         return 5;
       }
+      // print the module after convert to EmitC dialect.
+      ICT_DEBUG("driver.cc: After convert to EmitC dialect:\n");
+      module->dump();
+      ICT_DEBUG("driver.cc: After convert to EmitC dialect: end\n");
+
+      
+      std::unique_ptr<llvm::raw_fd_ostream> os;
+      if (CCEDumpFile != "") {
+        std::error_code err;
+        os.reset(new llvm::raw_fd_ostream(CCEDumpFile, err));
+        if (err) {
+          llvm::errs() << "Cannot open file \"" << CCEDumpFile << "\", "
+                       << err.message();
+          return -1;
+        }
+      }
+      if (BANGDumpFile != "") {
+        std::error_code err;
+        os.reset(new llvm::raw_fd_ostream(BANGDumpFile, err));
+        if (err) {
+          llvm::errs() << "Cannot open file \"" << BANGDumpFile << "\", "
+                       << err.message();
+          return -1;
+        }
+      }
+      llvm::raw_fd_ostream &out = os ? *os : llvm::outs();
+      emitc::translateToCpp(module.get(), out, false);
+      out.close();
+      ICT_DEBUG("driver.cc: After emitc::translateToCpp:\n");
+      
+
+
+      // // Execute the 2 passes separately, to verify the correctness of the
+      // // single pass.
+
+      // mlir::PassManager mypm2(&context);
+      // enablePrinting(mypm2);
+      // mypm2.addPass(mlir::npu::createTranslateNPUToLLVMPass(NPUIRDumpFile, vectorizeSize));
+
+      // mypm2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
+      //     canonicalizerConfig, {}, {}));
+      // mypm2.addPass(mlir::createSymbolDCEPass());
+      // mypm2.addPass(mlir::createCSEPass());
+
+      // if (mlir::failed(mypm2.run(module.get()))) {
+      //   module->dump();
+      //   return 13;
+      // }
+      // if (mlir::failed(mlir::verify(module.get()))) {
+      //   module->dump();
+      //   return 5;
+      // }
       
       // TODO: Now, after generate Ascend intrinsic IR, simply exit the program.
       exit(0);

@@ -1,0 +1,34 @@
+#include <bang.h>
+using namespace lstm;
+
+// 不使用张量api： __bang_mlp
+__mlu_device__ static inline void __gemv(float* in, float* out, float* weight) {
+  const int rows = 256;
+  const int cols = 256;
+  __wram__ float weight_wram[rows * cols];
+  __nram__ float in_nram[cols];
+  __nram__ float out_nram[cols];
+  __nram__ float tmp1_nram[rows * cols];
+  __nram__ float tmp2_nram[rows * cols];
+
+  __memcpy(in_nram, in, cols * sizeof(float), GDRAM2NRAM);
+  __memcpy(tmp1_nram, weight, rows * cols * sizeof(float), GDRAM2NRAM);
+  __bang_transpose(tmp2_nram, tmp1_nram, rows, cols);
+  __bang_reshape_filter(tmp1_nram, tmp2_nram, rows, 1, 1, cols);
+  __memcpy(weight_wram, tmp1_nram, rows * cols *sizeof(float), NRAM2WRAM);
+  // mlu和matmul两个接口都可以
+  // __bang_matmul(out_nram, in_nram, weight_wram, 1, rows, cols);
+  __bang_mlp(out_nram, in_nram, weight_wram, rows, cols);
+
+  __memcpy(out, out_nram, rows * sizeof(float), NRAM2GDRAM);
+  
+  return;
+}
+
+__mlu_global__ void gemv(float *d_input1, float *d_temp1, float *weights) {
+  float *A = &weights[taskIdX * sizeof(CellModel)/sizeof(float)];
+  float *x = &d_input1[taskIdX * kLstmTimestep * sizeof(CellState)/sizeof(float)];
+  float *y = &d_temp1[taskIdX * sizeof(CellTemp)/sizeof(float)];
+
+  __gemv(x, y, A);
+}
