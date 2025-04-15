@@ -3,8 +3,8 @@ set -e
 
 # generate bang kernels and build
 export POLYGEIST_VECTORIZE_SIZE=8
-# export POLYGEIST_GPU_KERNEL_BLOCK_SIZE=384
-# ./convert_and_build.sh kernels/activate.cu
+export POLYGEIST_GPU_KERNEL_BLOCK_SIZE=384
+./convert_and_build.sh kernels/activate.cu
 # echo "----------- 1/8: compile activate OK-----------"
 
 export POLYGEIST_GPU_KERNEL_BLOCK_SIZE=768

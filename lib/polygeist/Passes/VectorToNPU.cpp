@@ -297,8 +297,35 @@ struct MemRefAtomicRMWToNPULowering
       ICT_ERROR("MemRefAtomicRMWToNPULowering: vector shape is not 1\n");
       exit(-1);
     }
-
     auto numElements = vecType.getShape()[0];
+
+    auto memrefType = atomicRMWOp.getMemRefType();
+    if (memrefType.hasStaticShape() && memrefType.getNumElements() == 1) {
+      // Atomic reduce into a scalar.
+      
+      // Reduce the `vectorValue` into a scalar value.
+      auto reduceOp = rewriter.create<mlir::npu::VReduceF32Op>(atomicRMWOp.getLoc(),
+            vecType.getElementType(), vectorValue, numElements, "sum");
+
+      if (memrefType.getMemorySpaceAsInt() == 5) {
+        // If the memref is on __nram__, just replace the atomic reduction op
+        // into a normal add op, because all threads in a CUDA CTA are fused 
+        // as one thread in BANG.
+  
+        // Store the result of recution op into dstAddr.
+        rewriter.create<mlir::LLVM::StoreOp>(atomicRMWOp.getLoc(), reduceOp, gepOp);
+        // Remove a original atomic rmw op.
+        rewriter.eraseOp(atomicRMWOp);
+        return success();
+      }
+
+      assert(memrefType.getMemorySpaceAsInt() == 0);
+      // Do inside vector reduction, and then atomic add the scalar result into the dstAddr.
+      vectorValue = rewriter.create<mlir::npu::MOVEVF32Op>(
+            atomicRMWOp.getLoc(), VectorType::get(ArrayRef<int64_t>{1}, vecType.getElementType()),
+            reduceOp, 1);
+      numElements = 1;
+    }
 
     rewriter.create<mlir::npu::AtomicAddF32Op>(atomicRMWOp.getLoc(), gepOp,
                                                vectorValue, numElements);

@@ -145,6 +145,8 @@ struct VectorOpFusionPattern : public OpRewritePattern<VecF32Op> {
     Value src0, src1, src2;
     std::string fusionKind;
 
+    assert(kind != "");
+
     if (lhsKind != "") {
       fusionKind = llvm::formatv("FUSION_F{0}{1}", lhsKind, kind).str();
       
@@ -163,6 +165,10 @@ struct VectorOpFusionPattern : public OpRewritePattern<VecF32Op> {
     } else {
       return failure();
     }
+
+    // `FUSION_FMM` is not supported by bang-c!! 
+    if (fusionKind == "FUSION_FMM")
+      return failure();
 
     auto scalarized = scalarize(rewriter, src1);
     if (succeeded(scalarized))

@@ -24,7 +24,7 @@ build:
   script:
     # build mlir
     - mkdir mlir-build && cd mlir-build
-    - cmake -G Ninja -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS="mlir;clang" -DCMAKE_CXX_FLAGS="-ltinfo" ../llvm-project/llvm
+    - cmake -G Ninja -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_PROJECTS="mlir;clang" -DCMAKE_CXX_FLAGS="-ltinfo" -DBUILD_SHARED_LIBS=ON ../llvm-project/llvm
     - ninja
     - cd ..
     # build polygeist
