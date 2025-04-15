@@ -2,7 +2,7 @@
 set -e
 
 # generate bang kernels and build
-export POLYGEIST_VECTORIZE_SIZE=8
+export POLYGEIST_VECTORIZE_SIZE=32
 export POLYGEIST_GPU_KERNEL_BLOCK_SIZE=384
 ./convert_and_build.sh kernels/activate.cu
 echo "----------- 1/8: compile activate OK-----------"
@@ -48,9 +48,9 @@ OBJS=(
     ../kernels/add_bias.o
     ../kernels/add_bias_large.o
     ../kernels/add_input.o
-    # ../kernels/layernorm.o
+   # ../kernels/layernorm.o
     ../kernels/reshape_384768_1238464.o
-    # ../kernels/softmax.o
+    ../kernels/softmax.o
     ../kernels/transpose.o
     baseline.o
 )
