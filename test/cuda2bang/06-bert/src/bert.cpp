@@ -371,6 +371,24 @@ int main() {
   auto network = new Bert(model.data());
 
   network->Initialize(input.data());
+  network->Solve();
+  network->Fetch(output_result.data());
+
+  for (unsigned int i = expect_result.size() - 10; i < expect_result.size();
+       ++i) {
+    printf("output_result: %f, expected %f\n", output_result[i], expect_result[i]);
+  }
+
+  double diff = 0;
+  for (unsigned int i = 0; i < expect_result.size(); ++i) {
+    diff += std::abs(output_result[i] - expect_result[i]);
+  }
+  double avg_diff = diff / expect_result.size();
+  printf("ave det is %.6lf\n", avg_diff);
+  if (avg_diff > 1e-2) {
+    printf("Result mismatch!\n");
+    return 1;
+  }
 
   int warmup = 5, repeat = 10;
   for (int i = 0; i < warmup; ++i) {
@@ -386,17 +404,5 @@ int main() {
   std::chrono::duration<double, std::milli> latency = end - start;
   std::cout << "Average time: " << latency.count() / repeat << " ms"
             << std::endl;
-
-  network->Fetch(output_result.data());
-  float ret = 0;
-  for (unsigned int i = 0; i < expect_result.size(); ++i) {
-    float diff = fabs(output_result[i] - expect_result[i]);
-    ret += diff;
-  }
-
-  for (unsigned int i = expect_result.size() - 10; i < expect_result.size();
-       ++i) {
-    printf("output_result: %f, expected %f\n", output_result[i], expect_result[i]);
-  }
-  printf("ave det is %.10f\n", ret / expect_result.size());
+  return 0;
 }

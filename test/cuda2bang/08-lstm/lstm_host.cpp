@@ -94,7 +94,7 @@ int main() {
     max_ms = std::max(iteration_ms, max_ms);
     total_ms = total_ms + iteration_ms;
   }
-  printf("Sumamry: [min, max, mean] = [%f, %f, %f] us\n", min_ms, max_ms,
+  printf("Sumamry: [min, max, mean] = [%f, %f, %f] ms\n", min_ms, max_ms,
          total_ms / kLoop);
   network->Finalize();
 }
