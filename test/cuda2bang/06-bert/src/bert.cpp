@@ -209,7 +209,8 @@ void Attention::Solve() {
                   /*trans_a*/ false, /*trans_b*/ true);
 
   void *softmax_args[] = {&d_qk_buf_, &param_.d_attr_mask, (void *)&scalar};
-  cnrtInvokeKernel(reinterpret_cast<const void *>(softmax), {kSeqLength, 1, 1},
+  cnrtInvokeKernel(reinterpret_cast<const void *>(softmax), 
+                   {kBatchSize * kHeadNum * kSeqLength, 1, 1},
                    cnrtFuncTypeBlock, (void **)softmax_args, 0, nullptr);
 
   cnnlBatchMat_v2(kHeadNum, kSeqLength, kHeadSize, kSeqLength, d_qk_buf_,

@@ -46,7 +46,7 @@ namespace {
 static cl::opt<bool>
     enableReductionMatcher("enable-reduction-matcher",
                            cl::desc("Enable to match vector reduction of NPU."),
-                           cl::init(false));
+                           cl::init(true));
 
 struct ReductionInfo {
   Operation *op;
