@@ -4,6 +4,9 @@
 #include "mlir/Conversion/LLVMCommon/LoweringOptions.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
 #include "mlir/Dialect/OpenMP/OpenMPDialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/EmitC/IR/EmitC.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "NPU/NPUDialect.h"
@@ -17,9 +20,9 @@ class RewritePatternSet;
 class DominanceInfo;
 
 namespace npu {
-std::unique_ptr<Pass>
-createTranslateNPUToLLVMPass(std::string npuIRDumpFile = "ascend-file.ll",
-                             unsigned vectorizeSize = 1);
+// std::unique_ptr<Pass>
+// createTranslateNPUToLLVMPass(std::string npuIRDumpFile = "ascend-file.ll",
+//                              unsigned vectorizeSize = 1);
 
 std::unique_ptr<Pass> createNPUOptimizationPass();
 } // end namespace npu

@@ -18,7 +18,7 @@ def NPU_Dialect : Dialect {
   let cppNamespace = "::mlir::npu";
 }
 
-
+def NRAMPointer : LLVM_OpaquePointerInAddressSpace<6>;
 
 class NPU_Op<string mnemonic, list<Trait> traits = []> 
   : Op<NPU_Dialect, mnemonic, traits>;
@@ -169,36 +169,6 @@ def VMaxF32Op : NPU_Op<"vmax_f32", [Pure]> {
   ];
 }
 
-// // Note: Now VAddSF32Op and VMulSF32Op are not used in the codebase, 
-// // waiting for further optimization.
-// def VAddSF32Op : NPU_Op<"vadds_f32", [Pure]> {
-//   let summary = "Vector float32 add scalar operation";
-//   let description = [{
-//     The `vadds_f32` operation adds a scalar to a vector element-wise.
-//   }];
-
-//   let arguments = (ins AnyVector:$lhs, F32:$rhs, I32Attr:$numElems);
-//   let results = (outs AnyVector:$res);
-
-//   let builders = [
-//     OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
-//   ];
-// }
-
-// def VMulSF32Op : NPU_Op<"vmuls_f32", [Pure]> {
-//   let summary = "Vector float32 mul scalar operation";
-//   let description = [{
-//     The `vmuls_f32` operation muls a scalar to a vector element-wise.
-//   }];
-
-//   let arguments = (ins AnyVector:$lhs, F32:$rhs, I32Attr:$numElems);
-//   let results = (outs AnyVector:$res);
-
-//   let builders = [
-//     OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
-//   ];
-// }
-
 def VTanhF32Op : NPU_Op<"vtanh_f32", [Pure]> {
   let summary = "Vector float32 tanh operation";
   let description = [{
@@ -310,7 +280,7 @@ def AllocaOp : NPU_Op<"alloca", [MemoryEffects<[MemAlloc]>]> {
   }];
 
   let arguments = (ins I32Attr:$numElems);
-  let results = (outs Res<LLVM_AnyPointer, "", [MemAlloc<AutomaticAllocationScopeResource>]>:$addrPtr);
+  let results = (outs Res<NRAMPointer, "", [MemAlloc<AutomaticAllocationScopeResource>]>:$addrPtr);
 }
 
 // The reason why there are 2 types `mov_ub_to_ub`, is that at the beginning, 
@@ -436,7 +406,6 @@ def VReduceF32Op : NPU_Op<"vreduce_f32", [Pure]> {
   let description = [{}];
 
   let arguments = (ins
-    //LLVM_OpaquePointerInAddressSpace<6>:$input,
     AnyVector:$input,
     I32Attr:$numElems,
     StrAttr:$kind);

@@ -27,6 +27,11 @@
 #include <memory>
 #include <optional>
 
+#define GEN_PASS_CLASSES
+#include "NPU/Passes/Passes.h.inc"
+
+#define DEBUG_TYPE "npu-opt"
+
 using namespace mlir;
 using namespace npu;
 
@@ -41,7 +46,7 @@ namespace {
 static cl::opt<bool>
     enableReductionMatcher("enable-reduction-matcher",
                            cl::desc("Enable to match vector reduction of NPU."),
-                           cl::init(false));
+                           cl::init(true));
 
 struct ReductionInfo {
   Operation *op;
@@ -439,18 +444,34 @@ struct NPUVReductionPattern : public RewritePattern {
         predicate.getValue() != arith::CmpIPredicate::ult)
       return failure();
 
-    Value remL, remR;
     APInt icst;
+    Value threadId;
 
-    // Step 4.2: match `laneId`, which equals `i1 % WARP_SIZE`.
-    if ((!matchPattern(cmpL, m_Op<arith::RemSIOp>(matchers::m_Any(&remL),
-                                                  matchers::m_Any(&remR))) &&
-         !matchPattern(cmpL, m_Op<arith::RemUIOp>(matchers::m_Any(&remL),
-                                                  matchers::m_Any(&remR)))) ||
-        !matchPattern(remR, m_ConstantInt(&icst)) ||
-        icst.getSExtValue() != vectorSize ||
-        !matchPattern(remL, m_Op<arith::IndexCastOp>(matchers::m_Val(i1))))
-      return failure();
+    // Step 4.2: match `laneId`, which has two forms, one is `i1 % WARP_SIZE`
+    // the other one is `i1 & (WARP_SIZE-1)` iff `WARP_SIZE` is power of 2.
+    {
+      Value rhs;
+
+      if ((!matchPattern(cmpL, m_Op<arith::RemSIOp>(matchers::m_Any(&threadId),
+                                                    matchers::m_Any(&rhs))) &&
+          !matchPattern(cmpL, m_Op<arith::RemUIOp>(matchers::m_Any(&threadId),
+                                                    matchers::m_Any(&rhs)))) ||
+          !matchPattern(rhs, m_ConstantInt(&icst)) ||
+          icst.getSExtValue() != vectorSize) {
+        
+        if ((1 << (unsigned)log2VectorSize) != vectorSize)
+          return failure();
+        
+        if (!matchPattern(cmpL, m_Op<arith::AndIOp>(matchers::m_Any(&threadId),
+                                                    matchers::m_Any(&rhs))) ||
+            !matchPattern(rhs, m_ConstantInt(&icst)) ||
+            icst.getSExtValue() != (vectorSize - 1))
+          return failure();
+      }
+
+      if (!matchPattern(threadId, m_Op<arith::IndexCastOp>(matchers::m_Val(i1))))
+        return failure();
+    }
 
     // Step 4.3: match `s`, which equals `WARP_SIZE/2 >> i0`.
     Value shrL, shrR;
@@ -508,7 +529,7 @@ struct NPUVReductionPattern : public RewritePattern {
 
         if (!matchPattern(index,
                           m_Op<arith::IndexCastOp>(matchers::m_Any(&lhs))) ||
-            !matchPattern(lhs, m_Op<arith::AddIOp>(matchers::m_Val(remL),
+            !matchPattern(lhs, m_Op<arith::AddIOp>(matchers::m_Val(threadId),
                                                    matchers::m_Val(cmpR))))
           return failure();
 
@@ -582,13 +603,8 @@ struct NPULoadEliminationPattern : public RewritePattern {
   }
 };
 
-class NPUOptimizationPass
-    : public PassWrapper<NPUOptimizationPass, OperationPass<ModuleOp>> {
-public:
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NPUOptimizationPass)
-
-  NPUOptimizationPass() = default;
-  NPUOptimizationPass(const NPUOptimizationPass &pass) : PassWrapper(pass) {}
+struct NPUOptimizationPass
+    : public NPUOptimizationBase<NPUOptimizationPass> {
 
   void runOnOperation() override {
     MLIRContext *context = &getContext();
@@ -622,6 +638,10 @@ public:
       }
     }
 
+    LLVM_DEBUG(llvm::dbgs() << "\nAfter npu pattern-driven optimizations:\n";
+               getOperation()->print(llvm::dbgs());
+               llvm::dbgs() << "End of dump.\n\n");
+
     // Step 3: Collect all WRITE-ONLY local UB buffers, and eliminate all store
     // ops related on those buffers.
     {
@@ -629,20 +649,33 @@ public:
         SetVector<Operation *> forwardSlice;
         bool isWriteOnly = true;
 
+        LLVM_DEBUG(llvm::dbgs() << "\nTry to eliminate write-only alloca buffer:\n\n";
+                     allocaOp->print(llvm::dbgs());
+                     llvm::dbgs() << "\n");
+
         getForwardSlice(allocaOp.getOperation(), &forwardSlice);
 
         for (auto op : forwardSlice) {
           if (isa<memref::LoadOp>(op) || isa<LLVM::LoadOp>(op) ||
               isa<npu::MovUBToUBReadOp>(op)) {
             isWriteOnly = false;
+
+            LLVM_DEBUG(llvm::dbgs() << "  find a read op of current alloca: ";
+                       op->print(llvm::dbgs());
+                      llvm::dbgs() << "\n  skipping this alloca...\n\n");
             break;
           }
         }
 
         if (isWriteOnly) {
+          LLVM_DEBUG(llvm::dbgs() << "  no reading op found for this alloca!\n");
+
           for (auto op : forwardSlice) {
             if (isa<memref::StoreOp>(op) || isa<npu::MovUBToUBWriteOp>(op) ||
                 isa<LLVM::StoreOp>(op)) {
+              LLVM_DEBUG(llvm::dbgs() << "  try to eliminate written op: ";
+                         op->print(llvm::dbgs());
+                         llvm::dbgs() << "\n");
               op->erase();
             }
           }
@@ -650,36 +683,9 @@ public:
       });
     }
 
-    // Step 4: Eliminate moving between UB buffers.
-    {
-      SmallVector<Operation *> toRemove;
-      getOperation()->walk([&](npu::MovUBToUBReadOp op) {
-        // NOTE: The result of `MovUBToUBReadOp` is readonly, so we can replace
-        // it with the source because both of them will be mapped as nram
-        // buffers. However, since the result is vector typed, which has value
-        // semantic, on the contray, the source has a pointer type, which is
-        // buffer semantic. So we must provide an operation to do this
-        // conversion, and we use `builtin.unrealized_conversion_cast` here for
-        // simpicitly, and this cast op will be emitted as a C-styled casting
-        // expression by the CppTarget. BTW, it seems to be better to define a
-        // new dialect for lowering the MLU intrinsics, and the operations in
-        // that dialect will all be bufferizer semantics, and the buffers should
-        // be allocated statically. Meanwhile, the dupicated memory moving
-        // between nram could also be eliminated easily by using some alias
-        // analysis tools.
-        OpBuilder builder(op);
-        auto castOp = builder.create<UnrealizedConversionCastOp>(
-            op.getLoc(), op.getType(), op.getSrcAddr());
-        op->replaceAllUsesWith(castOp->getResults());
-        toRemove.push_back(op);
-      });
-
-      for (auto op : toRemove)
-        op->erase();
-    }
-
-    // Dump the final operation
-    getOperation()->dump();
+    LLVM_DEBUG(llvm::dbgs() << "\n\nAfter write-only buffers elimination:\n\n";
+               getOperation()->print(llvm::dbgs());
+               llvm::dbgs() << "End of dump.\n\n");
   }
 };
 

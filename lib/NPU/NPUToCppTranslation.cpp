@@ -850,8 +850,30 @@ static LogicalResult printNPUOp(CppEmitter &emitter,
                                 npu::MovUBToUBReadOp movOp) {
   auto &os = emitter.ostream();
   auto vecTy = movOp.getRes().getType();
-
   Operation::result_range results = movOp->getResults();
+
+  assert(results.size() == 1);
+
+  if (movOp->hasOneUse()) {
+    auto user = movOp->getUsers().begin();
+    if (user->getPrevNode() == movOp.getOperation()) {
+      auto vecType = dyn_cast<VectorType>(results[0].getType());
+
+      if (failed(emitter.emitType(movOp.getLoc(), vecType.getElementType())))
+        return failure();
+      
+      os << "* " << emitter.getOrCreateName(results[0]) << " = (";
+
+      if (failed(emitter.emitType(movOp.getLoc(), vecType.getElementType())))
+        return failure();
+
+      os << "*)" << emitter.getOrCreateName(movOp.getSrcAddr());
+
+      return success();
+    }
+  }
+
+  
   if (!emitter.shouldDeclareVariablesAtTop()) {
     for (OpResult result : results) {
       if (failed(emitter.emitVariableDeclaration(result,
@@ -1042,16 +1064,36 @@ static LogicalResult printNPUOp(CppEmitter &emitter, npu::AtomicAddF32Op op) {
 // if so, replace it with the target nram buffer. Do this optimization will
 // save a temp nram buffer and a nram2nram memcpy.
 static bool reuseBuffer(CppEmitter &emitter, OpResult result) {
-  // if (!isa<VectorType>(result.getType()))
-  //   return false;
+  // FIXME(wcao): Enable this may cause the warnings for cnas, because of
+  // after loop unrolling and constant propagation, the offsets of memory
+  // operands in some instructions will be out of bound.
+  // To ensure the correctness, we just ignore above code right now.
+#if 0
+  auto vecType = dyn_cast<VectorType>(result.getType());
+  if (!vecType)
+    return false;
 
-  // auto nextOp = result.getOwner()->getNextNode();
-  // if (auto op = dyn_cast_or_null<npu::MovUBToUBWriteOp>(nextOp)) {
-  //   if (op.getValueToStore() == result) {
-  //     emitter.createValueName(result,
-  //     emitter.getOrCreateName(op.getDstAddr())); op->erase(); return true;
-  //   }
-  // }
+  auto nextOp = result.getOwner()->getNextNode();
+  if (auto op = dyn_cast_or_null<npu::MovUBToUBWriteOp>(nextOp)) {
+    if (op.getValueToStore() == result) {
+      assert(!emitter.shouldDeclareVariablesAtTop());
+      auto &os = emitter.ostream();
+
+      if (failed(emitter.emitType(result.getLoc(), vecType.getElementType())))
+        return false;
+      
+      os << "* " << emitter.getOrCreateName(result) << " = (";
+
+      if (failed(emitter.emitType(result.getLoc(), vecType.getElementType())))
+        return false;
+
+      os << "*)" << emitter.getOrCreateName(op.getDstAddr()) << ";\n"; 
+      op->erase(); // Make sure this op will not be emitted again.
+
+      return true;
+    }
+  }
+#endif
   return false;
 }
 

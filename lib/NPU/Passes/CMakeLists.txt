@@ -1,5 +1,5 @@
 add_mlir_dialect_library(MLIRNPUTransforms
-  TranslateNPUToLLVM.cpp
+  # TranslateNPUToLLVM.cpp
   NPUOptimization.cpp
 
   ADDITIONAL_HEADER_DIRS

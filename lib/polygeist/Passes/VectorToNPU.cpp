@@ -379,7 +379,8 @@ struct MemRefAllocaToNPULowering : public OpConversionPattern<memref::AllocaOp> 
     // get numElements
     // If the allocaOp's size is not multiple of 32(bytes), we should round up
     // it. For Example: 1 -> 32, 16 -> 32, 33 -> 64, and so on.
-    unsigned numElements = memrefType.getNumElements();
+    unsigned numElements = memrefType.getNumElements() * 
+        memrefType.getElementType().getIntOrFloatBitWidth() / 8;
     if (numElements % 32 != 0) {
       numElements = (numElements / 32 + 1) * 32;
     }
