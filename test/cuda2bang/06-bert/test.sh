@@ -48,7 +48,7 @@ OBJS=(
     ../kernels/add_bias.o
     ../kernels/add_bias_large.o
     ../kernels/add_input.o
-   # ../kernels/layernorm.o
+    ../kernels/layernorm.o
     ../kernels/reshape_384768_1238464.o
     ../kernels/softmax.o
     ../kernels/transpose.o

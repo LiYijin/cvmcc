@@ -27,6 +27,9 @@
 #include <memory>
 #include <optional>
 
+#define GEN_PASS_CLASSES
+#include "NPU/Passes/Passes.h.inc"
+
 #define DEBUG_TYPE "npu-opt"
 
 using namespace mlir;
@@ -600,13 +603,8 @@ struct NPULoadEliminationPattern : public RewritePattern {
   }
 };
 
-class NPUOptimizationPass
-    : public PassWrapper<NPUOptimizationPass, OperationPass<ModuleOp>> {
-public:
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NPUOptimizationPass)
-
-  NPUOptimizationPass() = default;
-  NPUOptimizationPass(const NPUOptimizationPass &pass) : PassWrapper(pass) {}
+struct NPUOptimizationPass
+    : public NPUOptimizationBase<NPUOptimizationPass> {
 
   void runOnOperation() override {
     MLIRContext *context = &getContext();
@@ -689,7 +687,6 @@ public:
                getOperation()->print(llvm::dbgs());
                llvm::dbgs() << "End of dump.\n\n");
   }
-
 };
 
 } // namespace
