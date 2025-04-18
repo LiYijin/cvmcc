@@ -25,6 +25,8 @@ namespace npu {
 //                              unsigned vectorizeSize = 1);
 
 std::unique_ptr<Pass> createNPUOptimizationPass();
+std::unique_ptr<Pass> createPreInlinerPass();
+std::unique_ptr<Pass> createPostInlinerPass();
 } // end namespace npu
 } // end namespace mlir
 

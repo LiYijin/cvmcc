@@ -535,6 +535,19 @@ struct NPUVReductionPattern : public RewritePattern {
 
         // The warp-reduction has been matched, now we can
         // replace these nested loops with a vector reduction op.
+        StringRef kind = "sum";
+        if (isa<arith::MaximumFOp, arith::MaxNumFOp>(defOp))
+          kind = "max";
+        else if (isa<arith::MinimumFOp, arith::MinNumFOp>(defOp))
+          kind = "min";
+
+        // By now, we can only solve the case when `blockSize` equals
+        // to `vectorSize`.
+        // TODO(wcao): Otherwise, we should do vector-reductions for
+        // `blockSize/vectorSize` times, and store each result back.
+        if (blockSize != vectorSize)
+          return failure();
+
         auto loc = outerLoop.getLoc();
         auto ptrType = LLVM::LLVMPointerType::get(rewriter.getContext(), 6);
         auto elemType = loadLhs.getType();
@@ -547,12 +560,6 @@ struct NPUVReductionPattern : public RewritePattern {
             loc, rewriter.getI64IntegerAttr(0));
         inputAddr = rewriter.create<LLVM::GEPOp>(loc, ptrType, elemType,
                                                  inputAddr, ValueRange{offset});
-
-        StringRef kind = "sum";
-        if (isa<arith::MaximumFOp, arith::MaxNumFOp>(defOp))
-          kind = "max";
-        else if (isa<arith::MinimumFOp, arith::MinNumFOp>(defOp))
-          kind = "min";
 
         auto input = rewriter.create<npu::MovUBToUBReadOp>(
             loc, VectorType::get(ArrayRef<int64_t>{blockSize}, elemType),
