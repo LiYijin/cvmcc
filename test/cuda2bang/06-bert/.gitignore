@@ -1,4 +1,4 @@
-src/bert
-*.o
 kernels/*.mlu
 kernels/*.log
+bin/
+obj/

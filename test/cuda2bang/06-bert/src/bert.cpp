@@ -364,9 +364,9 @@ std::vector<float> ReadFloatFromFile(const std::string &path) {
 }
 
 int main() {
-  auto model = ReadFloatFromFile("../data/bert_model_params.txt");
-  auto input = ReadFloatFromFile("../data/bert_input_params.txt");
-  auto expect_result = ReadFloatFromFile("../data/bert_expect_results.txt");
+  auto model = ReadFloatFromFile("data/bert_model_params.txt");
+  auto input = ReadFloatFromFile("data/bert_input_params.txt");
+  auto expect_result = ReadFloatFromFile("data/bert_expect_results.txt");
   std::vector<float> output_result(expect_result.size());
 
   auto network = new Bert(model.data());
@@ -386,7 +386,7 @@ int main() {
   }
   double avg_diff = diff / expect_result.size();
   printf("ave det is %.6lf\n", avg_diff);
-  if (avg_diff > 1e-2) {
+  if (!(avg_diff < 1e-2)) {
     printf("Result mismatch!\n");
     return 1;
   }
