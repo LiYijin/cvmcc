@@ -1,6 +1,6 @@
 #include "cuda_op.h"
 
-__inline__ __device__ float warpReduceSum(float val) {
+static __inline__ __device__ float warpReduceSum(float val) {
   // 使用 volatile 关键字保证共享内存访问的正确性
   __shared__ volatile float shared[1024];
   int lane = threadIdx.x % warpSize;
@@ -19,6 +19,7 @@ __inline__ __device__ float warpReduceSum(float val) {
   return shared[threadIdx.x - lane];
 }
 
+#pragma lower_to(_ZL14blockReduceSumf, "polygeist.block_reduce_sum")
 static __inline__ __device__ float blockReduceSum(float val) {
   static __shared__ float shared[32];
   int lane = threadIdx.x & 0x1f;

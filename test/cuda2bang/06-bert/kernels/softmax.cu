@@ -1,5 +1,11 @@
 #include "cuda_op.h"
 
+#pragma lower_to(_Z14blockReduceSumf, "polygeist.block_reduce_sum")
+extern __device__ float blockReduceSum(float);
+
+#pragma lower_to(_Z14blockReduceMaxf, "polygeist.block_reduce_max")
+extern __device__ float blockReduceMax(float);
+
 __global__ void softmax(float *qk_buf_, const float *attr_mask,
                         const float scalar)
 {
@@ -30,6 +36,7 @@ __global__ void softmax(float *qk_buf_, const float *attr_mask,
 
   // compute warpReduceMax(max_val)
   // The reson why here only need warpReduceMax is that the blockDim is 32, so warpReduceMax is enough.
+#if 0
   __shared__ volatile float shared[1024];
   int lane = tid % kWarpSize;
 
@@ -45,6 +52,10 @@ __global__ void softmax(float *qk_buf_, const float *attr_mask,
 
   max_val = shared[tid - lane];
   __syncthreads();
+#else
+  __syncthreads();
+  max_val = blockReduceMax(max_val);
+#endif
 
 
   float sum_val = 0.0f;
@@ -55,6 +66,7 @@ __global__ void softmax(float *qk_buf_, const float *attr_mask,
     sum_val = sum_val + qk[tid + i * kWarpSize];
   }
   
+#if 0
   // compute warpReduceSum(sum_val)
   shared[tid] = sum_val;
   __syncthreads();
@@ -66,6 +78,9 @@ __global__ void softmax(float *qk_buf_, const float *attr_mask,
     __syncthreads();
   }
   sum_val = shared[tid - lane];
+#else
+  sum_val = blockReduceSum(sum_val);
+#endif
 
   float mean_val;
   mean_val = 1.0f / (sum_val + 1e-6f);

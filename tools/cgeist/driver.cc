@@ -753,6 +753,8 @@ int main(int argc, char **argv) {
         pm.addPass(mlir::npu::createPreInlinerPass());
         pm.addPass(mlir::createInlinerPass({}, [](mlir::OpPassManager &mgr) {}));
         pm.addPass(mlir::npu::createPostInlinerPass());
+
+        pm.addPass(mlir::createSymbolDCEPass());
         
         mlir::OpPassManager &optPM2 = pm.nest<mlir::func::FuncOp>();
         optPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(

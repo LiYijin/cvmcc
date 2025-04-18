@@ -2571,6 +2571,20 @@ struct WrapAndReplaceBarrierPass
         rewriter.replaceOpWithNewOp<mlir::polygeist::BarrierOp>(
             op, scfParallelOpBlock->getArguments());
       });
+
+      // insert barriers after block reduce ops.
+      func.walk([&](Operation *op) {
+        if (isa<mlir::polygeist::BlockReduceSumOp,
+                mlir::polygeist::BlockReduceMaxOp>(op)) {
+          auto nextOp = op->getNextNode();
+          if (!nextOp || !isa<mlir::polygeist::BarrierOp>(nextOp)) {
+            rewriter.setInsertionPointAfter(op);
+            rewriter.create<mlir::polygeist::BarrierOp>(
+                op->getLoc(), scfParallelOpBlock->getArguments());
+          }
+        }
+      });
+
     }
     llvm::errs() << "WrapAndReplaceBarrierPass::runOnOperation(): after execute: \n";
     getOperation()->dump();

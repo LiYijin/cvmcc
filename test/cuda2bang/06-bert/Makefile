@@ -22,7 +22,7 @@ CXX_FLAG = -I$(INC_DIR) -I$(NEUWARE_HOME)/include -std=c++17 -fPIC -O3
 LINK_FLAG = -L$(NEUWARE_HOME)/lib64 -lstdc++ -lm -lcnrt -lcnnl
 
 # TODO: fix vectorization for layernorm
-VECTORIZE_SIZE_layernorm=1
+VECTORIZE_SIZE_layernorm=768
 VECTORIZE_SIZE=32
 
 BLOCK_SIZE_activate=384

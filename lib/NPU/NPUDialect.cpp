@@ -112,6 +112,7 @@ struct ScalarizeFusionOp : public OpRewritePattern<VFusionF32Op> {
 
   LogicalResult matchAndRewrite(VFusionF32Op fusionOp, PatternRewriter &rewriter) const override {
     auto src0 = fusionOp.getSrc0();
+
     auto src1 = scalarize(rewriter, fusionOp.getSrc1());
     auto src2 = scalarize(rewriter, fusionOp.getSrc2());
 
@@ -337,6 +338,12 @@ LogicalResult VRecipF32Op::canonicalize(VRecipF32Op recipOp, PatternRewriter &re
     return success();
   }
 
+  if (auto sqrtOp = operand.getDefiningOp<VSqrtF32Op>()) {
+    rewriter.replaceOpWithNewOp<npu::VRsqrtF32Op>(recipOp,
+        recipOp.getType(), sqrtOp.getOperand(), recipOp.getNumElems());
+    return success();
+  }
+
   auto scalarized = scalarize(rewriter, operand);
   if (succeeded(scalarized)) {
     auto loc = recipOp.getLoc();
@@ -421,11 +428,18 @@ void VSigmoidF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
 
 LogicalResult LoadF32Op::canonicalize(LoadF32Op loadF32, PatternRewriter &rewriter) {
   auto srcVec = loadF32.getSrcVector();
+
   if (auto movOutToUB = srcVec.getDefiningOp<npu::MovOutToUBOp>()) {
     // Using scalar load to replace this.
     auto srcAddr = movOutToUB.getSrcAddr();
     auto sLoad = rewriter.create<LLVM::LoadOp>(loadF32.getLoc(), loadF32.getType(), srcAddr);
     rewriter.replaceOp(loadF32, sLoad);
+    return success();
+  }
+
+  auto scalarized = scalarize(rewriter, srcVec);
+  if (succeeded(scalarized)) {
+    rewriter.replaceOp(loadF32, scalarized.value());
     return success();
   }
   return failure();

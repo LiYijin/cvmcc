@@ -77,11 +77,13 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include "polygeist/Dialect.h"
 #include "NPU/NPUDialect.h"
 #include "polygeist/Passes/VectorToNPU.h"
 #include "polygeist/Passes/GPUNPULowering.h"
 #include "NPU/MyDebug.h"
 #include <queue>
+#include <cassert>
 
 using namespace mlir;
 using namespace polygeist;
@@ -379,16 +381,33 @@ Operation *ConvertPolygeistToNPUPass::vectorizeMemrefStore(memref::StoreOp store
               "reduction pattern, should not vectorize.\n");
     return storeOp;
   }
+
+  MemRefType memrefType = storeOp.getMemRefType();
+  Type elementType = memrefType.getElementType();
+
+  OpBuilder builder(storeOp);
+  builder.setInsertionPoint(storeOp);
+
+  if (memrefType.getMemorySpaceAsInt() == 5 &&
+      memrefType.hasStaticShape() &&
+      memrefType.getNumElements() == 1) {
+
+    auto valueToStore = storeOp.getValueToStore();
+    if (isa<VectorType>(valueToStore.getType())) {
+      OpBuilder builder(storeOp);
+      valueToStore = builder.create<vector::ExtractOp>(storeOp.getLoc(), valueToStore, 0);
+      storeOp->getOpOperand(0).set(valueToStore);
+    }
+    return storeOp;
+  }
+
   Value vectorValueToStore = vectorizeOperand(storeOp.getValueToStore());
   if(!(vectorValueToStore.getType().isa<VectorType>())) {
     ICT_ERROR("ConvertPolygeistToNPU:vectorizeMemrefStore(): "
               "vectorValueToStore should be vector type!\n");
     exit(-1);
   }
-  OpBuilder builder(storeOp);
-  builder.setInsertionPoint(storeOp);
-  MemRefType memrefType = storeOp.getMemRefType();
-  Type elementType = memrefType.getElementType();
+  
   // Check if the memref type is already a vector type, if not, convert it.
   if (!elementType.isa<VectorType>()) {
     // Assuming single element vectorization for simplicity.
@@ -692,10 +711,13 @@ bool ConvertPolygeistToNPUPass::shouldVectorize(Operation *op) {
 }
 
 Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
-  assert(!isa<vector::TransferReadOp>(op) &&
-        "vector.transfer_read cannot be further vectorized");
-  assert(!isa<vector::TransferWriteOp>(op) &&
-        "vector.transfer_write cannot be further vectorized");
+  // assert(!isa<vector::TransferReadOp>(op) &&
+  //       "vector.transfer_read cannot be further vectorized");
+  // assert(!isa<vector::TransferWriteOp>(op) &&
+  //       "vector.transfer_write cannot be further vectorized");
+  if (isa<vector::TransferReadOp, vector::TransferWriteOp, vector::BroadcastOp>(op) ||
+      isa<npu::VReduceF32Op>(op))
+    return op;
 
   // Now, only process vectorization of memref.load, memref.store, addf.
   if (auto loadOp = llvm::dyn_cast<memref::LoadOp>(op)) 
@@ -1266,10 +1288,107 @@ void ConvertPolygeistToNPUPass::convertToLLVM() {
   }
 }
 
+static LogicalResult processBlockReduceOps(Operation *op) {
+  SmallVector<Operation*> blockReduceOps;
+
+  op->walk([&](Operation *innerOp) {
+    if (isa<polygeist::BlockReduceSumOp, polygeist::BlockReduceMaxOp>(innerOp)) {
+      blockReduceOps.push_back(innerOp);
+    }
+  });
+
+  for (auto reduceOp : blockReduceOps) {
+    if (!reduceOp->hasOneUse())
+      return failure();
+    
+    auto users = llvm::to_vector<>(reduceOp->getUsers());
+    auto storeOp = dyn_cast<memref::StoreOp>(users[0]);
+    if (!storeOp) return failure();
+
+    auto parOp = dyn_cast<scf::ParallelOp>(reduceOp->getParentOp());
+    if (!parOp || parOp != storeOp->getParentOp() ||
+        storeOp->getNextNode() != parOp.getRegion().front().getTerminator())
+      return failure();
+    
+    auto loc = reduceOp->getLoc();
+    auto input = reduceOp->getOperand(0);
+    auto dstAddr = storeOp.getMemref();
+    
+    auto memrefType = cast<MemRefType>(dstAddr.getType());
+    assert(memrefType.getRank() == 1 && memrefType.hasStaticShape());
+
+    auto shape = memrefType.getShape();
+    auto elemTy = memrefType.getElementType();
+    auto elemNum = memrefType.getNumElements();
+
+    // Temp buffer must be allocated on shared memory.
+    auto affineMap = AffineMap::getMultiDimIdentityMap(1, op->getContext());
+
+    auto newMemrefTy = MemRefType::get(
+          shape, elemTy, affineMap, /*addrSpace=*/5);
+
+    // Alloca another temp storage to hold the input data.
+    OpBuilder builder(parOp);
+    
+    Value tempAddr;
+    bool eraseParalellOp = false;
+     
+    if (auto loadOp = input.getDefiningOp<memref::LoadOp>()) {
+      tempAddr = loadOp.getMemref();
+      eraseParalellOp = true;
+    } else {
+      tempAddr = builder.create<memref::AllocaOp>(loc, newMemrefTy);
+    }
+    
+    // Insert a new storeOp to store input of reduction into temp addr.
+    builder.setInsertionPoint(storeOp);
+    builder.create<memref::StoreOp>(loc,
+        input, tempAddr, storeOp.getIndices());
+
+    // Create a vectorized reduction op after orignal parallel loop.
+    builder.setInsertionPointAfter(parOp);
+    
+    SmallVector<Value, 1> indices;
+    indices.push_back(builder.create<arith::ConstantOp>(loc, builder.getIndexAttr(0)));
+
+    auto vecType = VectorType::get(shape, elemTy);
+    auto memToVec = builder.create<vector::TransferReadOp>(
+          loc, vecType, tempAddr, indices, affineMap);
+    
+    auto reduced = builder.create<npu::VReduceF32Op>(
+          loc, elemTy, memToVec, elemNum, 
+          isa<polygeist::BlockReduceSumOp>(reduceOp) ? "sum" : "max");
+    
+    auto broadcasted = builder.create<vector::BroadcastOp>(
+          loc, vecType, reduced);
+    
+    builder.create<vector::TransferWriteOp>(loc, broadcasted, dstAddr, indices, affineMap);
+
+    // Remove reduce and store
+    storeOp->erase();
+    reduceOp->erase();
+    
+    // Remove the parallelOp if neccessary
+    if (eraseParalellOp)
+      parOp->erase();
+  }
+  
+  return success();
+}
+
 void ConvertPolygeistToNPUPass::runOnOperation() {
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): Before execute:\n");
   getOperation()->dump();
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): Before execute: end\n");
+
+  /// Processing the `polygeist.block_reduce_*` opearations.
+  if (failed(processBlockReduceOps(getOperation())))
+    return signalPassFailure();
+  
+  ICT_DEBUG("After processBlockReduceOps(): \n");
+  getOperation()->dump();
+  ICT_DEBUG("end dump\n");
+
   /// Vectorize.
   // TODO:: 可以先跳过包含scf.if 的func，这样简化一些
   getOperation()->walk([&](gpu::GPUFuncOp gpuFunc) {
