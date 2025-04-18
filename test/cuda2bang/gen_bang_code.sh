@@ -1,5 +1,13 @@
 #!/bin/bash
 
+if [ $# -lt 1 ]; then
+    echo "Usage: $0 <input_file>"
+    echo "Environment variables:"
+    echo "  POLYGEIST_VECTORIZE_SIZE: Vectorization width for kernel"
+    echo "  POLYGEIST_GPU_KERNEL_BLOCK_SIZE: Block size for GPU kernel"
+    exit 1
+fi
+
 INPUT=$1
 OUTPUT="${INPUT%.*}.mlu"
 DUMP_OUTPUT="${INPUT%.*}_${POLYGEIST_GPU_KERNEL_BLOCK_SIZE}.log"

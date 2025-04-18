@@ -69,32 +69,37 @@ struct ScalarizeBinaryPattern : public OpRewritePattern<VecF32Op> {
 
     auto scalarLhs = scalarize(rewriter, lhs);
     auto scalarRhs = scalarize(rewriter, rhs);
-    if (succeeded(scalarLhs) && succeeded(scalarRhs)) {
-      Value res;
-      lhs = scalarLhs.value();
-      rhs = scalarRhs.value();
 
-      if (std::is_same<VecF32Op, npu::VAddF32Op>().value) {
-        res = rewriter.create<arith::AddFOp>(op.getLoc(), lhs, rhs);
-      } else if (std::is_same<VecF32Op, npu::VSubF32Op>().value) {
-        res = rewriter.create<arith::SubFOp>(op.getLoc(), lhs, rhs);
-      } else {
-        assert((std::is_same<VecF32Op, npu::VMulF32Op>().value == true));
-        res = rewriter.create<arith::MulFOp>(op.getLoc(), lhs, rhs);
+    if (succeeded(scalarLhs)) {
+      lhs = scalarLhs.value();
+      rhs = scalarRhs.value_or(rhs);
+
+      if (!isa<VectorType>(rhs.getType())) {
+        Value res;
+        Type resTy = rhs.getType();
+
+        if (std::is_same<VecF32Op, npu::VAddF32Op>().value) {
+          res = rewriter.create<emitc::AddOp>(op.getLoc(), resTy, lhs, rhs);
+        } else if (std::is_same<VecF32Op, npu::VSubF32Op>().value) {
+          res = rewriter.create<emitc::SubOp>(op.getLoc(), resTy, lhs, rhs);
+        } else {
+          assert((std::is_same<VecF32Op, npu::VMulF32Op>().value == true));
+          res = rewriter.create<emitc::MulOp>(op.getLoc(), resTy, lhs, rhs);
+        }
+        rewriter.replaceOpWithNewOp<npu::MOVEVF32Op>(op, op.getType(), res, op.getNumElems());
+        return success();
       }
-      rewriter.replaceOpWithNewOp<npu::MOVEVF32Op>(op, op.getType(), res, op.getNumElems());
-      return success();
+
+      if (!std::is_same<VecF32Op, npu::VSubF32Op>().value) {
+        rewriter.replaceOpWithNewOp<VecF32Op>(op,
+          rhs, scalarLhs.value(), op.getNumElemsAttr());
+        return success();
+      }
     }
 
     if (succeeded(scalarRhs)) {
       rewriter.replaceOpWithNewOp<VecF32Op>(op,
           lhs, scalarRhs.value(), op.getNumElemsAttr());
-      return success();
-    }
-
-    if (succeeded(scalarLhs) && !std::is_same<VecF32Op, npu::VSubF32Op>().value) {
-      rewriter.replaceOpWithNewOp<VecF32Op>(op,
-          rhs, scalarLhs.value(), op.getNumElemsAttr());
       return success();
     }
 

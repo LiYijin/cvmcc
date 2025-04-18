@@ -749,7 +749,11 @@ int main(int argc, char **argv) {
           optPM.addPass(mlir::createLowerAffinePass());
         optPM.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
             canonicalizerConfig, {}, {}));
-        pm.addPass(mlir::createInlinerPass());
+        
+        pm.addPass(mlir::npu::createPreInlinerPass());
+        pm.addPass(mlir::createInlinerPass({}, [](mlir::OpPassManager &mgr) {}));
+        pm.addPass(mlir::npu::createPostInlinerPass());
+        
         mlir::OpPassManager &optPM2 = pm.nest<mlir::func::FuncOp>();
         optPM2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
             canonicalizerConfig, {}, {}));

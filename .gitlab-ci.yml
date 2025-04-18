@@ -44,7 +44,8 @@ test-bert:
     - build
   script:
     - cd test/cuda2bang/06-bert
-    - bash test.sh
+    - make -j
+    - make run
 
 test-resnet:
   stage: test
@@ -65,5 +66,5 @@ test-lstm:
     - build
   script:
     - cd test/cuda2bang/08-lstm
-    - make
+    - make -j
     - make run
