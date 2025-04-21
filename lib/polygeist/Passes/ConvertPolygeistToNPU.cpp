@@ -746,6 +746,10 @@ Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
     return vectorGeneralOp(rsqrtOp);
   if (auto sqrtOp = dyn_cast<math::SqrtOp>(op))
     return vectorGeneralOp(sqrtOp);
+  if (auto logOp = dyn_cast<math::LogOp>(op))
+    return vectorGeneralOp(logOp);
+  if (auto absOp = dyn_cast<math::AbsFOp>(op))
+    return vectorGeneralOp(absOp);
   if (auto funcCallOp = dyn_cast<func::CallOp>(op))
     return vectorFuncCallOp(funcCallOp);   // Now, should not reach here.
   return nullptr;
@@ -1500,17 +1504,21 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       target.addIllegalDialect<mlir::vector::VectorDialect>();
       target.addIllegalOp<mlir::gpu::BlockIdOp, mlir::gpu::ThreadIdOp>();
       target.addIllegalOp<mlir::memref::AllocaOp>();
-      target.addIllegalOp<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp>();
+      target.addIllegalOp<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp,
+                          arith::SIToFPOp, arith::UIToFPOp,
+                          arith::FPToSIOp, arith::FPToUIOp>();
       target.addDynamicallyLegalOp<arith::IndexCastOp>([](arith::IndexCastOp castOp) {
         return (isa<IndexType>(castOp.getType()) || isa<IndexType>(castOp.getIn().getType()));
       });
 
       target.addIllegalDialect<mlir::polygeist::PolygeistDialect>();
 
-      // FIXME(wcao): It's better to put arith to emitc conversion to the last stage
+      // FIXME(wcao): It's better to put arith/math to emitc conversion to the last stage
       // before mlu code generation.
       target.addIllegalOp<arith::AddFOp, arith::SubFOp, 
-                          arith::MulFOp, arith::DivFOp, arith::RemFOp>();
+                          arith::MulFOp, arith::DivFOp, arith::RemFOp,
+                          arith::NegFOp>();
+      target.addIllegalDialect<mlir::math::MathDialect>();
 
       if (failed(
               applyPartialConversion(gpuFunc, target, std::move(patterns)))) {

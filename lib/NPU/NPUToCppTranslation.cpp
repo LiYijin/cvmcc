@@ -1119,6 +1119,8 @@ static LogicalResult printNPUUnaryOp(CppEmitter &emitter, OpTy npuUOp) {
           .Case("vsigmoid_f32", "__bang_active_sigmoid")
           .Case("vsqrt_f32", "__bang_active_sqrthp")
           .Case("vrsqrt_f32", "__bang_active_rsqrthp")
+          .Case("vabs_f32", "__bang_active_abs")
+          .Case("vlog_f32", "__bang_active_loghp")
           .Case("movev_f32", "__bang_move") // FIXME
           .Default("");                     // TODO
 
@@ -1236,7 +1238,8 @@ DEFINE_NPU_UNARYOP_EMITTER(npu::VRecipF32Op)
 DEFINE_NPU_UNARYOP_EMITTER(npu::VSigmoidF32Op)
 DEFINE_NPU_UNARYOP_EMITTER(npu::VSqrtF32Op)
 DEFINE_NPU_UNARYOP_EMITTER(npu::VRsqrtF32Op)
-// DEFINE_NPU_UNARYOP_EMITTER(npu::MOVEVF32Op)
+DEFINE_NPU_UNARYOP_EMITTER(npu::VAbsF32Op)
+DEFINE_NPU_UNARYOP_EMITTER(npu::VLogF32Op)
 
 #undef DEFINE_NPU_UNARYOP_EMITTER
 
@@ -2447,7 +2450,8 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
                 npu::MOVEVF32Op, npu::BlockIdOp, npu::BlockNumOp,
                 npu::LoadF32Op, npu::AtomicAddF32Op, npu::MlpOp,
                 npu::TransposeOp, npu::ReshapeFilterOp, npu::AllocaOp,
-                npu::VReduceF32Op, npu::VFusionF32Op>(
+                npu::VReduceF32Op, npu::VFusionF32Op,
+                npu::VAbsF32Op, npu::VLogF32Op>(
               [&](auto op) { return printNPUOp(*this, op); })
           .Default([&](Operation *) {
             return op.emitOpError("unable to find printer for op");

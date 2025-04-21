@@ -141,6 +141,20 @@ def VSqrtF32Op : NPU_Op<"vsqrt_f32", [Pure]> {
   ];
 }
 
+def VLogF32Op : NPU_Op<"vlog_f32", [Pure]> {
+  let summary = "Vector float32 log operation.";
+
+  let arguments = (ins AnyVector:$operand, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+}
+
+def VAbsF32Op : NPU_Op<"vabs_f32", [Pure]> {
+  let summary = "Vector float32 abs operation.";
+
+  let arguments = (ins AnyVector:$operand, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+}
+
 def SSQRTF32Op : NPU_Op<"ssqrt_f32", [Pure]> {
   let summary = "Scalar float32 sqrt operation";
   let description = [{
@@ -153,6 +167,13 @@ def SSQRTF32Op : NPU_Op<"ssqrt_f32", [Pure]> {
   let builders = [
     OpBuilder<(ins "Value":$operand)>
   ];
+}
+
+def SRecipF32Op : NPU_Op<"srecip_f32", [Pure]> {
+  let summary = "Scalar float32 reciprocal operation";
+
+  let arguments = (ins F32:$operand);
+  let results = (outs F32:$res);
 }
 
 def VMaxF32Op : NPU_Op<"vmax_f32", [Pure]> {
