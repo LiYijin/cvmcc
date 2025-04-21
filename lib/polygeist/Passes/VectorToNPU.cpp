@@ -106,7 +106,8 @@ struct VectorTransferReadToNPULowering
       exit(-1);
     }
     auto forOp = op->getParentOfType<scf::ForOp>();
-    CHECK_NULLPTR(forOp);
+    if (!forOp) return nullptr;
+
     auto parentForOp = forOp->getParentOfType<scf::ForOp>();
     while (parentForOp != nullptr) {
       forOp = parentForOp;
@@ -181,6 +182,19 @@ struct VectorTransferReadToNPULowering
     // Find all users() and user chains in the outermost scf.for InductionVar to
     // see if there is an offset for this readOp.
     scf::ForOp outMostForOp = getOutMostScfForOpOfOp(readOp);
+    
+    if (!outMostForOp) {
+      if (srcPtrAddrspace == 1 || srcPtrAddrspace == 0) {
+        rewriter.replaceOpWithNewOp<mlir::npu::MovOutToUBOp>(
+          readOp, vecValue.getType(), gepOp, numElements);
+        return success();
+      }
+      assert(srcPtrAddrspace == 6);
+      rewriter.replaceOpWithNewOp<mlir::npu::MovUBToUBReadOp>(
+        readOp, vecValue.getType(), gepOp, numElements);
+      return success();
+    }
+
     CHECK_NULLPTR(outMostForOp);
     auto outMostInductionVar = outMostForOp.getInductionVar();
 
@@ -817,6 +831,25 @@ struct ArithBinOpToEmitCLowering : public OpConversionPattern<SrcOpTy> {
   }
 };
 
+struct VectorExtractToNPULowering : public OpConversionPattern<vector::ExtractOp> {
+  using OpConversionPattern::OpConversionPattern;
+  
+  LogicalResult
+  matchAndRewrite(vector::ExtractOp extractOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    if (extractOp.hasDynamicPosition())
+      return failure();
+   
+    auto indices = extractOp.getStaticPosition();
+    if (indices.size() != 1 || indices[0] != 0)
+      return failure();
+    
+    rewriter.replaceOpWithNewOp<npu::LoadF32Op>(
+        extractOp, extractOp.getType(), adaptor.getVector());
+    return success();
+  }
+};
+
 // NOTE:: This function only processes vector transfer ops(i.e. read data from
 // global memory or write data to global memory). Because the typeConverter will
 // convert MemRef type to llvm.ptr with addrspace 1.
@@ -826,6 +859,7 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                VectorTransferReadToNPULowering,
                VectorTransferWriteToNPULowering,
                vectorBroadcastToNPULowering,
+               VectorExtractToNPULowering,
                ArithAddFToNPULowering, 
                ArithSubFToNPULowering,
                ArithMulFToNPULowering,

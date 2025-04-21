@@ -13,7 +13,9 @@ include "Dialect.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 include "mlir/Interfaces/ViewLikeInterface.td"
 include "mlir/Interfaces/ControlFlowInterfaces.td"
+include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/IR/SymbolInterfaces.td"
+include "mlir/IR/OpBase.td"
 
 include "mlir/Dialect/LLVMIR/LLVMOpBase.td"
 include "mlir/Dialect/LLVMIR/LLVMInterfaces.td"
@@ -258,5 +260,19 @@ def TypeAlignOp : Polygeist_Op<"typeAlign", [Pure]> {
   let results = (outs AnyType : $result);
   let hasFolder = 1;
   let hasCanonicalizer = 1;
+}
+
+def BlockReduceSumOp : Polygeist_Op<"block_reduce_sum",
+    [SameOperandsAndResultType]> {
+  let summary = "Perform a block level sum reduction.";
+  let arguments = (ins AnyType : $input);
+  let results = (outs AnyType : $result);
+}
+
+def BlockReduceMaxOp : Polygeist_Op<"block_reduce_max",
+    [SameOperandsAndResultType]> {
+  let summary = "Perform a block level maximum reduction.";
+  let arguments = (ins AnyType : $input);
+  let results = (outs AnyType : $result);
 }
 #endif // POLYGEIST_OPS

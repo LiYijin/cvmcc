@@ -1115,9 +1115,10 @@ static LogicalResult printNPUUnaryOp(CppEmitter &emitter, OpTy npuUOp) {
       llvm::StringSwitch<StringRef>(npuUOp->getName().stripDialect())
           .Case("vtanh_f32", "__bang_active_tanh")
           .Case("vexp_f32", "__bang_active_exp")
-          .Case("vrecip_f32", "__bang_active_recip")
+          .Case("vrecip_f32", "__bang_active_reciphp")
           .Case("vsigmoid_f32", "__bang_active_sigmoid")
-          .Case("vsqrt_f32", "__bang_active_sqrt")
+          .Case("vsqrt_f32", "__bang_active_sqrthp")
+          .Case("vrsqrt_f32", "__bang_active_rsqrthp")
           .Case("movev_f32", "__bang_move") // FIXME
           .Default("");                     // TODO
 
@@ -1234,6 +1235,7 @@ DEFINE_NPU_UNARYOP_EMITTER(npu::VTanhF32Op)
 DEFINE_NPU_UNARYOP_EMITTER(npu::VRecipF32Op)
 DEFINE_NPU_UNARYOP_EMITTER(npu::VSigmoidF32Op)
 DEFINE_NPU_UNARYOP_EMITTER(npu::VSqrtF32Op)
+DEFINE_NPU_UNARYOP_EMITTER(npu::VRsqrtF32Op)
 // DEFINE_NPU_UNARYOP_EMITTER(npu::MOVEVF32Op)
 
 #undef DEFINE_NPU_UNARYOP_EMITTER
@@ -2439,7 +2441,8 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
           // NPU ops.
           .Case<npu::MovOutToUBOp, npu::MovUBToOutOp, npu::MovUBToUBWriteOp,
                 npu::MovUBToUBReadOp, npu::VAddF32Op, npu::VSubF32Op,
-                npu::VMulF32Op, npu::VTanhF32Op, npu::VExpF32Op, npu::VSqrtF32Op,
+                npu::VMulF32Op, npu::VTanhF32Op, npu::VExpF32Op,
+                npu::VSqrtF32Op, npu::VRsqrtF32Op,
                 npu::VRecipF32Op, npu::VSigmoidF32Op, npu::VMaxF32Op,
                 npu::MOVEVF32Op, npu::BlockIdOp, npu::BlockNumOp,
                 npu::LoadF32Op, npu::AtomicAddF32Op, npu::MlpOp,

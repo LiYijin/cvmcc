@@ -14,6 +14,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 
 #include <memory>
 
@@ -54,9 +55,21 @@ struct PostInlinerPass : public PassWrapper<PostInlinerPass, OperationPass<Modul
 
   void runOnOperation() override {
     IRRewriter builder(&getContext());
+    // Step 1: Convert `polygeist::BarrierOp` back to `nvvm::Barrier0`
     getOperation()->walk([&](polygeist::BarrierOp op) {
       builder.setInsertionPoint(op);
       builder.replaceOpWithNewOp<NVVM::Barrier0Op>(op);
+    });
+
+    // Step 2: Mark the cuda kernel function as public, to avoid be removed 
+    // by SymbolDCE pass.
+    getOperation()->walk([](func::FuncOp funcOp) {
+      if (funcOp.getCallableRegion()) {
+        auto linkageAttr = funcOp->getAttrOfType<LLVM::LinkageAttr>("llvm.linkage");
+        if (linkageAttr && linkageAttr.getLinkage() == LLVM::Linkage::External) {
+          funcOp.setVisibility(mlir::SymbolTable::Visibility::Public);
+        }
+      }
     });
   }
 };
