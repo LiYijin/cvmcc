@@ -1482,6 +1482,7 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       //     [&](IndexType type) { return IntegerType::get(type.getContext(), 64); });
 
       populateVectorToNPUPatterns(patterns, getContext(), TransferConverter);
+      populateLowerToEmitCPatterns(patterns, getContext(), TransferConverter);
       populatePolygeistToLLVMConversionPatterns(TransferConverter, patterns);
 
       LLVMConversionTarget target(getContext());

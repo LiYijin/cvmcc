@@ -575,6 +575,56 @@ static LogicalResult printOperation(CppEmitter &emitter,
   return success();
 }
 
+// Check whether `result` is only used to be stored into another nram buffer,
+// if so, replace it with the target nram buffer. Do this optimization will
+// save a temp nram buffer and a nram2nram memcpy.
+static bool reuseBuffer(CppEmitter &emitter, OpResult result) {
+  auto vecType = dyn_cast<VectorType>(result.getType());
+  if (!vecType)
+    return false;
+  
+  // FIXME(wcao): Enable this may cause the warnings for cnas, because of
+  // after loop unrolling and constant propagation, the offsets of memory
+  // operands in some instructions will be out of bound.
+  // To ensure the correctness, we just ignore above code right now.
+  if (!result.getOwner()->getParentOfType<scf::ForOp>()) {
+    auto nextOp = result.getOwner()->getNextNode();
+    if (auto op = dyn_cast_or_null<npu::MovUBToUBWriteOp>(nextOp)) {
+      if (op.getValueToStore() == result) {
+        assert(!emitter.shouldDeclareVariablesAtTop());
+        auto &os = emitter.ostream();
+
+        if (failed(emitter.emitType(result.getLoc(), vecType.getElementType())))
+          return false;
+        
+        os << "* " << emitter.getOrCreateName(result) << " = (";
+
+        if (failed(emitter.emitType(result.getLoc(), vecType.getElementType())))
+          return false;
+
+        os << "*)" << emitter.getOrCreateName(op.getDstAddr()) << ";\n"; 
+        op->erase(); // Make sure this op will not be emitted again.
+
+        return true;
+      }
+    }
+  }
+
+  // Reuse nram buffers via loop iterations.
+  if (result.hasOneUse()) {
+    auto& opOperand = *result.use_begin();
+    auto* userOp = opOperand.getOwner();
+    if (isa<scf::YieldOp>(userOp) && isa<scf::ForOp>(userOp->getParentOp())) {
+      auto forOp = userOp->getParentOfType<scf::ForOp>();
+      auto varName = emitter.getOrCreateName(forOp.getResult(opOperand.getOperandNumber()));
+      emitter.createValueName(result, varName);
+      return true;
+    }
+  }
+
+  return false;
+}
+
 static LogicalResult printLLVMLdStOp(CppEmitter &emitter, LLVM::LoadOp loadOp) {
   auto &os = emitter.ostream();
   auto loc = loadOp.getLoc();
@@ -588,7 +638,8 @@ static LogicalResult printLLVMLdStOp(CppEmitter &emitter, LLVM::LoadOp loadOp) {
   if (auto vecType = dyn_cast<VectorType>(resultType)) {
     auto eltType = vecType.getElementType();
     auto result = loadOp->getResult(0);
-    if (!emitter.shouldDeclareVariablesAtTop()) {
+    if (!emitter.shouldDeclareVariablesAtTop() &&
+        !reuseBuffer(emitter, result)) {
       if (failed(emitter.emitVariableDeclaration(result, true)))
         return failure();
     }
@@ -805,7 +856,7 @@ static LogicalResult printLLVMGEPOp(CppEmitter &emitter,
 static LogicalResult printNPUOp(CppEmitter &emitter, npu::VMaxF32Op maxOp) {
   auto &os = emitter.ostream();
   auto result = maxOp->getResult(0);
-  if (!emitter.shouldDeclareVariablesAtTop()) {
+  if (!emitter.shouldDeclareVariablesAtTop() && !reuseBuffer(emitter, result)) {
     if (failed(emitter.emitVariableDeclaration(result, true)))
       return failure();
   }
@@ -850,27 +901,41 @@ static LogicalResult printNPUOp(CppEmitter &emitter,
                                 npu::MovUBToUBReadOp movOp) {
   auto &os = emitter.ostream();
   auto vecTy = movOp.getRes().getType();
+  auto srcAddr = movOp.getSrcAddr();
+
   Operation::result_range results = movOp->getResults();
 
   assert(results.size() == 1);
 
-  if (movOp->hasOneUse()) {
-    auto user = movOp->getUsers().begin();
-    if (user->getPrevNode() == movOp.getOperation()) {
-      auto vecType = dyn_cast<VectorType>(results[0].getType());
+  bool canFold = true;
 
-      if (failed(emitter.emitType(movOp.getLoc(), vecType.getElementType())))
-        return failure();
-      
-      os << "* " << emitter.getOrCreateName(results[0]) << " = (";
+  for (auto user : movOp->getUsers()) {
+    if (user->getBlock() == movOp->getBlock()) {
+      auto prevOp = user->getPrevNode();
+      while (prevOp && !llvm::is_contained(srcAddr.getUsers(), prevOp)) {
+        prevOp = prevOp->getPrevNode();
+      }
 
-      if (failed(emitter.emitType(movOp.getLoc(), vecType.getElementType())))
-        return failure();
-
-      os << "*)" << emitter.getOrCreateName(movOp.getSrcAddr());
-
-      return success();
+      if (prevOp != movOp.getOperation()) {
+        canFold = false;
+        break;
+      }
     }
+  }
+
+  if (canFold) {
+    auto vecType = dyn_cast<VectorType>(results[0].getType());
+
+    if (failed(emitter.emitType(movOp.getLoc(), vecType.getElementType())))
+      return failure();
+        
+    os << "* " << emitter.getOrCreateName(results[0]) << " = (";
+
+    if (failed(emitter.emitType(movOp.getLoc(), vecType.getElementType())))
+      return failure();
+
+    os << "*)" << emitter.getOrCreateName(movOp.getSrcAddr());
+    return success();
   }
 
   
@@ -903,7 +968,8 @@ static LogicalResult printNPUOp(CppEmitter &emitter,
                                 npu::MovOutToUBOp movOutToUBOp) {
   raw_ostream &os = emitter.ostream();
   Operation::result_range results = movOutToUBOp->getResults();
-  if (!emitter.shouldDeclareVariablesAtTop()) {
+  if (!emitter.shouldDeclareVariablesAtTop() &&
+      !reuseBuffer(emitter, results[0])) {
     for (OpResult result : results) {
       if (failed(emitter.emitVariableDeclaration(result,
                                                  /*trailingSemicolon=*/true)))
@@ -1058,43 +1124,6 @@ static LogicalResult printNPUOp(CppEmitter &emitter, npu::AtomicAddF32Op op) {
      << emitter.getOrCreateName(dstAddr) << ", "
      << emitter.getOrCreateName(valueToAdd) << ", " << numElems << ")";
   return success();
-}
-
-// Check whether `result` is only used to be stored into another nram buffer,
-// if so, replace it with the target nram buffer. Do this optimization will
-// save a temp nram buffer and a nram2nram memcpy.
-static bool reuseBuffer(CppEmitter &emitter, OpResult result) {
-  // FIXME(wcao): Enable this may cause the warnings for cnas, because of
-  // after loop unrolling and constant propagation, the offsets of memory
-  // operands in some instructions will be out of bound.
-  // To ensure the correctness, we just ignore above code right now.
-#if 0
-  auto vecType = dyn_cast<VectorType>(result.getType());
-  if (!vecType)
-    return false;
-
-  auto nextOp = result.getOwner()->getNextNode();
-  if (auto op = dyn_cast_or_null<npu::MovUBToUBWriteOp>(nextOp)) {
-    if (op.getValueToStore() == result) {
-      assert(!emitter.shouldDeclareVariablesAtTop());
-      auto &os = emitter.ostream();
-
-      if (failed(emitter.emitType(result.getLoc(), vecType.getElementType())))
-        return false;
-      
-      os << "* " << emitter.getOrCreateName(result) << " = (";
-
-      if (failed(emitter.emitType(result.getLoc(), vecType.getElementType())))
-        return false;
-
-      os << "*)" << emitter.getOrCreateName(op.getDstAddr()) << ";\n"; 
-      op->erase(); // Make sure this op will not be emitted again.
-
-      return true;
-    }
-  }
-#endif
-  return false;
 }
 
 // Generic emitter for npu unary operations.
@@ -1663,6 +1692,11 @@ static LogicalResult printOperation(CppEmitter &emitter, scf::ForOp forOp) {
   auto genMoveNRam = [&](Value dst, Value src) -> LogicalResult {
     if (dst.getType() != src.getType())
       return failure();
+    
+    auto srcName = emitter.getOrCreateName(src);
+    auto dstName = emitter.getOrCreateName(dst);
+    if (srcName == dstName)
+      return success();
 
     if (auto vecType = dyn_cast<VectorType>(dst.getType())) {
       os << "__memcpy(" << emitter.getOrCreateName(dst) << ", "
@@ -1679,6 +1713,13 @@ static LogicalResult printOperation(CppEmitter &emitter, scf::ForOp forOp) {
 
   if (!emitter.shouldDeclareVariablesAtTop()) {
     for (OpResult result : results) {
+      auto init = forOp.getInitArgs()[result.getResultNumber()];
+      if (isa<VectorType>(result.getType()) && init.hasOneUse()) {
+        // Reuse the nram buffer is init arg has only one use.
+        emitter.createValueName(result, emitter.getOrCreateName(init));
+        break;
+      }
+
       if (failed(emitter.emitVariableDeclaration(result,
                                                  /*trailingSemicolon=*/true)))
         return failure();

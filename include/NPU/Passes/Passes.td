@@ -29,6 +29,7 @@ def NPUOptimization : Pass<"npu-misc-opt", "mlir::ModuleOp"> {
     "mlir::npu::NPUDialect",
     "mlir::scf::SCFDialect",
     "mlir::arith::ArithDialect",
+    "mlir::math::MathDialect",
     "mlir::emitc::EmitCDialect"
   ];
 }
