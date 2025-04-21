@@ -19,7 +19,10 @@ class Pass;
 /// Collect a set of patterns to lower Vector ops to NPU ops that map to LLVM
 /// intrinsics.
 void populateVectorToNPUPatterns(RewritePatternSet &patterns,
-                                    MLIRContext &ctx, const LLVMTypeConverter &typeConverter);
+        MLIRContext &ctx, const LLVMTypeConverter &typeConverter);
+
+void populateLowerToEmitCPatterns(RewritePatternSet &patterns,
+        MLIRContext &ctx, const TypeConverter &typeConverter);
 
 } // namespace mlir
 

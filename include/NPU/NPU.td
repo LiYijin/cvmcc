@@ -10,6 +10,7 @@
 include "mlir/IR/EnumAttr.td"
 include "mlir/IR/OpBase.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
+include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Dialect/LLVMIR/LLVMOpBase.td"
 
 def NPU_Dialect : Dialect {
@@ -111,6 +112,8 @@ def VExpF32Op : NPU_Op<"vexp_f32", [Pure]> {
   let builders = [
     OpBuilder<(ins "Value":$operand, "IntegerAttr":$numElems)>
   ];
+
+  let hasCanonicalizer = 1;
 }
 
 def VRsqrtF32Op : NPU_Op<"vrsqrt_f32", [Pure]> {
@@ -125,6 +128,8 @@ def VRsqrtF32Op : NPU_Op<"vrsqrt_f32", [Pure]> {
   let builders = [
     OpBuilder<(ins "Value":$operand, "IntegerAttr":$numElems)>
   ];
+
+  let hasCanonicalizer = 1;
 }
 
 def VSqrtF32Op : NPU_Op<"vsqrt_f32", [Pure]> {
@@ -139,9 +144,29 @@ def VSqrtF32Op : NPU_Op<"vsqrt_f32", [Pure]> {
   let builders = [
     OpBuilder<(ins "Value":$operand, "IntegerAttr":$numElems)>
   ];
+
+  let hasCanonicalizer = 1;
 }
 
-def SSQRTF32Op : NPU_Op<"ssqrt_f32", [Pure]> {
+def VLogF32Op : NPU_Op<"vlog_f32", [Pure]> {
+  let summary = "Vector float32 log operation.";
+
+  let arguments = (ins AnyVector:$operand, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let hasCanonicalizer = 1;
+}
+
+def VAbsF32Op : NPU_Op<"vabs_f32", [Pure]> {
+  let summary = "Vector float32 abs operation.";
+
+  let arguments = (ins AnyVector:$operand, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let hasCanonicalizer = 1;
+}
+
+def SSQRTF32Op : NPU_Op<"ssqrt_f32", [Pure, SameOperandsAndResultType]> {
   let summary = "Scalar float32 sqrt operation";
   let description = [{
     The `ssqrt_f32` operation compute sqrt value of input scalar.
@@ -149,10 +174,13 @@ def SSQRTF32Op : NPU_Op<"ssqrt_f32", [Pure]> {
 
   let arguments = (ins F32:$operand);
   let results = (outs F32:$res);
+}
 
-  let builders = [
-    OpBuilder<(ins "Value":$operand)>
-  ];
+def SSigmoidF32Op : NPU_Op<"ssigmoid_f32", [Pure, SameOperandsAndResultType]> {
+  let summary = "Scalar float32 sigmoid operation";
+
+  let arguments = (ins F32:$operand);
+  let results = (outs F32:$res);
 }
 
 def VMaxF32Op : NPU_Op<"vmax_f32", [Pure]> {
@@ -181,6 +209,8 @@ def VTanhF32Op : NPU_Op<"vtanh_f32", [Pure]> {
   let builders = [
     OpBuilder<(ins "Value":$operand, "IntegerAttr":$numElems)>
   ];
+
+  let hasCanonicalizer = 1;
 }
 
 def VSigmoidF32Op : NPU_Op<"vsigmoid_f32", [Pure]> {
@@ -195,6 +225,8 @@ def VSigmoidF32Op : NPU_Op<"vsigmoid_f32", [Pure]> {
   let builders = [
     OpBuilder<(ins "Value":$operand, "IntegerAttr":$numElems)>
   ];
+
+  let hasCanonicalizer = 1;
 }
 
 def VRecipF32Op : NPU_Op<"vrecip_f32", [Pure]> {

@@ -15,6 +15,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/FormatVariadic.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -24,6 +25,7 @@
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Transforms/DialectConversion.h"
 #include "NPU/MyDebug.h"
+
 #include <queue>
 
 using namespace mlir;
@@ -594,177 +596,42 @@ struct ArithMaxNumFToNPULowering : public OpConversionPattern<arith::MaxNumFOp> 
 // The other unary instructions should translate separately, such as:
 // math.sqrt(there is Ascend scalar instruction for sqrt).
 template <typename SourceOp, typename TargetOp>
-struct ArithUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
+struct MathUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
   using OpConversionPattern<SourceOp>::OpConversionPattern;
-  ArithUnaryOpToNPULowering(const LLVMTypeConverter &typeConverter,
+  MathUnaryOpToNPULowering(const LLVMTypeConverter &typeConverter,
                             MLIRContext *ctx)
       : OpConversionPattern<SourceOp>(typeConverter, ctx) {}
   LogicalResult
   matchAndRewrite(SourceOp unaryOp, typename SourceOp::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
-    ICT_DEBUG("ArithUnaryOpToNPULowering: process op: \n");
+    ICT_DEBUG("MathUnaryOpToNPULowering: process op: \n");
     unaryOp.dump();
     // QUESTION: Here should use adaptor.getOperand() or unaryOp.getOperand()?
     auto operandValue = unaryOp.getOperand();
     auto operandType = operandValue.getType();
     auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
     if (!operandVecType) {
-      ICT_DEBUG("ArithUnaryOpToNPULowering: met scalar unary op, need vector help process.\n");
-#if 0
-      // using vector unit to help processing scalar unary op.
-      // For example:
-      //    a = math.exp(b);
-      // ->
-      //    b_ub = npu.movevf32(b);
-      //    a_ub = npu.vexp_f32(b_ub);
-      //    a = npu.loadf32 a_ub[0];
-      Location loc = unaryOp.getLoc();
-      // Using least vector size: 8.
-      Type vectorType = VectorType::get({8}, operandType);
-      auto movevF32Op = rewriter.create<mlir::npu::MOVEVF32Op>(
-          loc, vectorType, operandValue, rewriter.getI32IntegerAttr(8));
-      auto vecComputeOp = rewriter.create<TargetOp>(
-          loc, movevF32Op.getRes(), rewriter.getI32IntegerAttr(8));
-      auto scalar = rewriter.create<mlir::npu::LoadF32Op>(
-          loc, operandType, vecComputeOp.getRes());
-      rewriter.replaceOp(unaryOp, scalar);
-#else
-      auto loc = unaryOp.getLoc();
-      StringRef opName = unaryOp->getName().stripDialect();
-      StringAttr callee;
-      bool isRSqrt = opName == "rsqrt";
-
-      if (isRSqrt)
-        opName = "sqrt";
-
-      if (operandType.isF32()) {
-        callee = rewriter.getStringAttr(Twine(opName, "f"));
-      } else {
-        callee = rewriter.getStringAttr(opName);
-      }
-
-      auto newOp = rewriter.create<mlir::emitc::CallOp>(
-          loc, unaryOp->getResultTypes(), callee, ArrayAttr{}, ArrayAttr{}, unaryOp->getOperands());
-      
-      if (isRSqrt) {
-        rewriter.replaceOpWithNewOp<arith::DivFOp>(unaryOp,
-            rewriter.create<arith::ConstantOp>(loc, rewriter.getFloatAttr(operandType, 1.0)),
-            newOp.getResult(0));
-      } else {
-        rewriter.replaceOp(unaryOp, newOp);
-      }
-#endif
-      return success();
+      return failure();
     }
 
     // Normally process vector unary op.
     if (operandVecType.getShape().size() != 1) {
-      ICT_ERROR("ArithUnaryOpToNPULowering: vector shape size is not 1\n");
+      ICT_ERROR("MathUnaryOpToNPULowering: vector shape size is not 1\n");
       exit(-1);
     }
     auto numElements = operandVecType.getShape()[0];
     rewriter.replaceOpWithNewOp<TargetOp>(
-        unaryOp, operandValue, rewriter.getI32IntegerAttr(numElements));
+        unaryOp, operandVecType, operandValue, numElements);
     return success();
   }
 };
 
-using MathExpToNPULowering = ArithUnaryOpToNPULowering<math::ExpOp, npu::VExpF32Op>;
-using MathTanhToNPULowering = ArithUnaryOpToNPULowering<math::TanhOp, npu::VTanhF32Op>;
-using MathRsqrtToNPULowering = ArithUnaryOpToNPULowering<math::RsqrtOp, npu::VRsqrtF32Op>;
-using MathSqrtToNPULowering = ArithUnaryOpToNPULowering<math::SqrtOp, npu::VSqrtF32Op>;
-
-#if 0
-// For math.rsqrt 's scalar mode, we choose to use llvm.sqrt and llvm.fdiv, i.e.
-// use scalar unit compute sqrt, then div(1.0, sqrt_result), because this is
-// more accurate(than using vector unit to compute rsqrt directly). So we
-// process it separately, not using the template
-// class(ArithUnaryOpToNPULowering).
-struct MathRsqrtToNPULowering : public OpConversionPattern<math::RsqrtOp> {
-  using OpConversionPattern<math::RsqrtOp>::OpConversionPattern;
-  MathRsqrtToNPULowering(const LLVMTypeConverter &typeConverter,
-                            MLIRContext *ctx)
-      : OpConversionPattern<math::RsqrtOp>(typeConverter, ctx) {}
-  LogicalResult
-  matchAndRewrite(math::RsqrtOp rsqrtOp, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const final {
-    ICT_DEBUG("MathRsqrtToNPULowering: process op: \n");
-    rsqrtOp.dump();
-    // QUESTION: Here should use adaptor.getOperand() or rsqrtOp.getOperand()?
-    auto operandValue = rsqrtOp.getOperand();
-    auto operandType = operandValue.getType();
-    auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
-    // using scalar mode.
-    if (!operandVecType) {
-      ICT_DEBUG("MathRsqrtToNPULowering: met scalar rsqrt op, need vector help process.\n");
-      // processing scalar rsqrt op. i.e.:
-      //    a = math.rsqrt(b);
-      // ->
-      //    c = llvm.sqrt(b);
-      //    a = divf(1.0, c);
-      Location loc = rsqrtOp.getLoc();
-      auto llvmSqrtF32Op =
-          rewriter.create<mlir::LLVM::SqrtOp>(loc, operandType, operandValue);
-      auto oneValue = rewriter.create<mlir::LLVM::ConstantOp>(
-          loc, rewriter.getF32Type(), rewriter.getF32FloatAttr(1.0));
-      auto divfOp = rewriter.create<mlir::LLVM::FDivOp>(
-          loc, rewriter.getF32Type(), oneValue, llvmSqrtF32Op);
-      rewriter.replaceOp(rsqrtOp, divfOp);
-      return success();
-    }
-
-    // Normally process vector unary op.
-    if (operandVecType.getShape().size() != 1) {
-      ICT_ERROR("MathRsqrtToNPULowering: vector shape size is not 1\n");
-      exit(-1);
-    }
-    auto numElements = operandVecType.getShape()[0];
-    rewriter.replaceOpWithNewOp<npu::VRsqrtF32Op>(
-        rsqrtOp, operandValue, rewriter.getI32IntegerAttr(numElements));
-    return success();
-  }
-};
-
-struct MathSqrtToNPULowering : public OpConversionPattern<math::SqrtOp> {
-  using OpConversionPattern<math::SqrtOp>::OpConversionPattern;
-  MathSqrtToNPULowering(const LLVMTypeConverter &typeConverter,
-                            MLIRContext *ctx)
-      : OpConversionPattern<math::SqrtOp>(typeConverter, ctx) {}
-  LogicalResult
-  matchAndRewrite(math::SqrtOp sqrtOp, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const final {
-    ICT_DEBUG("MathSqrtToNPULowering: process op: \n");
-    sqrtOp.dump();
-    // QUESTION: Here should use adaptor.getOperand() or sqrtOp.getOperand()?
-    auto operandValue = sqrtOp.getOperand();
-    auto operandType = operandValue.getType();
-    auto operandVecType = llvm::dyn_cast_if_present<VectorType>(operandType);
-    // using scalar mode.
-    if (!operandVecType) {
-      ICT_DEBUG("MathSqrtToNPULowering: met scalar sqrt op, scalar unit can process it.\n");
-      // scalar unit has sqrt_f32 instruction, so using llvm.intr.sqrt.f32 is OK.
-      //    a = math.sqrt(b);
-      // ->
-      //    b = llvm.intr.sqrt.f32(b);
-      Location loc = sqrtOp.getLoc();
-      auto llvmSqrtF32Op =
-          rewriter.create<mlir::LLVM::SqrtOp>(loc, operandType, operandValue);
-      rewriter.replaceOp(sqrtOp, llvmSqrtF32Op);
-      return success();
-    }
-
-    // Normally process vector unary op.
-    if (operandVecType.getShape().size() != 1) {
-      ICT_ERROR("MathSqrtToNPULowering: vector shape size is not 1\n");
-      exit(-1);
-    }
-    auto numElements = operandVecType.getShape()[0];
-    rewriter.replaceOpWithNewOp<npu::VSqrtF32Op>(
-        sqrtOp, operandValue, rewriter.getI32IntegerAttr(numElements));
-    return success();
-  }
-};
-#endif
+using MathExpToNPULowering = MathUnaryOpToNPULowering<math::ExpOp, npu::VExpF32Op>;
+using MathTanhToNPULowering = MathUnaryOpToNPULowering<math::TanhOp, npu::VTanhF32Op>;
+using MathRsqrtToNPULowering = MathUnaryOpToNPULowering<math::RsqrtOp, npu::VRsqrtF32Op>;
+using MathSqrtToNPULowering = MathUnaryOpToNPULowering<math::SqrtOp, npu::VSqrtF32Op>;
+using MathLogToNPULowering = MathUnaryOpToNPULowering<math::LogOp, npu::VLogF32Op>;
+using MathAbsToNPULowering = MathUnaryOpToNPULowering<math::AbsFOp, npu::VAbsF32Op>;
 
 /****** The following is GPU dialect convert to NPU dialect******/
 struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
@@ -792,14 +659,14 @@ struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
 };
 
 template <typename CastLikeOp>
-struct CastLikeOpToNPULowering : public OpConversionPattern<CastLikeOp> {
+struct CastLikeOpToEmitCLowering : public OpConversionPattern<CastLikeOp> {
   using OpConversionPattern<CastLikeOp>::OpConversionPattern;
   using OpAdaptor = typename CastLikeOp::Adaptor;
 
   LogicalResult
   matchAndRewrite(CastLikeOp castOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
-    ICT_DEBUG("CastLikeOpToNPULowering: process op: \n");
+    ICT_DEBUG("CastLikeOpToEmitCLowering: process op: \n");
     castOp.dump();
 
     assert(castOp->getNumResults() == 1);
@@ -850,6 +717,51 @@ struct VectorExtractToNPULowering : public OpConversionPattern<vector::ExtractOp
   }
 };
 
+struct ArithNegFOpToEmitCLowering : public OpConversionPattern<arith::NegFOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(arith::NegFOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    rewriter.replaceOpWithNewOp<emitc::ApplyOp>(op, op.getType(), "-", adaptor.getOperand());
+    return success();
+  }
+};
+
+template <typename OpTy>
+struct MathOpToEmitCLowering : public OpConversionPattern<OpTy> {
+  using OpConversionPattern<OpTy>::OpConversionPattern;
+  using OpAdaptor = typename OpTy::Adaptor;
+
+  LogicalResult
+  matchAndRewrite(OpTy op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    std::string callee = op->getName().stripDialect().str();
+    auto type = op.getType();
+    if (isa<VectorType>(type))
+      return failure();
+
+    if (callee == "absf")
+      callee = "abs";
+
+    if (type.isF32())
+      callee = llvm::formatv("__cn_scalar_{0}_f32", callee);
+    else if (type.isF16())
+      callee = llvm::formatv("__cn_scalar_{0}_f16", callee);
+    else if (type.isBF16())
+      callee = llvm::formatv("__cn_scalar_{0}_bf64", callee);
+    else if (auto intType = dyn_cast<IntegerType>(type))
+      callee = llvm::formatv("__cn_scalar_{0}_s{1}", callee, intType.getWidth());
+
+    rewriter.replaceOpWithNewOp<emitc::CallOp>(
+        op, op->getResultTypes(), callee,
+        /*static_args=*/nullptr,
+        /*template_args=*/nullptr,
+        adaptor.getOperands());
+    return success();
+  }
+};
+
 // NOTE:: This function only processes vector transfer ops(i.e. read data from
 // global memory or write data to global memory). Because the typeConverter will
 // convert MemRef type to llvm.ptr with addrspace 1.
@@ -869,16 +781,35 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                MathTanhToNPULowering,
                MathRsqrtToNPULowering,
                MathSqrtToNPULowering,
+               MathLogToNPULowering,
+               MathAbsToNPULowering,
                GPUBlockIdToNPULowering,
-               MemRefAtomicRMWToNPULowering,
-               CastLikeOpToNPULowering<arith::IndexCastOp>,
-               CastLikeOpToNPULowering<arith::ExtSIOp>,
-               CastLikeOpToNPULowering<arith::ExtUIOp>,
-               CastLikeOpToNPULowering<arith::TruncIOp>,
-               ArithBinOpToEmitCLowering<arith::AddFOp, emitc::AddOp>,
-               ArithBinOpToEmitCLowering<arith::SubFOp, emitc::SubOp>,
-               ArithBinOpToEmitCLowering<arith::MulFOp, emitc::MulOp>,
-               ArithBinOpToEmitCLowering<arith::DivFOp, emitc::DivOp>,
-               ArithBinOpToEmitCLowering<arith::RemFOp, emitc::RemOp>
+               MemRefAtomicRMWToNPULowering // TODO
               >(typeConverter, &ctx);
+}
+
+void mlir::populateLowerToEmitCPatterns(RewritePatternSet &patterns,
+                                        MLIRContext &ctx, const TypeConverter &typeConverter) {
+  patterns.add<ArithNegFOpToEmitCLowering,
+              CastLikeOpToEmitCLowering<arith::IndexCastOp>,
+              CastLikeOpToEmitCLowering<arith::ExtSIOp>,
+              CastLikeOpToEmitCLowering<arith::ExtUIOp>,
+              CastLikeOpToEmitCLowering<arith::TruncIOp>,
+              CastLikeOpToEmitCLowering<arith::SIToFPOp>,
+              CastLikeOpToEmitCLowering<arith::UIToFPOp>,
+              CastLikeOpToEmitCLowering<arith::FPToSIOp>,
+              CastLikeOpToEmitCLowering<arith::FPToUIOp>,
+              ArithBinOpToEmitCLowering<arith::AddFOp, emitc::AddOp>,
+              ArithBinOpToEmitCLowering<arith::SubFOp, emitc::SubOp>,
+              ArithBinOpToEmitCLowering<arith::MulFOp, emitc::MulOp>,
+              ArithBinOpToEmitCLowering<arith::DivFOp, emitc::DivOp>,
+              ArithBinOpToEmitCLowering<arith::RemFOp, emitc::RemOp>,
+              MathOpToEmitCLowering<math::AbsFOp>,
+              MathOpToEmitCLowering<math::LogOp>,
+              MathOpToEmitCLowering<math::SqrtOp>,
+              MathOpToEmitCLowering<math::RsqrtOp>,
+              MathOpToEmitCLowering<math::ExpOp>,
+              MathOpToEmitCLowering<math::TanhOp>,
+              MathOpToEmitCLowering<math::CountLeadingZerosOp> // TODO
+            >(typeConverter, &ctx);
 }

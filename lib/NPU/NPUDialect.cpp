@@ -5,7 +5,8 @@
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/Dialect/EmitC/IR/EmitC.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Dialect.h"
 #include "mlir/IR/Matchers.h"
@@ -76,15 +77,14 @@ struct ScalarizeBinaryPattern : public OpRewritePattern<VecF32Op> {
 
       if (!isa<VectorType>(rhs.getType())) {
         Value res;
-        Type resTy = rhs.getType();
 
         if (std::is_same<VecF32Op, npu::VAddF32Op>().value) {
-          res = rewriter.create<emitc::AddOp>(op.getLoc(), resTy, lhs, rhs);
+          res = rewriter.create<arith::AddFOp>(op.getLoc(), lhs, rhs);
         } else if (std::is_same<VecF32Op, npu::VSubF32Op>().value) {
-          res = rewriter.create<emitc::SubOp>(op.getLoc(), resTy, lhs, rhs);
+          res = rewriter.create<arith::SubFOp>(op.getLoc(), lhs, rhs);
         } else {
           assert((std::is_same<VecF32Op, npu::VMulF32Op>().value == true));
-          res = rewriter.create<emitc::MulOp>(op.getLoc(), resTy, lhs, rhs);
+          res = rewriter.create<arith::MulFOp>(op.getLoc(), lhs, rhs);
         }
         rewriter.replaceOpWithNewOp<npu::MOVEVF32Op>(op, op.getType(), res, op.getNumElems());
         return success();
@@ -133,6 +133,42 @@ struct ScalarizeFusionOp : public OpRewritePattern<VFusionF32Op> {
         fusionOp.getType(), src0, newSrc1, newSrc2,
         fusionOp.getKind(), fusionOp.getNumSrcElems(), numSegAttr);
     return success();
+  }
+};
+
+struct DecomposeFusionOp : public OpRewritePattern<VFusionF32Op> {
+  using OpRewritePattern<VFusionF32Op>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(VFusionF32Op fusionOp, PatternRewriter &rewriter) const override {
+    auto src0 = scalarize(rewriter, fusionOp.getSrc0());
+    auto src1 = fusionOp.getSrc1();
+    auto src2 = fusionOp.getSrc2();
+
+    if (failed(src0) || isa<VectorType>(src1.getType()) || isa<VectorType>(src2.getType()))
+      return failure();
+    
+    auto newSrc0 = src0.value();
+    auto kind = fusionOp.getKind();
+    auto loc = fusionOp.getLoc();
+
+    auto newRes = scalarizeOp(loc, rewriter, kind.drop_back().back(), newSrc0, src1);
+    newRes = scalarizeOp(loc, rewriter, kind.back(), newRes, src2);
+
+    rewriter.replaceOpWithNewOp<npu::MOVEVF32Op>(
+        fusionOp, fusionOp.getType(), newRes, fusionOp.getNumSrcElems());
+    return success();
+  }
+
+private:
+  Value scalarizeOp(Location loc, OpBuilder &builder,
+                    char kind, Value lhs, Value rhs) const {
+    if (kind == 'M')
+      return builder.create<arith::MulFOp>(loc, lhs, rhs);
+    if (kind == 'A')
+      return builder.create<arith::AddFOp>(loc, lhs, rhs);
+    
+    assert(kind == 'S');
+    return builder.create<arith::SubFOp>(loc, lhs, rhs);
   }
 };
 
@@ -209,21 +245,21 @@ private:
   }
 };
 
-// template <typename T, typename ST>
-// struct ScalarizeUnaryPattern : public OpRewritePattern<T> {
-//   using OpRewritePattern<T>::OpRewritePattern;
+template <typename T, typename ST>
+struct ScalarizeUnaryPattern : public OpRewritePattern<T> {
+  using OpRewritePattern<T>::OpRewritePattern;
 
-//   LogicalResult
-//   matchAndRewrite(T op, PatternRewriter &rewriter) const override {
-//     auto scalarized = scalarize(op->getOperand(0));
-//     if (succeeded(scalarized)) {
-//       auto input = rewriter.create<ST>(op.getLoc(), scalarized.value());
-//       rewriter.replaceOpWithNewOp<npu::MOVEVF32Op>(op, op.getType(), input, op.getNumElems());
-//       return success();
-//     }
-//     return failure();
-//   }
-// };
+  LogicalResult
+  matchAndRewrite(T op, PatternRewriter &rewriter) const override {
+    auto scalarized = scalarize(rewriter, op->getOperand(0));
+    if (succeeded(scalarized)) {
+      auto input = rewriter.create<ST>(op.getLoc(), scalarized.value());
+      rewriter.replaceOpWithNewOp<npu::MOVEVF32Op>(op, op.getType(), input, op.getNumElems());
+      return success();
+    }
+    return failure();
+  }
+};
 }
 
 //===----------------------------------------------------------------------===//
@@ -366,6 +402,11 @@ void VExpF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
   VExpF32Op::build(builder, state, resType, operand, numElements);
 }
 
+void VExpF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
+                                            MLIRContext *context) {
+  results.add<ScalarizeUnaryPattern<VExpF32Op, math::ExpOp>>(context);
+}
+
 //===----------------------------------------------------------------------===//
 // VRsqrtF32Op
 //===----------------------------------------------------------------------===//
@@ -374,6 +415,11 @@ void VRsqrtF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
                       Value operand, IntegerAttr numElements) {
   auto resType = operand.getType();
   VRsqrtF32Op::build(builder, state, resType, operand, numElements);
+}
+
+void VRsqrtF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
+                                              MLIRContext *context) {
+  results.add<ScalarizeUnaryPattern<VRsqrtF32Op, math::RsqrtOp>>(context);
 }
 
 //===----------------------------------------------------------------------===//
@@ -386,15 +432,14 @@ void VSqrtF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
   VSqrtF32Op::build(builder, state, resType, operand, numElements);
 }
 
-//===----------------------------------------------------------------------===//
-// SSQRTF32Op
-//===----------------------------------------------------------------------===//
-
-void SSQRTF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
-                      Value operand) {
-  auto resType = operand.getType();
-  SSQRTF32Op::build(builder, state, resType, operand);
+void VSqrtF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
+                                             MLIRContext *context) {
+results.add<ScalarizeUnaryPattern<VSqrtF32Op, math::SqrtOp>>(context);
 }
+
+//===----------------------------------------------------------------------===//
+// VMaxF32Op
+//===----------------------------------------------------------------------===//
 
 void VMaxF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
                       Value lhs, Value rhs, IntegerAttr numElements) {
@@ -412,6 +457,29 @@ void VTanhF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
   VTanhF32Op::build(builder, state, resType, operand, numElements);
 }
 
+void VTanhF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
+                                             MLIRContext *context) {
+  results.add<ScalarizeUnaryPattern<VTanhF32Op, math::TanhOp>>(context);
+}
+
+//===----------------------------------------------------------------------===//
+// VLogF32Op
+//===----------------------------------------------------------------------===//
+
+void VLogF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
+  MLIRContext *context) {
+results.add<ScalarizeUnaryPattern<VLogF32Op, math::LogOp>>(context);
+}
+
+//===----------------------------------------------------------------------===//
+// VAbsF32Op
+//===----------------------------------------------------------------------===//
+
+void VAbsF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
+  MLIRContext *context) {
+results.add<ScalarizeUnaryPattern<VAbsF32Op, math::AbsFOp>>(context);
+}
+
 //===----------------------------------------------------------------------===//
 // VSigmoidF32Op
 //===----------------------------------------------------------------------===//
@@ -420,6 +488,11 @@ void VSigmoidF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
                           Value operand, IntegerAttr numElements) {
   auto resType = operand.getType();
   VSigmoidF32Op::build(builder, state, resType, operand, numElements);
+}
+
+void VSigmoidF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
+                                                MLIRContext *context) {
+  results.add<ScalarizeUnaryPattern<VSigmoidF32Op, SSigmoidF32Op>>(context);
 }
 
 //===----------------------------------------------------------------------===//
@@ -451,7 +524,7 @@ LogicalResult LoadF32Op::canonicalize(LoadF32Op loadF32, PatternRewriter &rewrit
 
 void VFusionF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
                                                MLIRContext *context) {
-  results.add<ScalarizeFusionOp>(context);
+  results.add<ScalarizeFusionOp, DecomposeFusionOp>(context);
 }
 
 //===----------------------------------------------------------------------===//

@@ -6,6 +6,7 @@
 
 #include "NPU/NPUDialect.h"
 #include "NPU/Passes/Passes.h"
+#include "polygeist/Passes/VectorToNPU.h"
 
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -13,6 +14,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
@@ -20,6 +22,7 @@
 #include "mlir/Support/TypeID.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
+#include "mlir/Transforms/DialectConversion.h"
 
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/CommandLine.h"
@@ -688,6 +691,28 @@ struct NPUOptimizationPass
           }
         }
       });
+    }
+
+    // Final Step: Convert all illegal ops into emitc as possible.
+    {
+      auto &context = getContext();
+      ConversionTarget target(context);
+      RewritePatternSet patterns(&context);
+
+      TypeConverter converter;
+      converter.addConversion([](Type type) {return type;});
+
+      target.addIllegalDialect<math::MathDialect>();
+      // target.addIllegalDialect<arith::ArithDialect>();
+
+      target.addLegalDialect<emitc::EmitCDialect>();
+      target.addLegalDialect<npu::NPUDialect>();
+
+      populateLowerToEmitCPatterns(patterns, context, converter);
+
+      if (failed(applyPartialConversion(getOperation(), target, std::move(patterns)))) {
+        signalPassFailure();
+      }
     }
 
     LLVM_DEBUG(llvm::dbgs() << "\n\nAfter write-only buffers elimination:\n\n";
