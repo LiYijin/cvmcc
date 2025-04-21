@@ -723,7 +723,18 @@ struct ArithNegFOpToEmitCLowering : public OpConversionPattern<arith::NegFOp> {
   LogicalResult
   matchAndRewrite(arith::NegFOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
-    rewriter.replaceOpWithNewOp<emitc::ApplyOp>(op, op.getType(), "-", adaptor.getOperand());
+    if (auto vecType = dyn_cast<VectorType>(op.getType())) {
+      auto loc = op.getLoc();
+      auto zero = rewriter.create<npu::MOVEVF32Op>(
+          loc, vecType, rewriter.create<arith::ConstantOp>(loc, rewriter.getF32FloatAttr(0.0f)),
+          vecType.getNumElements());
+
+      rewriter.replaceOpWithNewOp<npu::VSubF32Op>(
+          op, vecType, zero, adaptor.getOperand(), vecType.getNumElements());
+    } else {
+      rewriter.replaceOpWithNewOp<emitc::ApplyOp>(
+          op, op.getType(), "-", adaptor.getOperand());
+    }
     return success();
   }
 };

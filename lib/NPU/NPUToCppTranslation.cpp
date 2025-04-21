@@ -1150,7 +1150,6 @@ static LogicalResult printNPUUnaryOp(CppEmitter &emitter, OpTy npuUOp) {
           .Case("vrsqrt_f32", "__bang_active_rsqrthp")
           .Case("vabs_f32", "__bang_active_abs")
           .Case("vlog_f32", "__bang_active_loghp")
-          .Case("movev_f32", "__bang_move") // FIXME
           .Default("");                     // TODO
 
   if (intrinsic.empty())

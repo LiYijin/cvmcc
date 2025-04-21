@@ -750,6 +750,8 @@ Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
     return vectorGeneralOp(logOp);
   if (auto absOp = dyn_cast<math::AbsFOp>(op))
     return vectorGeneralOp(absOp);
+  if (auto negOp = dyn_cast<arith::NegFOp>(op))
+    return vectorGeneralOp(negOp);
   if (auto funcCallOp = dyn_cast<func::CallOp>(op))
     return vectorFuncCallOp(funcCallOp);   // Now, should not reach here.
   return nullptr;
