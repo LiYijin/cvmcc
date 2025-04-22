@@ -732,8 +732,9 @@ struct ArithNegFOpToEmitCLowering : public OpConversionPattern<arith::NegFOp> {
       rewriter.replaceOpWithNewOp<npu::VSubF32Op>(
           op, vecType, zero, adaptor.getOperand(), vecType.getNumElements());
     } else {
-      rewriter.replaceOpWithNewOp<emitc::ApplyOp>(
-          op, op.getType(), "-", adaptor.getOperand());
+      rewriter.replaceOpWithNewOp<emitc::CallOp>(
+          op, op.getType(), "-", /*static_args=*/nullptr,
+          /*template_args=*/nullptr, adaptor.getOperand());
     }
     return success();
   }
