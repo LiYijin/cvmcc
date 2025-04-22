@@ -257,7 +257,11 @@ static LogicalResult printConstantOp(CppEmitter &emitter, Operation *operation,
 
     (void)emitter.emitType(operation->getLoc(), vecType.getElementType());
 
-    os << ")" << denseAttr.getValues<APFloat>()[0].convertToFloat() << ")";
+    os << ")";
+    auto attr = FloatAttr::get(vecType.getElementType(), denseAttr.getSplatValue<APFloat>());
+    if (failed(emitter.emitAttribute(result.getLoc(), attr)))
+      return failure();
+    os << ")";
     return success();
   }
 
@@ -1437,6 +1441,73 @@ static LogicalResult printNPUOp(CppEmitter &emitter, npu::VFusionF32Op op) {
   return success();
 }
 
+static LogicalResult printNPUOp(CppEmitter &emitter,
+                                npu::VCmpF32Op cmpOp) {
+  auto &os = emitter.ostream();
+  auto result = cmpOp->getResult(0);
+
+  if (!emitter.shouldDeclareVariablesAtTop() && !reuseBuffer(emitter, result)){
+    if (failed(emitter.emitVariableDeclaration(result, true)))
+      return failure();
+  }
+
+  os << "__bang_" << cmpOp.getPredicate() << "("
+     << emitter.getOrCreateName(result) << ", "
+     << emitter.getOrCreateName(cmpOp.getLhs()) << ", "
+     << emitter.getOrCreateName(cmpOp.getRhs()) << ", "
+     << cmpOp.getNumElems() << ")";
+  return success();
+}
+
+static LogicalResult printNPUOp(CppEmitter &emitter, npu::VFilterF32Op op) {
+  auto &os = emitter.ostream();
+  auto result = op->getResult(0);
+  auto lhs = op.getLhs();
+  auto rhs = op.getRhs();
+
+  if (lhs.hasOneUse()) {
+    emitter.createValueName(result, emitter.getOrCreateName(lhs));
+  } else {
+    if (!emitter.shouldDeclareVariablesAtTop()) {
+      if (failed(emitter.emitVariableDeclaration(result, true)))
+        return failure();
+    }
+    os << "__memcpy(" << emitter.getOrCreateName(result) << ", "
+       << emitter.getOrCreateName(lhs) << ", "
+       << op.getNumElems() << " * sizeof(float), NRAM2NRAM);\n";
+  }
+
+  os << "__bang_filter(" << emitter.getOrCreateName(result) << ", "
+     << emitter.getOrCreateName(rhs) << ", "
+     << emitter.getOrCreateName(op.getIndex()) << ", "
+     << op.getNumElems() << ")";
+  return success();
+}
+
+static LogicalResult printNPUOp(CppEmitter &emitter, npu::VCmpFilterF32Op op) {
+  auto &os = emitter.ostream();
+  auto result = op->getResult(0);
+  auto lhs = op.getLhs();
+  auto rhs = op.getRhs();
+
+  auto varName = emitter.getOrCreateName(result);
+  auto numElems = op.getNumElems();
+
+  // NOTE:The result `__bang_fcmpfilter` is composed of two parts.
+  // The first part is the number of selected elements in <src0>,
+  // whose data type is unsigned int, and the second part is the selected elements.
+  // So we defined a nram arrary with one extra element to hold the first part.
+  os << "__nram__ float __" << varName << "[" << 1+numElems << "];\n"
+     << "float * " << varName << " = &__" << varName << "[1];\n";
+
+  os << "__bang_fcmpfilter(CMP_" << op.getMode().upper() << ", __" 
+     << emitter.getOrCreateName(result) << ", "
+     << emitter.getOrCreateName(lhs) << ", "
+     << emitter.getOrCreateName(rhs) << ", "
+     << op.getNumElems() << ")";
+  return success();
+}
+
 static LogicalResult printBinaryOperation(CppEmitter &emitter,
                                           Operation *operation,
                                           StringRef binaryOperator) {
@@ -2491,7 +2562,8 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
                 npu::LoadF32Op, npu::AtomicAddF32Op, npu::MlpOp,
                 npu::TransposeOp, npu::ReshapeFilterOp, npu::AllocaOp,
                 npu::VReduceF32Op, npu::VFusionF32Op,
-                npu::VAbsF32Op, npu::VLogF32Op>(
+                npu::VAbsF32Op, npu::VLogF32Op,
+                npu::VCmpF32Op, npu::VFilterF32Op, npu::VCmpFilterF32Op>(
               [&](auto op) { return printNPUOp(*this, op); })
           .Default([&](Operation *) {
             return op.emitOpError("unable to find printer for op");
