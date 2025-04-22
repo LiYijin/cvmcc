@@ -260,6 +260,20 @@ struct ScalarizeUnaryPattern : public OpRewritePattern<T> {
     return failure();
   }
 };
+
+template <typename T>
+struct ZeroFoldingPattern : public OpRewritePattern<T> {
+  using OpRewritePattern<T>::OpRewritePattern;
+
+  LogicalResult
+  matchAndRewrite(T op, PatternRewriter &rewriter) const override {
+    if (matchPattern(op.getRhs(), m_AnyZeroFloat())) {
+      rewriter.replaceOp(op, op.getLhs());
+      return success();
+    }
+    return failure();
+  }
+};
 }
 
 //===----------------------------------------------------------------------===//
@@ -275,7 +289,8 @@ void VAddF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
 void VAddF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
                                             MLIRContext *context) {
   results.add<ScalarizeBinaryPattern<VAddF32Op>,
-              VectorOpFusionPattern<VAddF32Op>>(context);
+              VectorOpFusionPattern<VAddF32Op>,
+              ZeroFoldingPattern<VAddF32Op>>(context);
 }
 
 //===----------------------------------------------------------------------===//
@@ -290,7 +305,8 @@ void VSubF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
 void VSubF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
                                             MLIRContext *context) {
   results.add<ScalarizeBinaryPattern<VSubF32Op>,
-              VectorOpFusionPattern<VSubF32Op>>(context);
+              VectorOpFusionPattern<VSubF32Op>,
+              ZeroFoldingPattern<VSubF32Op>>(context);
 }
 
 //===----------------------------------------------------------------------===//
@@ -366,7 +382,9 @@ LogicalResult VRecipF32Op::canonicalize(VRecipF32Op recipOp, PatternRewriter &re
     auto subOp = exp_f32.getOperand().getDefiningOp<VSubF32Op>();
     if (!subOp) return failure();
 
-    if (!matchPattern(subOp.getLhs(), m_AnyZeroFloat()))
+    lhs = scalarize(rewriter, subOp.getLhs()).value_or(subOp.getLhs());
+
+    if (!matchPattern(lhs, m_AnyZeroFloat()))
       return failure();
 
     rewriter.replaceOpWithNewOp<VSigmoidF32Op>(recipOp, subOp.getRhs(),

@@ -1150,7 +1150,6 @@ static LogicalResult printNPUUnaryOp(CppEmitter &emitter, OpTy npuUOp) {
           .Case("vrsqrt_f32", "__bang_active_rsqrthp")
           .Case("vabs_f32", "__bang_active_abs")
           .Case("vlog_f32", "__bang_active_loghp")
-          .Case("movev_f32", "__bang_move") // FIXME
           .Default("");                     // TODO
 
   if (intrinsic.empty())
@@ -2576,7 +2575,8 @@ LogicalResult CppEmitter::emitType(Location loc, Type type) {
     //          << memrefType.getMemorySpaceAsInt();
     // }
     // Emit element type.
-    if (auto fType = dyn_cast<FloatType>(memrefType.getElementType())) {
+    auto elemType = memrefType.getElementType();
+    if (auto fType = dyn_cast<FloatType>(elemType)) {
       if (fType.getWidth() == 32)
         os << "float";
       else
@@ -2589,6 +2589,9 @@ LogicalResult CppEmitter::emitType(Location loc, Type type) {
         os << st.getName().split("struct.").second;
       } else
         return emitError(loc, "ICT_ERROR(): cannot emit struct type: ") << st;
+    } else if (isa<IntegerType>(elemType)) {
+      if (failed(emitType(loc, elemType)))
+        return failure();
     } else {
       return emitError(loc, "ICT_ERROR(): cannot emit MemRef element type: ")
              << memrefType;

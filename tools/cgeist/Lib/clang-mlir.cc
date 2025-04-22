@@ -1837,6 +1837,29 @@ MLIRScanner::EmitBuiltinOps(clang::CallExpr *expr) {
                           /*isReference*/ false),
             true);
       }
+      // logf
+      if (sr->getDecl()->getIdentifier() &&
+          (sr->getDecl()->getName() == "logf" ||
+           sr->getDecl()->getName() == "log" || 
+           sr->getDecl()->getName() == "__nv_logf")) {
+        std::vector<mlir::Value> args;
+        for (auto a : expr->arguments()) {
+          args.push_back(Visit(a).getValue(loc, builder));
+        }
+        return make_pair(
+            ValueCategory(builder.create<mlir::math::LogOp>(loc, args[0]),
+                          /*isReference*/ false),
+            true);
+      }
+      // Inf
+      if (sr->getDecl()->getIdentifier() &&
+          (sr->getDecl()->getName() == "__builtin_inff")) {
+        auto attr = builder.getF32FloatAttr(INFINITY);
+        return make_pair(
+            ValueCategory(builder.create<mlir::arith::ConstantOp>(loc, attr),
+                          /*isReference*/ false),
+            true);
+      }
       // add tanh
       if (sr->getDecl()->getIdentifier() && (sr->getDecl()->getName() == "tanh" || sr->getDecl()->getName() == "tanhf")){
         std::vector<mlir::Value> args;
