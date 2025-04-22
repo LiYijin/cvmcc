@@ -253,11 +253,8 @@ static LogicalResult printConstantOp(CppEmitter &emitter, Operation *operation,
 
     auto &os = emitter.ostream();
     os << "__bang_write_value(" << emitter.getOrCreateName(result) << ", "
-       << vecType.getNumElements() << ", (";
+       << vecType.getNumElements() << ", ";
 
-    (void)emitter.emitType(operation->getLoc(), vecType.getElementType());
-
-    os << ")";
     auto attr = FloatAttr::get(vecType.getElementType(), denseAttr.getSplatValue<APFloat>());
     if (failed(emitter.emitAttribute(result.getLoc(), attr)))
       return failure();
@@ -310,6 +307,16 @@ static LogicalResult printOperation(CppEmitter &emitter,
   Attribute value = constantOp.getValueAttr();
 
   return printConstantOp(emitter, operation, value);
+}
+
+static LogicalResult printOperation(CppEmitter &emitter,
+                                    LLVM::UndefOp undefOp) {
+  auto result = undefOp->getResult(0);
+  if (!emitter.shouldDeclareVariablesAtTop()) {
+    if (failed(emitter.emitVariableDeclaration(result, false)))
+      return failure();
+  }
+  return success();
 }
 
 static LogicalResult printOperation(CppEmitter &emitter,
@@ -2548,7 +2555,7 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
           .Case<LLVM::GEPOp>([&](auto op) { return printLLVMGEPOp(*this, op); })
           .Case<LLVM::LoadOp, LLVM::StoreOp>(
               [&](auto op) { return printLLVMLdStOp(*this, op); })
-          .Case<LLVM::ConstantOp>(
+          .Case<LLVM::ConstantOp, LLVM::UndefOp>(
               [&](auto op) { return printOperation(*this, op); })
           .Case<memref::LoadOp, memref::StoreOp>(
               [&](auto op) { return printMemrefLdStOp(*this, op); })
