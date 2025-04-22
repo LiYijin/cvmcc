@@ -1,6 +1,7 @@
 stages:
   - build
   - test
+  - mlu-test
 
 variables:
   GIT_SUBMODULE_STRATEGY: none
@@ -68,3 +69,39 @@ test-lstm:
     - cd test/cuda2bang/08-lstm
     - make -j
     - make run
+  
+test-generate-mluOps:
+  stage: test
+  image:
+    name: cuda2bang:v1
+    pull_policy: never
+  dependencies:
+    - build
+  script: 
+    - cd test/cuda2bang/09-cudaOps/scripts
+    - bash gen_bang_code.sh
+    - bash check_gen_bang.sh  # Check if the generated mlu file is completed
+  artifacts:  
+    paths:  
+      - test/cuda2bang/09-cudaOps/gen_bang_ops
+    expire_in: 1 hour
+  
+test-run-mluOps:
+  stage: mlu-test
+  image:
+    name: yellow.hub.cambricon.com/cambricon_pytorch_container/cambricon_pytorch_container:v24.01-torch2.1.0-ubuntu20.04-py310
+    pull_policy: never
+  dependencies:
+    - build
+    - test-generate-mluOps
+  before_script:
+    - apt-get update
+    - apt-get install -yq libgtest-dev
+  script:
+    - ls test/cuda2bang/09-cudaOps/gen_bang_ops/
+    - cd test/cuda2bang/09-cudaOps/scripts
+    - /torch/venv3/pytorch/bin/python gen_ext_ops.py
+    - cd ..
+    - /torch/venv3/pytorch/bin/python setup.py install
+    - cd scripts/
+    - /torch/venv3/pytorch/bin/python unittests.py
