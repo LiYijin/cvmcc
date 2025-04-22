@@ -446,7 +446,7 @@ def VReduceF32Op : NPU_Op<"vreduce_f32", [Pure]> {
 }
 
 def VFusionF32Op : NPU_Op<"vfusion_f32", [Pure]> {
-  let summary = "Perform  fused arithmetic calculation on vectors according to `op_code`.";
+  let summary = "Perform fused arithmetic calculation on vectors according to `op_code`.";
   
   let description = [{
     This function performs fused arithmetic calculation on vectors <src0> , <src1> and <src2> element-wisely
@@ -480,6 +480,48 @@ def VFusionF32Op : NPU_Op<"vfusion_f32", [Pure]> {
   let results = (outs AnyVector:$res);
 
   let hasCanonicalizer = 1;
+}
+
+def VCmpF32Op : NPU_Op<"vcmp_f32", [Pure]> {
+  let summary = "Perform element-wise comparison for float vectors.";
+
+  let arguments = (ins
+    AnyVector:$lhs,
+    AnyTypeOf<[AnyVector, F32]>:$rhs,
+    StrAttr:$predicate,
+    I32Attr:$numElems);
+  
+  let results = (outs AnyVector:$res);
+
+  let hasCanonicalizer = 1;
+}
+
+def VFilterF32Op : NPU_Op<"vfilter_f32", [Pure, SameOperandsAndResultType]> {
+  let summary = "Select elements from `lhs` or `rhs` based on value of `index`.";
+
+  let arguments = (ins
+    AnyVector:$lhs,
+    AnyVector:$rhs,
+    AnyVector:$index,
+    I32Attr:$numElems);
+  
+  let results = (outs AnyVector:$res);
+
+  let hasCanonicalizeMethod = 1;
+}
+
+def VCmpFilterF32Op : NPU_Op<"vcmpfilter_f32", [Pure]> {
+  let summary = "Fusion of fcmp and filter operations.";
+
+  let arguments = (ins 
+    AnyVector:$lhs,
+    AnyTypeOf<[AnyVector, F32]>:$rhs,
+    StrAttr:$mode,
+    I32Attr:$numElems);
+
+  let results = (outs AnyVector:$res);
+
+  let hasCanonicalizeMethod = 1;
 }
 
 #endif // NPU_DIALECT

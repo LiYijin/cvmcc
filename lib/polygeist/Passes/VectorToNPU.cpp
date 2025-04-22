@@ -673,6 +673,11 @@ struct CastLikeOpToEmitCLowering : public OpConversionPattern<CastLikeOp> {
     
     auto type = castOp->getResult(0).getType();
     auto inputType = adaptor.getOperands().front().getType();
+    if (type == inputType) {
+      rewriter.replaceOp(castOp, adaptor.getOperands().front());
+      return success();
+    }
+
     if (isa<IndexType>(type) || isa<IndexType>(inputType))
       rewriter.replaceOpWithNewOp<arith::IndexCastOp>(castOp, type, adaptor.getOperands().front());
     else
@@ -755,7 +760,9 @@ struct MathOpToEmitCLowering : public OpConversionPattern<OpTy> {
 
     if (callee == "absf")
       callee = "abs";
-
+    if (callee == "ctlz")
+      callee = "clz";
+    
     if (type.isF32())
       callee = llvm::formatv("__cn_scalar_{0}_f32", callee);
     else if (type.isF16())
@@ -770,6 +777,79 @@ struct MathOpToEmitCLowering : public OpConversionPattern<OpTy> {
         /*static_args=*/nullptr,
         /*template_args=*/nullptr,
         adaptor.getOperands());
+    return success();
+  }
+};
+
+struct ArithCmpFToNPULowering : public OpConversionPattern<arith::CmpFOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult 
+  matchAndRewrite(arith::CmpFOp cmpOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    auto type = getTypeConverter()->convertType(cmpOp.getType());
+    std::optional<emitc::CmpPredicate> predicate;
+
+    switch (cmpOp.getPredicate()) {
+    case arith::CmpFPredicate::OEQ:
+    case arith::CmpFPredicate::UEQ:
+      predicate = emitc::CmpPredicate::eq;
+      break;
+    case arith::CmpFPredicate::OGT:
+    case arith::CmpFPredicate::UGT:
+      predicate = emitc::CmpPredicate::gt;
+      break;
+    case arith::CmpFPredicate::OGE:
+    case arith::CmpFPredicate::UGE:
+      predicate = emitc::CmpPredicate::ge;
+      break;
+    case arith::CmpFPredicate::OLT:
+    case arith::CmpFPredicate::ULT:
+      predicate = emitc::CmpPredicate::lt;
+      break;
+    case arith::CmpFPredicate::OLE:
+    case arith::CmpFPredicate::ULE:
+      predicate = emitc::CmpPredicate::le;
+      break;
+    case arith::CmpFPredicate::ONE:
+    case arith::CmpFPredicate::UNE:
+      predicate = emitc::CmpPredicate::ne;
+      break;
+    default:
+      break;
+    }
+
+    assert(predicate.has_value());
+
+    if (auto vecType = dyn_cast<VectorType>(type)) {
+      rewriter.replaceOpWithNewOp<npu::VCmpF32Op>(
+          cmpOp, vecType, adaptor.getLhs(), adaptor.getRhs(),
+          emitc::stringifyEnum(*predicate), vecType.getNumElements());
+      return success();
+    }
+
+    rewriter.replaceOpWithNewOp<emitc::CmpOp>(
+        cmpOp, type, *predicate, adaptor.getLhs(), adaptor.getRhs());
+
+    return success();
+  }
+};
+
+struct ArithSelectOpToNPULowering : public OpConversionPattern<arith::SelectOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult
+  matchAndRewrite(arith::SelectOp selOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    auto type = getTypeConverter()->convertType(selOp.getType());
+    if (auto vecType = dyn_cast<VectorType>(type)) {
+      rewriter.replaceOpWithNewOp<npu::VFilterF32Op>(
+          selOp, adaptor.getTrueValue(), adaptor.getFalseValue(),
+          adaptor.getCondition(), vecType.getNumElements());
+      return success();
+    }
+
+    rewriter.replaceOpWithNewOp<arith::SelectOp>(selOp, adaptor.getOperands());
     return success();
   }
 };
@@ -789,6 +869,8 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                ArithMulFToNPULowering,
                ArithDivFToNPULowering,
                ArithMaxNumFToNPULowering,
+               ArithSelectOpToNPULowering,
+               ArithCmpFToNPULowering,
                MathExpToNPULowering,
                MathTanhToNPULowering,
                MathRsqrtToNPULowering,

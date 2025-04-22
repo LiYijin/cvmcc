@@ -272,6 +272,7 @@ bool ConvertPolygeistToNPUPass::shouldVectorizeMemrefLoadOp(
       }
     }
   }
+
   return true;
 }
 
@@ -312,7 +313,8 @@ Operation *ConvertPolygeistToNPUPass::vectorizeLLVMLoad(LLVM::LoadOp loadOp) {
 }
 
 Operation *ConvertPolygeistToNPUPass::vectorizeMemrefLoad(memref::LoadOp loadOp) {
-  if (!shouldVectorize(loadOp)) {
+  // FIXME(wcao): Only support to vectorize the float32 operations now.
+  if (!shouldVectorize(loadOp) || !loadOp.getResult().getType().isF32()) {
     // using scalar operation: remain memref.load
     ICT_DEBUG("ConvertPolygeistToNPU:vectorizeMemrefLoad(): loadOp is in a "
               "reduction pattern, should not vectorize.\n");
@@ -728,30 +730,22 @@ Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
     return vectorizeLLVMLoad(loadOp);
   if (auto storeOp = llvm::dyn_cast<LLVM::StoreOp>(op))
     return vectorizeLLVMStore(storeOp);
-  if (auto addOp = dyn_cast<arith::AddFOp>(op))
-    return vectorGeneralOp(addOp);
-  if(auto subOp = dyn_cast<arith::SubFOp>(op))
-    return vectorGeneralOp(subOp);
-  if(auto mulOp = dyn_cast<arith::MulFOp>(op))
-    return vectorGeneralOp(mulOp);
-  if(auto divOp = dyn_cast<arith::DivFOp>(op))
-    return vectorGeneralOp(divOp);
-  if (auto expOp = dyn_cast<math::ExpOp>(op))
-    return vectorGeneralOp(expOp);
-  if (auto tanhOp = dyn_cast<math::TanhOp>(op))
-    return vectorGeneralOp(tanhOp);
-  if (auto maxNumFOp = dyn_cast<arith::MaxNumFOp>(op))
-    return vectorGeneralOp(maxNumFOp);
-  if (auto rsqrtOp = dyn_cast<math::RsqrtOp>(op))
-    return vectorGeneralOp(rsqrtOp);
-  if (auto sqrtOp = dyn_cast<math::SqrtOp>(op))
-    return vectorGeneralOp(sqrtOp);
-  if (auto logOp = dyn_cast<math::LogOp>(op))
-    return vectorGeneralOp(logOp);
-  if (auto absOp = dyn_cast<math::AbsFOp>(op))
-    return vectorGeneralOp(absOp);
-  if (auto negOp = dyn_cast<arith::NegFOp>(op))
-    return vectorGeneralOp(negOp);
+  
+  if (isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
+          arith::MaxNumFOp, arith::MinNumFOp, arith::NegFOp, 
+          arith::CmpFOp>(op))
+    return vectorGeneralOp(op);
+  
+  if (auto selectOp = dyn_cast<arith::SelectOp>(op)) {
+    if (selectOp.getType().isF32())
+      return vectorGeneralOp(op);
+    return nullptr;
+  }
+  
+  if (isa<math::ExpOp, math::TanhOp, math::RsqrtOp, math::SqrtOp,
+          math::LogOp, math::AbsFOp>(op))
+    return vectorGeneralOp(op);
+
   if (auto funcCallOp = dyn_cast<func::CallOp>(op))
     return vectorFuncCallOp(funcCallOp);   // Now, should not reach here.
   return nullptr;
@@ -1458,6 +1452,15 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       // Convert vector operations to NPU operations.
       RewritePatternSet patterns(&getContext());
       LLVMTypeConverter TransferConverter(&getContext());
+
+      TransferConverter.addConversion(
+        [](VectorType vecType) -> std::optional<Type> {
+        if (vecType.getElementType().isInteger(1))
+          return VectorType::get(vecType.getShape(),
+              FloatType::getF32(vecType.getContext()));
+        return vecType;
+      });
+
       TransferConverter.addConversion(
           [&](MemRefType type) -> std::optional<Type> {
             auto elementType = myConvertMemrefElementTypeForLLVMPointer(

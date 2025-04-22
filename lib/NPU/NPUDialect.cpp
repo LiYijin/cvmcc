@@ -561,3 +561,62 @@ LogicalResult MovUBToUBReadOp::canonicalize(MovUBToUBReadOp op, PatternRewriter 
 
   return failure();
 }
+
+//===----------------------------------------------------------------------===//
+// VCmpF32Op
+//===----------------------------------------------------------------------===//
+
+void VCmpF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
+                                            MLIRContext *context) {
+  // TODO
+}
+
+//===----------------------------------------------------------------------===//
+// VFilterF32Op
+//===----------------------------------------------------------------------===//
+
+LogicalResult VFilterF32Op::canonicalize(VFilterF32Op op, PatternRewriter &rewriter) {
+  auto index = op.getIndex();
+  auto lhs = op.getLhs();
+  auto rhs = op.getRhs();
+
+  if (auto cmpOp = index.getDefiningOp<npu::VCmpF32Op>()) {
+    if (lhs == cmpOp.getLhs() && rhs == cmpOp.getRhs()) {
+      rewriter.replaceOpWithNewOp<npu::VCmpFilterF32Op>(
+        op, op.getType(), lhs, rhs, cmpOp.getPredicate(), op.getNumElems());
+      return success();
+    }
+  }
+
+  return failure();
+}
+
+//===----------------------------------------------------------------------===//
+// VCmpFilterF32Op
+//===----------------------------------------------------------------------===//
+
+LogicalResult VCmpFilterF32Op::canonicalize(VCmpFilterF32Op op, PatternRewriter &rewriter) {
+  auto rhs = scalarize(rewriter, op.getRhs());
+
+  if (succeeded(rhs)) {
+    rewriter.replaceOpWithNewOp<npu::VCmpFilterF32Op>(
+      op, op.getType(), op.getLhs(), rhs.value(), op.getMode(), op.getNumElems());
+    return success();
+  }
+
+  auto lhs = scalarize(rewriter, op.getLhs());
+  if (succeeded(lhs)) {
+    auto mode = llvm::StringSwitch<StringRef>(op.getMode())
+                  .Case("lt", "gt")
+                  .Case("le", "ge")
+                  .Case("gt", "lt")
+                  .Case("ge", "le")
+                  .Default(op.getMode());
+
+    rewriter.replaceOpWithNewOp<npu::VCmpFilterF32Op>(
+      op, op.getType(), op.getRhs(), lhs.value(), mode, op.getNumElems());
+    return success();
+  }
+
+  return failure();
+}
