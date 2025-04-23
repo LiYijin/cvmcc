@@ -44,6 +44,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "NPU/MyDebug.h"
+#include "NPU/NPUUtils.h"
 
 #include <llvm/ADT/StringRef.h>
 #include <memory>
@@ -2448,13 +2449,15 @@ struct WrapAndReplaceBarrierPass
       }
     }
 
-    char *blockSizeStr = getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE");
-    if (!blockSizeStr) {
+    SmallVector<int> blockDim;
+    auto res = mlir::npu::getBlockSize(blockDim);
+    if (failed(res)) {
       ICT_ERROR("WrapAndReplaceBarrierPass::runOnOperation(): "
                 "POLYGEIST_GPU_KERNEL_BLOCK_SIZE is not set!\n");
       exit(-1);
     }
-    int blockSize = atoi(blockSizeStr);
+
+    int blockSize = res.value();
 
     // wrap kernel function body with scf.parallel.
     for(auto func : kernelFuncs) {
@@ -2540,10 +2543,10 @@ struct WrapAndReplaceBarrierPass
         exit(-1);
       }
 
-      unsigned blockDimY = 1;
-      if (threadDims == 2) {
-        if (char * blockDimYStr = getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE_Y"))
-          blockDimY = ::atoi(blockDimYStr);
+      SmallVector<int> blockDim;
+      if (failed(mlir::npu::getBlockSize(blockDim))) {
+        ICT_ERROR("Cannot get env POLYGEIST_GPU_KERNEL_BLOCK_SIZE!\n");
+        exit(-1);
       }
 
       // replace and delete gpu.thread_id x.
@@ -2554,7 +2557,7 @@ struct WrapAndReplaceBarrierPass
         if (threadDims == 2) {
           OpBuilder builder(&scfParallelOpBlock->front());
           auto loc = scfParallelOp.getLoc();
-          auto blockDimYOp = builder.create<arith::ConstantOp>(loc, builder.getIndexAttr(blockDimY));
+          auto blockDimYOp = builder.create<arith::ConstantOp>(loc, builder.getIndexAttr(blockDim[1]));
           if (gpuThreadIdOp.getDimension() == gpu::Dimension::x)
             newOffset = builder.create<arith::DivUIOp>(loc, newOffset, blockDimYOp);
           else

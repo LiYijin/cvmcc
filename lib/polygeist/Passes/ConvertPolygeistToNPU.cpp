@@ -82,6 +82,7 @@
 #include "polygeist/Passes/VectorToNPU.h"
 #include "polygeist/Passes/GPUNPULowering.h"
 #include "NPU/MyDebug.h"
+#include "NPU/NPUUtils.h"
 #include <queue>
 #include <cassert>
 
@@ -803,21 +804,13 @@ void ConvertPolygeistToNPUPass::convertScfParallelToScfFor(
   });
 
   // replace gpu.block_dim ops.
-  SmallVector<int> blockDim(3, 1);
+  SmallVector<int> blockDim;
 
-  char *blockSizeStr = getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE");
-  if (!blockSizeStr) {
+  if (failed(mlir::npu::getBlockSize(blockDim))) {
     ICT_ERROR("ConvertPolygeistToNPUPass::convertScfParallelToScfFor: "
               "POLYGEIST_GPU_KERNEL_BLOCK_SIZE is not set!\n");
     exit(-1);
   }
-  
-  blockDim[0] = atoi(blockSizeStr);
-
-  if (blockSizeStr = getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE_Y"))
-    blockDim[1] = atoi(blockSizeStr);
-  if (blockSizeStr = getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE_Z"))
-    blockDim[2] = atoi(blockSizeStr);
 
   std::vector<Operation *> toErase;
   gpuFunc.walk([&](gpu::BlockDimOp gpuBlockDimOp) {
@@ -1449,8 +1442,24 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
             memrefType.getShape(), memrefType.getElementType(),
             memrefType.getLayout(),
             mlir::IntegerAttr::get(builder.getIntegerType(64), 5));
+        
         auto newAllocaOp = builder.create<memref::AllocaOp>(loc, newMemrefType, allocaOp.getOperands());
-        allocaOp.replaceAllUsesWith(newAllocaOp.getMemref());
+        auto castOp = builder.create<UnrealizedConversionCastOp>(loc, allocaOp.getType(), newAllocaOp.getMemref());
+        
+        // FIXME(wcao): If this alloca is used by load/store op, we should directly replace
+        // the use by new alloca one with address space 5. Otherwise, we must keep the type
+        // to avoid verifier errors.
+        while (!allocaOp->use_empty()) {
+          auto use = allocaOp->use_begin();
+          auto owner = use->getOwner();
+          if (isa<vector::TransferReadOp, vector::TransferWriteOp>(owner) ||
+              isa<memref::LoadOp, memref::StoreOp>(owner)) {
+            use->set(newAllocaOp.getMemref());
+          } else {
+            use->set(castOp->getResult(0));
+          }
+        }
+
         allocaOp.erase();
       }
       waitProcessedMemrefAllocaOps.clear();
@@ -1547,18 +1556,18 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
     });
   }
 
-  getOperation()->walk([](UnrealizedConversionCastOp castOp) {
-    if (castOp->getNumResults() == 1) {
-      auto srcType = castOp.getInputs().front().getType();
-      auto dstType = castOp.getOutputs().front().getType();
-      if (isa<IndexType>(srcType) || isa<IndexType>(dstType)) {
-        OpBuilder builder(castOp);
-        auto newCast = builder.create<arith::IndexCastOp>(
-          castOp.getLoc(), dstType, castOp.getInputs().front());
-        castOp->replaceAllUsesWith(newCast->getResults());
-      }
-    }
-  });
+  // getOperation()->walk([](UnrealizedConversionCastOp castOp) {
+  //   if (castOp->getNumResults() == 1) {
+  //     auto srcType = castOp.getInputs().front().getType();
+  //     auto dstType = castOp.getOutputs().front().getType();
+  //     if (isa<IndexType>(srcType) || isa<IndexType>(dstType)) {
+  //       OpBuilder builder(castOp);
+  //       auto newCast = builder.create<arith::IndexCastOp>(
+  //         castOp.getLoc(), dstType, castOp.getInputs().front());
+  //       castOp->replaceAllUsesWith(newCast->getResults());
+  //     }
+  //   }
+  // });
 
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to NPU:\n");
   getOperation()->dump();

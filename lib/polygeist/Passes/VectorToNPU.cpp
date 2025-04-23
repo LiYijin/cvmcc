@@ -655,6 +655,7 @@ template <typename CastLikeOp>
 struct CastLikeOpToEmitCLowering : public OpConversionPattern<CastLikeOp> {
   using OpConversionPattern<CastLikeOp>::OpConversionPattern;
   using OpAdaptor = typename CastLikeOp::Adaptor;
+  using OpConversionPattern<CastLikeOp>::getTypeConverter;
 
   LogicalResult
   matchAndRewrite(CastLikeOp castOp, OpAdaptor adaptor,
@@ -664,7 +665,7 @@ struct CastLikeOpToEmitCLowering : public OpConversionPattern<CastLikeOp> {
 
     assert(castOp->getNumResults() == 1);
     
-    auto type = castOp->getResult(0).getType();
+    auto type = getTypeConverter()->convertType(castOp->getResult(0).getType());
     auto inputType = adaptor.getOperands().front().getType();
     if (type == inputType) {
       rewriter.replaceOp(castOp, adaptor.getOperands().front());
@@ -886,6 +887,7 @@ void mlir::populateLowerToEmitCPatterns(RewritePatternSet &patterns,
               CastLikeOpToEmitCLowering<arith::UIToFPOp>,
               CastLikeOpToEmitCLowering<arith::FPToSIOp>,
               CastLikeOpToEmitCLowering<arith::FPToUIOp>,
+              CastLikeOpToEmitCLowering<memref::CastOp>,
               ArithBinOpToEmitCLowering<arith::AddFOp, emitc::AddOp>,
               ArithBinOpToEmitCLowering<arith::SubFOp, emitc::SubOp>,
               ArithBinOpToEmitCLowering<arith::MulFOp, emitc::MulOp>,

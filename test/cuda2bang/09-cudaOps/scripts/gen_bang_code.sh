@@ -30,7 +30,11 @@ for cu_file in "$CU_SRC_DIR"/*.cu; do
 
     # FIXME
     case "$filename_noext" in  
-        level_1_prlblem_3_sample_0_Batched_matrix_multiplication | level_1_prlblem_10_sample_0_3D_tensor_matrix_multiplication | level_1_prlblem_29_sample_0_Softplus | level_1_prlblem_32_sample_0_HardTanh | level_1_prlblem_43_sample_0_Max_Pooling_3D | level_1_prlblem_45_sample_0_Average_Pooling_2D | level_1_prlblem_49_sample_0_Max_reduction_over_a_dimension | level_1_prlblem_53_sample_0_Min_reduction_over_a_dimension | level_1_prlblem_54_sample_0_conv_standard_3D__square_input__square_kernel | level_1_prlblem_66_sample_0_conv_standard_3D__asymmetric_input__asymmetric_kernel | level_1_prlblem_69_sample_0_conv_transposed_2D__asymmetric_input__asymmetric_kernel)  
+        level_1_prlblem_43_sample_0_Max_Pooling_3D |\
+        level_1_prlblem_53_sample_0_Min_reduction_over_a_dimension |\
+        level_1_prlblem_54_sample_0_conv_standard_3D__square_input__square_kernel |\
+        level_1_prlblem_66_sample_0_conv_standard_3D__asymmetric_input__asymmetric_kernel |\
+        level_1_prlblem_69_sample_0_conv_transposed_2D__asymmetric_input__asymmetric_kernel)
             continue  
             ;;  
         *)  

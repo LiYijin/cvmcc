@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "NPU/NPUDialect.h"
+#include "NPU/NPUUtils.h"
 #include "NPU/Passes/Passes.h"
 #include "polygeist/Passes/VectorToNPU.h"
 
@@ -340,9 +341,12 @@ static int64_t getVectorSize() {
 }
 
 static int64_t getBlockSize() {
-  if (auto env = ::getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE"))
-    return ::atoi(env);
-  return getVectorSize();
+  SmallVector<int> dim;
+  auto blockSize = mlir::npu::getBlockSize(dim);
+  if (failed(blockSize))
+    return getVectorSize();
+
+  return *blockSize;
 }
 
 static bool matchConstForOp(scf::ForOp forOp, int64_t &lb, int64_t &ub,
