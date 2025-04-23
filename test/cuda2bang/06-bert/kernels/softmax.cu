@@ -1,10 +1,76 @@
 #include "cuda_op.h"
 
-#pragma lower_to(_Z14blockReduceSumf, "polygeist.block_reduce_sum")
-extern __device__ float blockReduceSum(float);
+static __inline__ __device__ float warpReduceSum(float val) {
+  // 使用 volatile 关键字保证共享内存访问的正确性
+  __shared__ volatile float shared[1024];
+  int lane = threadIdx.x % warpSize;
 
-#pragma lower_to(_Z14blockReduceMaxf, "polygeist.block_reduce_max")
-extern __device__ float blockReduceMax(float);
+  // 将每个线程的值写入共享内存
+  shared[threadIdx.x] = val;
+
+  // 执行逐步归约操作，依次在 16, 8, 4, 2, 1 个线程内进行
+  for (unsigned s = warpSize/2; s > 0; s >>= 1) {
+    if (lane < s)
+      shared[threadIdx.x] += shared[threadIdx.x + s];
+    __syncthreads();
+  }
+
+  // 返回 warp 内的总和
+  return shared[threadIdx.x - lane];
+}
+
+#pragma lower_to(_ZL14blockReduceSumf, "polygeist.block_reduce_sum")
+static __inline__ __device__ float blockReduceSum(float val) {
+  static __shared__ float shared[32];
+  int lane = threadIdx.x & 0x1f;
+  int wid = threadIdx.x >> 5;
+
+  val = warpReduceSum(val);
+
+  if (lane == 0)
+    shared[wid] = val;
+  __syncthreads();
+
+  val = (threadIdx.x < (blockDim.x >> 5)) ? shared[lane] : 0.0f;
+  val = warpReduceSum(val);
+  return val;
+}
+
+static __inline__ __device__ float warpReduceMax(float val) {
+  // 使用 volatile 关键字保证共享内存访问的正确性
+  __shared__ volatile float shared[1024];
+  int lane = threadIdx.x % warpSize;
+
+  // 将每个线程的值写入共享内存
+  shared[threadIdx.x] = val;
+
+  // 执行逐步归约操作，依次在 16, 8, 4, 2, 1 个线程内进行
+  for (unsigned s = warpSize/2; s > 0; s >>= 1) {
+    if (lane < s)
+      shared[threadIdx.x] = max(shared[threadIdx.x], shared[threadIdx.x + s]);
+    __syncthreads();
+  }
+
+  // 返回 warp 内的总和
+  return shared[threadIdx.x - lane];
+}
+
+#pragma lower_to(_ZL14blockReduceMaxf, "polygeist.block_reduce_max")
+static __inline__ __device__ float blockReduceMax(float val) {
+  static __shared__ float shared[32];
+  int lane = threadIdx.x & 0x1f;
+  int wid = threadIdx.x >> 5;
+
+  val = warpReduceMax(val);
+
+  if (lane == 0)
+    shared[wid] = val;
+  __syncthreads();
+
+  val = (threadIdx.x < (blockDim.x >> 5)) ? shared[lane] : -1e20f;
+  val = warpReduceMax(val);
+  return val;
+}
 
 __global__ void softmax(float *qk_buf_, const float *attr_mask,
                         const float scalar)
@@ -34,29 +100,10 @@ __global__ void softmax(float *qk_buf_, const float *attr_mask,
     max_val = max(max_val, qk[tid + i * kWarpSize]);
   }
 
+  __syncthreads();
+
   // compute warpReduceMax(max_val)
-  // The reson why here only need warpReduceMax is that the blockDim is 32, so warpReduceMax is enough.
-#if 0
-  __shared__ volatile float shared[1024];
-  int lane = tid % kWarpSize;
-
-  shared[tid] = max_val;
-  __syncthreads();
-
-  for(unsigned int s = 16; s > 0; s >>= 1) {
-    if(lane < s) {
-      shared[tid] = max(shared[tid], shared[tid + s]);
-    }
-    __syncthreads();
-  }
-
-  max_val = shared[tid - lane];
-  __syncthreads();
-#else
-  __syncthreads();
   max_val = blockReduceMax(max_val);
-#endif
-
 
   float sum_val = 0.0f;
   for (int i = 0; i < warp_cols_num; ++i)
@@ -66,21 +113,8 @@ __global__ void softmax(float *qk_buf_, const float *attr_mask,
     sum_val = sum_val + qk[tid + i * kWarpSize];
   }
   
-#if 0
   // compute warpReduceSum(sum_val)
-  shared[tid] = sum_val;
-  __syncthreads();
-
-  for(unsigned int s = 16; s > 0; s >>= 1) { 
-    if(lane < s) {
-      shared[tid] = shared[tid] + shared[tid + s];
-    }
-    __syncthreads();
-  }
-  sum_val = shared[tid - lane];
-#else
   sum_val = blockReduceSum(sum_val);
-#endif
 
   float mean_val;
   mean_val = 1.0f / (sum_val + 1e-6f);

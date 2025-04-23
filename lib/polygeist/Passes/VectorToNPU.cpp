@@ -644,16 +644,9 @@ struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
                   ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("GPUBlockIdToNPULowering: process op: \n");
     blockIdOp.dump();
-    // if(blockIdOp.getDimension() != gpu::Dimension::x) {
-    //   ICT_ERROR("GPUBlockIdToNPULowering: block id dimension is not x\n");
-    //   exit(-1);
-    // }
-    if (blockIdOp.getDimension() == gpu::Dimension::x) {
-      rewriter.replaceOpWithNewOp<npu::BlockIdOp>(blockIdOp, rewriter.getI64Type());
-    } else {
-      assert(blockIdOp.getDimension() == gpu::Dimension::y);
-      rewriter.replaceOpWithNewOp<npu::BlockIdOp>(blockIdOp, rewriter.getI64Type(), "Y");
-    }
+    auto dimension = blockIdOp.getDimension();
+    rewriter.replaceOpWithNewOp<npu::BlockIdOp>(blockIdOp,
+        rewriter.getI64Type(), gpu::stringifyDimension(dimension).upper());
     return success();
   }
 };
@@ -662,6 +655,7 @@ template <typename CastLikeOp>
 struct CastLikeOpToEmitCLowering : public OpConversionPattern<CastLikeOp> {
   using OpConversionPattern<CastLikeOp>::OpConversionPattern;
   using OpAdaptor = typename CastLikeOp::Adaptor;
+  using OpConversionPattern<CastLikeOp>::getTypeConverter;
 
   LogicalResult
   matchAndRewrite(CastLikeOp castOp, OpAdaptor adaptor,
@@ -671,7 +665,7 @@ struct CastLikeOpToEmitCLowering : public OpConversionPattern<CastLikeOp> {
 
     assert(castOp->getNumResults() == 1);
     
-    auto type = castOp->getResult(0).getType();
+    auto type = getTypeConverter()->convertType(castOp->getResult(0).getType());
     auto inputType = adaptor.getOperands().front().getType();
     if (type == inputType) {
       rewriter.replaceOp(castOp, adaptor.getOperands().front());
@@ -893,6 +887,7 @@ void mlir::populateLowerToEmitCPatterns(RewritePatternSet &patterns,
               CastLikeOpToEmitCLowering<arith::UIToFPOp>,
               CastLikeOpToEmitCLowering<arith::FPToSIOp>,
               CastLikeOpToEmitCLowering<arith::FPToUIOp>,
+              CastLikeOpToEmitCLowering<memref::CastOp>,
               ArithBinOpToEmitCLowering<arith::AddFOp, emitc::AddOp>,
               ArithBinOpToEmitCLowering<arith::SubFOp, emitc::SubOp>,
               ArithBinOpToEmitCLowering<arith::MulFOp, emitc::MulOp>,

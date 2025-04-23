@@ -253,11 +253,8 @@ static LogicalResult printConstantOp(CppEmitter &emitter, Operation *operation,
 
     auto &os = emitter.ostream();
     os << "__bang_write_value(" << emitter.getOrCreateName(result) << ", "
-       << vecType.getNumElements() << ", (";
+       << vecType.getNumElements() << ", ";
 
-    (void)emitter.emitType(operation->getLoc(), vecType.getElementType());
-
-    os << ")";
     auto attr = FloatAttr::get(vecType.getElementType(), denseAttr.getSplatValue<APFloat>());
     if (failed(emitter.emitAttribute(result.getLoc(), attr)))
       return failure();
@@ -310,6 +307,16 @@ static LogicalResult printOperation(CppEmitter &emitter,
   Attribute value = constantOp.getValueAttr();
 
   return printConstantOp(emitter, operation, value);
+}
+
+static LogicalResult printOperation(CppEmitter &emitter,
+                                    LLVM::UndefOp undefOp) {
+  auto result = undefOp->getResult(0);
+  if (!emitter.shouldDeclareVariablesAtTop()) {
+    if (failed(emitter.emitVariableDeclaration(result, false)))
+      return failure();
+  }
+  return success();
 }
 
 static LogicalResult printOperation(CppEmitter &emitter,
@@ -1920,6 +1927,92 @@ static LogicalResult printOperation(CppEmitter &emitter, emitc::IfOp ifOp) {
   return success();
 }
 
+//FIXME(wcao): This printer may only work for non-vectorized code.
+static LogicalResult printOperation(CppEmitter &emitter,
+                                    scf::WhileOp whileOp) {
+  auto &os = emitter.ostream();
+
+  OperandRange operands = whileOp.getInits();
+  Block::BlockArgListType iterArgs = whileOp.getBeforeArguments();
+  Block::BlockArgListType bodyIterArgs = whileOp.getAfterArguments();
+  Operation::result_range results = whileOp.getResults();
+
+  if (!emitter.shouldDeclareVariablesAtTop()) {
+    for (OpResult result : results) {
+    if (failed(emitter.emitVariableDeclaration(result, true)))
+      return failure();
+    }
+  }
+
+  for (auto pair : llvm::zip(iterArgs, operands)) {
+    if (failed(emitter.emitType(whileOp.getLoc(), std::get<0>(pair).getType())))
+      return failure();
+
+    os << " " << emitter.getOrCreateName(std::get<0>(pair)) << " = ";
+    os << emitter.getOrCreateName(std::get<1>(pair)) << ";";
+    os << "\n";
+  }
+
+  os << "while (true) {\n";
+  os.indent();
+
+  Region &beforeRegion = whileOp.getBefore();
+  auto regionOps = beforeRegion.getOps();
+
+  for (auto it = regionOps.begin(); std::next(it) != regionOps.end(); ++it) {
+    bool trailingSemicolon = !isa<scf::ForOp, scf::IfOp, scf::WhileOp>(*it);
+    if (failed(emitter.emitOperation(*it, trailingSemicolon)))
+      return failure();
+  }
+
+  auto condOp = dyn_cast_or_null<scf::ConditionOp>(
+  beforeRegion.getBlocks().front().getTerminator());
+  assert(condOp && "'do-while' like loops are not supported!");
+
+  os << "if (!" << emitter.getOrCreateName(condOp.getCondition()) << ") break;\n";
+
+  for (auto pair : llvm::zip(bodyIterArgs, condOp.getArgs())) {
+    if (failed(emitter.emitType(whileOp.getLoc(), std::get<0>(pair).getType())))
+      return failure();
+
+    os << " " << emitter.getOrCreateName(std::get<0>(pair)) << " = ";
+    os << emitter.getOrCreateName(std::get<1>(pair)) << ";";
+    os << "\n";
+  }
+
+  Region &afterRegion = whileOp.getAfter();
+  regionOps = afterRegion.getOps();
+
+  for (auto it = regionOps.begin(); std::next(it) != regionOps.end(); ++it) {
+    bool trailingSemicolon = !isa<scf::ForOp, scf::IfOp, scf::WhileOp>(*it);
+    if (failed(emitter.emitOperation(*it, trailingSemicolon)))
+      return failure();
+  }
+
+  Operation *yieldOp = afterRegion.getBlocks().front().getTerminator();
+  // Copy yield operands into iterArgs at the end of a loop iteration.
+  for (auto pair : llvm::zip(iterArgs, yieldOp->getOperands())) {
+    BlockArgument iterArg = std::get<0>(pair);
+    Value operand = std::get<1>(pair);
+    os << emitter.getOrCreateName(iterArg) << " = "
+       << emitter.getOrCreateName(operand) << ";\n";
+  }
+
+  os.unindent() << "}";
+
+  // Copy iterArgs into results after the for loop.
+  for (auto pair : llvm::zip(results, iterArgs)) {
+    OpResult result = std::get<0>(pair);
+    BlockArgument iterArg = std::get<1>(pair);
+
+    os << "\n"
+    << emitter.getOrCreateName(result) << " = "
+    << emitter.getOrCreateName(iterArg) << ";";
+  }
+
+  return success();
+}
+
 static LogicalResult printOperation(CppEmitter &emitter, scf::YieldOp yieldOp) {
   raw_ostream &os = emitter.ostream();
   Operation &parentOp = *yieldOp.getOperation()->getParentOp();
@@ -2525,7 +2618,7 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
           .Case<func::CallOp, func::ConstantOp, func::FuncOp, func::ReturnOp>(
               [&](auto op) { return printOperation(*this, op); })
           // SCF ops.
-          .Case<scf::ForOp, scf::YieldOp>(
+          .Case<scf::ForOp, scf::WhileOp, scf::YieldOp>(
               [&](auto op) { return printOperation(*this, op); })
           // Arithmetic ops.
           .Case<arith::ConstantOp, arith::SelectOp, arith::AddIOp,
@@ -2548,7 +2641,7 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
           .Case<LLVM::GEPOp>([&](auto op) { return printLLVMGEPOp(*this, op); })
           .Case<LLVM::LoadOp, LLVM::StoreOp>(
               [&](auto op) { return printLLVMLdStOp(*this, op); })
-          .Case<LLVM::ConstantOp>(
+          .Case<LLVM::ConstantOp, LLVM::UndefOp>(
               [&](auto op) { return printOperation(*this, op); })
           .Case<memref::LoadOp, memref::StoreOp>(
               [&](auto op) { return printMemrefLdStOp(*this, op); })

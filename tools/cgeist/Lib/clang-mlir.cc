@@ -1877,10 +1877,29 @@ MLIRScanner::EmitBuiltinOps(clang::CallExpr *expr) {
         for (auto a : expr->arguments()) {
           args.push_back(Visit(a).getValue(loc, builder));
         }
-        return make_pair(ValueCategory(builder.create<mlir::arith::MaxNumFOp>(
-                                           loc, args[0], args[1]),
-                                       /*isReference*/ false),
-                         true);
+
+        auto type = args.front().getType();
+        if (isa<mlir::FloatType>(type)) {
+          return make_pair(ValueCategory(builder.create<mlir::arith::MaxNumFOp>(
+                                            loc, args[0], args[1]),
+                                        /*isReference*/ false),
+                          true);
+        } else {
+          auto iType = dyn_cast<mlir::IntegerType>(type);
+          assert(iType != nullptr);
+
+          if (iType.isSigned())
+            return make_pair(ValueCategory(builder.create<mlir::arith::MaxSIOp>(
+                                        loc, args[0], args[1]),
+                                    /*isReference*/ false),
+                            true);
+          
+          return make_pair(ValueCategory(builder.create<mlir::arith::MaxUIOp>(
+                                  loc, args[0], args[1]),
+                              /*isReference*/ false),
+                          true);
+
+        }
       }
       // add rsqrtf
       if (sr->getDecl()->getIdentifier() && sr->getDecl()->getName() == "rsqrtf") {
