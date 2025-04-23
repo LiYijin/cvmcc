@@ -230,14 +230,14 @@ AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
       return nullptr;
     }
     Operation *front = nullptr;
-    SmallVector<Value> ops;
-    opsTodos.push_back(&ops);
+    SmallVector<Value> *ops = new SmallVector<Value>();
+    opsTodos.push_back(ops);
     std::function<void(Operation *)> getAllOps = [&](Operation *todo) {
       for (auto v : todo->getOperands()) {
         if (llvm::all_of(op->getRegions(), [&](Region &r) {
               return !r.isAncestor(v.getParentRegion());
             }))
-          ops.push_back(v);
+          ops->push_back(v);
       }
       for (auto &r : todo->getRegions()) {
         for (auto &b : r.getBlocks())
@@ -246,7 +246,7 @@ AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
       }
     };
     getAllOps(op);
-    for (auto o : ops) {
+    for (auto o : *ops) {
       Operation *next;
       if (auto *op = o.getDefiningOp()) {
         if (Value nv = fix(o, index)) {
@@ -268,6 +268,8 @@ AffineApplyNormalizer::AffineApplyNormalizer(AffineMap map,
       else if (DI.dominates(front, next))
         front = next;
     }
+
+    delete opsTodos.back();
     opsTodos.pop_back();
     if (!front)
       op->dump();

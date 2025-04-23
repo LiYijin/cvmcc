@@ -28,19 +28,7 @@ for cu_file in "$CU_SRC_DIR"/*.cu; do
     filename=$(basename -- "$cu_file")  
     filename_noext="${filename%.cu}"  
 
-    # FIXME
-    case "$filename_noext" in  
-        level_1_prlblem_43_sample_0_Max_Pooling_3D |\
-        level_1_prlblem_53_sample_0_Min_reduction_over_a_dimension |\
-        level_1_prlblem_54_sample_0_conv_standard_3D__square_input__square_kernel |\
-        level_1_prlblem_66_sample_0_conv_standard_3D__asymmetric_input__asymmetric_kernel |\
-        level_1_prlblem_69_sample_0_conv_transposed_2D__asymmetric_input__asymmetric_kernel)
-            continue  
-            ;;  
-        *)  
-            echo "[Generating Bang Code] $filename_noext ($current_file / $total_files)"  
-            ;;  
-    esac
+    echo "[Generating Bang Code] $filename_noext ($current_file / $total_files)"  
     
     if $CGEIST --function=* -cuda-lower -output-intermediate-gpu -scal-rep=0 \
         -raise-scf-to-affine --cuda-gpu-arch=$CUDA_GPU_ARCH -parallel-licm=1 \
