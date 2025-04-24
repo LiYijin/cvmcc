@@ -442,6 +442,14 @@ static LogicalResult printOperation(CppEmitter &emitter, arith::AndIOp andOp) {
   return printArithBinaryOp(emitter, andOp, "&");
 }
 
+static LogicalResult printOperation(CppEmitter &emitter, arith::XOrIOp xorOp) {
+  return printArithBinaryOp(emitter, xorOp, "^");
+}
+
+static LogicalResult printOperation(CppEmitter &emitter, arith::OrIOp orOp) {
+  return printArithBinaryOp(emitter, orOp, "|");
+}
+
 static LogicalResult printOperation(CppEmitter &emitter, arith::ShRUIOp shrOp) {
   return printArithBinaryOp(emitter, shrOp, ">>");
 }
@@ -2676,7 +2684,7 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
                 arith::ShLIOp, arith::DivSIOp, arith::RemSIOp, arith::DivUIOp,
                 arith::RemUIOp, arith::MulIOp, arith::CmpIOp, arith::SubIOp,
                 arith::ShRUIOp, arith::MaxNumFOp, arith::MinNumFOp,
-                arith::AddFOp, arith::AndIOp,
+                arith::AddFOp, arith::AndIOp, arith::OrIOp, arith::XOrIOp,
                 arith::DivFOp, arith::CmpFOp, arith::IndexCastOp>(
               [&](auto op) { return printOperation(*this, op); })
           .Case<emitc::LiteralOp>([&](auto op) { return success(); })
