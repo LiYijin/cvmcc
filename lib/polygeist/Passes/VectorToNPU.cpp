@@ -886,6 +886,59 @@ struct ArithCmpFToNPULowering : public OpConversionPattern<arith::CmpFOp> {
   }
 };
 
+struct LLVMICmpToNPULowering : public OpConversionPattern<LLVM::ICmpOp> {
+  using OpConversionPattern::OpConversionPattern;
+
+  LogicalResult 
+  matchAndRewrite(LLVM::ICmpOp cmpOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    auto type = getTypeConverter()->convertType(cmpOp.getType());
+    std::optional<emitc::CmpPredicate> predicate;
+
+    switch (cmpOp.getPredicate()) {
+    case LLVM::ICmpPredicate::eq:
+      predicate = emitc::CmpPredicate::eq;
+      break;
+    case LLVM::ICmpPredicate::ne:
+      predicate = emitc::CmpPredicate::ne;
+      break;
+    case LLVM::ICmpPredicate::sgt:
+    case LLVM::ICmpPredicate::ugt:
+      predicate = emitc::CmpPredicate::gt;
+      break;
+      case LLVM::ICmpPredicate::sge:
+      case LLVM::ICmpPredicate::uge:
+      predicate = emitc::CmpPredicate::ge;
+      break;
+    case LLVM::ICmpPredicate::slt:
+    case LLVM::ICmpPredicate::ult:
+      predicate = emitc::CmpPredicate::lt;
+      break;
+    case LLVM::ICmpPredicate::sle:
+    case LLVM::ICmpPredicate::ule:
+      predicate = emitc::CmpPredicate::le;
+      break;
+      break;
+    default:
+      break;
+    }
+
+    assert(predicate.has_value());
+
+    if (auto vecType = dyn_cast<VectorType>(type)) {
+      rewriter.replaceOpWithNewOp<npu::VCmpF32Op>(
+          cmpOp, vecType, adaptor.getLhs(), adaptor.getRhs(),
+          emitc::stringifyEnum(*predicate), vecType.getNumElements());
+      return success();
+    }
+
+    rewriter.replaceOpWithNewOp<emitc::CmpOp>(
+        cmpOp, type, *predicate, adaptor.getLhs(), adaptor.getRhs());
+
+    return success();
+  }
+};
+
 struct ArithSelectOpToNPULowering : public OpConversionPattern<arith::SelectOp> {
   using OpConversionPattern::OpConversionPattern;
 
@@ -902,6 +955,41 @@ struct ArithSelectOpToNPULowering : public OpConversionPattern<arith::SelectOp> 
 
     rewriter.replaceOpWithNewOp<arith::SelectOp>(selOp, adaptor.getOperands());
     return success();
+  }
+};
+
+template <typename OpTy>
+struct ArithOpToEmitCCallLowering : public OpConversionPattern<OpTy> {
+  using OpConversionPattern<OpTy>::OpConversionPattern;
+  using OpConversionPattern<OpTy>::getTypeConverter;
+
+  LogicalResult
+  matchAndRewrite(OpTy op, typename OpTy::Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    Type type = getTypeConverter()->convertType(op.getType());
+    if (!isa<VectorType>(type)) {
+      auto callee = llvm::StringSwitch<std::string>(op->getName().stripDialect().str())
+                      .Cases("maxnumf", "maximumf", "max_f")
+                      .Cases("minnumf", "minimumf", "min_f")
+                      .Case("maxsi", "max_s")
+                      .Case("maxui", "max_u")
+                      .Case("minsi", "min_s")
+                      .Case("minui", "min_u")
+                      .Default(""); // TODO
+      
+      if (callee == "")
+        return failure();
+
+      callee = llvm::formatv("__cn_scalar_{0}{1}", callee, type.getIntOrFloatBitWidth()).str();
+      rewriter.replaceOpWithNewOp<emitc::CallOp>(
+          op, type, callee,
+          /*static_args=*/nullptr,
+          /*template_args=*/nullptr,
+         adaptor.getOperands());
+      
+      return success();
+    }
+    return failure();
   }
 };
 
@@ -951,12 +1039,19 @@ void mlir::populateLowerToEmitCPatterns(RewritePatternSet &patterns,
               ArithBinOpToEmitCLowering<arith::MulFOp, emitc::MulOp>,
               ArithBinOpToEmitCLowering<arith::DivFOp, emitc::DivOp>,
               ArithBinOpToEmitCLowering<arith::RemFOp, emitc::RemOp>,
+              ArithOpToEmitCCallLowering<arith::MaximumFOp>,
+              ArithOpToEmitCCallLowering<arith::MinimumFOp>,
+              ArithOpToEmitCCallLowering<arith::MaxSIOp>,
+              ArithOpToEmitCCallLowering<arith::MaxUIOp>,
+              ArithOpToEmitCCallLowering<arith::MinSIOp>,
+              ArithOpToEmitCCallLowering<arith::MinUIOp>,
               MathOpToEmitCLowering<math::AbsFOp>,
               MathOpToEmitCLowering<math::LogOp>,
               MathOpToEmitCLowering<math::SqrtOp>,
               MathOpToEmitCLowering<math::RsqrtOp>,
               MathOpToEmitCLowering<math::ExpOp>,
               MathOpToEmitCLowering<math::TanhOp>,
-              MathOpToEmitCLowering<math::CountLeadingZerosOp> // TODO
+              MathOpToEmitCLowering<math::CountLeadingZerosOp>,
+              LLVMICmpToNPULowering // TODO
             >(typeConverter, &ctx);
 }

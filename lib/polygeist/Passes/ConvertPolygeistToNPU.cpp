@@ -434,7 +434,10 @@ Operation *ConvertPolygeistToNPUPass::vectorizeLLVMStore(LLVM::StoreOp storeOp) 
 
   auto loc = storeOp.getLoc();
   auto elementType = storeOp.getValue().getType();
-  auto vectorType = VectorType::get({vectorizeSize}, elementType);
+  
+  auto vectorType = dyn_cast_or_null<VectorType>(elementType);
+  if (!vectorType)
+    vectorType = VectorType::get({vectorizeSize}, elementType);
   auto addr = storeOp.getAddr();
 
   if (!isLoopInvariant(addr)) {
@@ -445,7 +448,7 @@ Operation *ConvertPolygeistToNPUPass::vectorizeLLVMStore(LLVM::StoreOp storeOp) 
     SmallVector<int64_t> shape{ShapedType::kDynamic};
 
     Value memref = builder.create<polygeist::Pointer2MemrefOp>(loc,
-        MemRefType::get(shape, elementType), addr);
+        MemRefType::get(shape, vectorType.getElementType()), addr);
     Value zero = builder.create<arith::ConstantOp>(loc, builder.getIndexAttr(0));
     auto permutationMap = AffineMap::getMultiDimIdentityMap(1, builder.getContext());
 
