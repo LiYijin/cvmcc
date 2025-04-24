@@ -197,6 +197,20 @@ def VMaxF32Op : NPU_Op<"vmax_f32", [Pure]> {
   ];
 }
 
+def VMinF32Op : NPU_Op<"vmin_f32", [Pure]> {
+  let summary = "Vector float32 min operation";
+  let description = [{
+    The `vmin_f32` operation compute min value of input vector element-wise.
+  }];
+
+  let arguments = (ins AnyVector:$lhs, AnyVector:$rhs, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let builders = [
+    OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
+  ];
+}
+
 def VTanhF32Op : NPU_Op<"vtanh_f32", [Pure]> {
   let summary = "Vector float32 tanh operation";
   let description = [{

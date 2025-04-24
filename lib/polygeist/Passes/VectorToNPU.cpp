@@ -577,6 +577,63 @@ struct ArithMaxNumFToNPULowering : public OpConversionPattern<arith::MaxNumFOp> 
   }
 };
 
+struct ArithMinNumFToNPULowering : public OpConversionPattern<arith::MinNumFOp> {
+  using OpConversionPattern<arith::MinNumFOp>::OpConversionPattern;
+  // ArithBinaryOpToNPULowering(const LLVMTypeConverter &typeConverter, MLIRContext *ctx)
+  //   : OpConversionPattern<SourceOp>(typeConverter, ctx) {}
+
+  LogicalResult
+  matchAndRewrite(arith::MinNumFOp minNumFOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const final {
+    ICT_DEBUG("ArithMinNumFToNPULowering: process op: \n");
+    minNumFOp.dump();
+    auto lhsValue = adaptor.getLhs();
+    auto rhsValue = adaptor.getRhs();
+    auto lhsType = lhsValue.getType();
+    auto rhsType = rhsValue.getType();
+    auto lhsVecType = llvm::dyn_cast_if_present<VectorType>(lhsType);
+    auto rhsVecType = llvm::dyn_cast_if_present<VectorType>(rhsType);
+    if (!lhsVecType || !rhsVecType) {
+      // scalar mode. arith.maxnumf -> llvm.fcmp + select
+      if(lhsType != rhsType) {
+        ICT_ERROR("ArithMinNumFToNPULowering: scalar mode, but lhsType != rhsType\n");
+        exit(-1);
+      }
+      auto loc = minNumFOp.getLoc();
+      auto fcmpOp = rewriter.create<LLVM::FCmpOp>(
+          loc, LLVM::FCmpPredicate::ogt, lhsValue, rhsValue);
+      auto selectOp = rewriter.create<LLVM::SelectOp>(loc, fcmpOp, lhsValue, rhsValue);
+      rewriter.replaceOp(minNumFOp, selectOp);
+      return success();
+    }
+    // Normally vector mode.
+    
+    if(lhsVecType.getShape().size() != 1 || rhsVecType.getShape().size() != 1) {
+      ICT_ERROR("ArithMinNumFToNPULowering: vector shape size is not 1\n");
+      exit(-1);
+    }
+    if(lhsVecType.getShape()[0] > 1) {
+      // operation's operand are both vector value.
+      // generate vectorized instructions such as npu.vadd_f32
+      if(lhsVecType.getShape().size() != 1 || rhsVecType.getShape().size() != 1) {
+        ICT_ERROR("ArithMinNumFToNPULowering: vector shape size is not 1\n");
+        exit(-1);
+      }
+      if(lhsVecType.getShape()[0] < 8) {
+        // For npu, the vector size should be at least 8.
+        ICT_ERROR("ArithMinNumFToNPULowering: vector shape size is less than 8\n");
+        exit(-1);
+      }
+      auto numElements = lhsVecType.getShape()[0];
+      rewriter.replaceOpWithNewOp<npu::VMinF32Op>(
+          minNumFOp, lhsValue, rhsValue, rewriter.getI32IntegerAttr(numElements));
+      return success();
+    } else {
+      ICT_ERROR("ArithMinNumFToNPULowering: lhsVecType.getShape()[0] <= 1, check it.\n");
+      exit(-1);
+    }
+  }
+};
 
 // TODO: About Whether to vectorize and the degree of vectorization(vectorize to
 // vadd_f32, or vadds_f32, here can be optimized, such as following codes.)
@@ -863,6 +920,7 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                ArithMulFToNPULowering,
                ArithDivFToNPULowering,
                ArithMaxNumFToNPULowering,
+               ArithMinNumFToNPULowering,
                ArithSelectOpToNPULowering,
                ArithCmpFToNPULowering,
                MathExpToNPULowering,

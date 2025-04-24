@@ -465,6 +465,25 @@ static LogicalResult printOperation(CppEmitter &emitter,
   return success();
 }
 
+static LogicalResult printOperation(CppEmitter &emitter,
+  arith::MinNumFOp minOp) {
+  auto &os = emitter.ostream();
+  auto lhs = minOp.getLhs();
+  auto rhs = minOp.getRhs();
+
+  if (failed(emitter.emitAssignPrefix(*minOp.getOperation())))
+    return failure();
+
+  if (!emitter.hasValueInScope(lhs) || !emitter.hasValueInScope(rhs))
+    return failure();
+  os << "__cn_scalar_min_f32(";
+  os << emitter.getOrCreateName(lhs);
+  os << ", ";
+  os << emitter.getOrCreateName(rhs);
+  os << ")";
+  return success();
+}
+
 static LogicalResult printOperation(CppEmitter &emitter, arith::CmpIOp &cmpOp) {
   auto &os = emitter.ostream();
 
@@ -893,6 +912,38 @@ static LogicalResult printNPUOp(CppEmitter &emitter, npu::VMaxF32Op maxOp) {
      << "(float *)" << emitter.getOrCreateName(maxOp.getRes()) << ", "
      << "(float *)" << emitter.getOrCreateName(maxOp.getLhs()) << ", "
      << "(float *)" << emitter.getOrCreateName(maxOp.getRhs()) << ")";
+  return success();
+}
+
+static LogicalResult printNPUOp(CppEmitter &emitter, npu::VMinF32Op minOp) {
+  auto &os = emitter.ostream();
+  auto result = minOp->getResult(0);
+  if (!emitter.shouldDeclareVariablesAtTop() && !reuseBuffer(emitter, result)) {
+    if (failed(emitter.emitVariableDeclaration(result, true)))
+      return failure();
+  }
+
+  if (!emitter.hasValueInScope(minOp.getLhs()) ||
+      !emitter.hasValueInScope(minOp.getRhs())) {
+    return minOp->emitOpError("ICT_ERROR(): operator was not defined!");
+  }
+  os << "__cn_vector_min_f32(";
+
+  auto dstType = minOp.getType();
+  auto dstElemType = dstType.getElementType();
+  // npu binary's addrsapce must be 6.
+  auto dstPtrType = LLVM::LLVMPointerType::get(dstElemType, 6);
+
+  auto numElems = minOp.getNumElems();
+  if (numElems % 8 != 0) {
+    return minOp->emitOpError(
+        "ICT_ERROR(): npu vmin_f32 op's numElems is not multiple of 8!");
+  }
+
+  os << numElems << ", "
+     << "(float *)" << emitter.getOrCreateName(minOp.getRes()) << ", "
+     << "(float *)" << emitter.getOrCreateName(minOp.getLhs()) << ", "
+     << "(float *)" << emitter.getOrCreateName(minOp.getRhs()) << ")";
   return success();
 }
 
@@ -2624,7 +2675,8 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
           .Case<arith::ConstantOp, arith::SelectOp, arith::AddIOp,
                 arith::ShLIOp, arith::DivSIOp, arith::RemSIOp, arith::DivUIOp,
                 arith::RemUIOp, arith::MulIOp, arith::CmpIOp, arith::SubIOp,
-                arith::ShRUIOp, arith::MaxNumFOp, arith::AddFOp, arith::AndIOp,
+                arith::ShRUIOp, arith::MaxNumFOp, arith::MinNumFOp,
+                arith::AddFOp, arith::AndIOp,
                 arith::DivFOp, arith::CmpFOp, arith::IndexCastOp>(
               [&](auto op) { return printOperation(*this, op); })
           .Case<emitc::LiteralOp>([&](auto op) { return success(); })
@@ -2650,7 +2702,8 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
                 npu::MovUBToUBReadOp, npu::VAddF32Op, npu::VSubF32Op,
                 npu::VMulF32Op, npu::VTanhF32Op, npu::VExpF32Op,
                 npu::VSqrtF32Op, npu::VRsqrtF32Op,
-                npu::VRecipF32Op, npu::VSigmoidF32Op, npu::VMaxF32Op,
+                npu::VRecipF32Op, npu::VSigmoidF32Op,
+                npu::VMaxF32Op, npu::VMinF32Op,
                 npu::MOVEVF32Op, npu::BlockIdOp, npu::BlockNumOp,
                 npu::LoadF32Op, npu::AtomicAddF32Op, npu::MlpOp,
                 npu::TransposeOp, npu::ReshapeFilterOp, npu::AllocaOp,

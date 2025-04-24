@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <float.h>
 
 __global__ void max_reduction_kernel(const float* x, float* out, int dim_size, int stride, int num_elements) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;

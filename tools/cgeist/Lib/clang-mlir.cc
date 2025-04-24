@@ -39,6 +39,8 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <cfloat>
+
 using namespace std;
 using namespace clang;
 using namespace llvm;
@@ -1861,7 +1863,8 @@ MLIRScanner::EmitBuiltinOps(clang::CallExpr *expr) {
             true);
       }
       // add tanh
-      if (sr->getDecl()->getIdentifier() && (sr->getDecl()->getName() == "tanh" || sr->getDecl()->getName() == "tanhf")){
+      if (sr->getDecl()->getIdentifier() && (sr->getDecl()->getName() == "tanh" ||
+          sr->getDecl()->getName() == "tanhf")){
         std::vector<mlir::Value> args;
         for (auto a : expr->arguments()) {
           args.push_back(Visit(a).getValue(loc, builder));
@@ -1872,29 +1875,68 @@ MLIRScanner::EmitBuiltinOps(clang::CallExpr *expr) {
             true);
       }
       // add max
-      if (sr->getDecl()->getIdentifier() && (sr->getDecl()->getName() == "max" || (sr->getDecl()->getName() == "fmaxf"))) {
+      if (sr->getDecl()->getIdentifier() && (sr->getDecl()->getName() == "max" ||
+          (sr->getDecl()->getName() == "fmaxf"))) {
         std::vector<mlir::Value> args;
         for (auto a : expr->arguments()) {
           args.push_back(Visit(a).getValue(loc, builder));
         }
 
-        auto type = args.front().getType();
-        if (isa<mlir::FloatType>(type)) {
-          return make_pair(ValueCategory(builder.create<mlir::arith::MaxNumFOp>(
-                                            loc, args[0], args[1]),
-                                        /*isReference*/ false),
-                          true);
-        } else {
-          auto iType = dyn_cast<mlir::IntegerType>(type);
-          assert(iType != nullptr);
+        auto type = cast<clang::FunctionType>(sr->getDecl()->getType().getTypePtr())->getReturnType();
+        if (type->isFloatingType()) {
+          mlir::Value value;
 
-          if (iType.isSigned())
+          if (args.size() == 0) {
+            value = builder.create<mlir::arith::ConstantOp>(
+                      loc, builder.getFloatAttr(Glob.getMLIRType(type), FLT_MAX));
+          } else {
+            assert(args.size() == 2);
+            value = builder.create<mlir::arith::MaxNumFOp>(
+                      loc, args[0], args[1]);
+          }
+
+          return make_pair(ValueCategory(value,
+                                        /*isReference*/ false),
+                           true);
+        } else {
+          assert(type->isIntegerType() && args.size() == 2);
+          if (type->isSignedIntegerType())
             return make_pair(ValueCategory(builder.create<mlir::arith::MaxSIOp>(
                                         loc, args[0], args[1]),
                                     /*isReference*/ false),
                             true);
           
           return make_pair(ValueCategory(builder.create<mlir::arith::MaxUIOp>(
+                                  loc, args[0], args[1]),
+                              /*isReference*/ false),
+                          true);
+
+        }
+      }
+      // add min
+      if (sr->getDecl()->getIdentifier() && (sr->getDecl()->getName() == "min" ||
+          (sr->getDecl()->getName() == "fminf"))) {
+        std::vector<mlir::Value> args;
+        for (auto a : expr->arguments()) {
+          args.push_back(Visit(a).getValue(loc, builder));
+        }
+
+        auto type = cast<clang::FunctionType>(sr->getDecl()->getType().getTypePtr())->getReturnType();
+        if (type->isFloatingType()) {
+          assert(args.size() == 2);
+          return make_pair(ValueCategory(builder.create<mlir::arith::MinNumFOp>(
+                                            loc, args[0], args[1]),
+                                        /*isReference*/ false),
+                          true);
+        } else {
+          assert(type->isIntegerType() && args.size() == 2);
+          if (type->isSignedIntegerType())
+            return make_pair(ValueCategory(builder.create<mlir::arith::MinSIOp>(
+                                        loc, args[0], args[1]),
+                                    /*isReference*/ false),
+                            true);
+          
+          return make_pair(ValueCategory(builder.create<mlir::arith::MinUIOp>(
                                   loc, args[0], args[1]),
                               /*isReference*/ false),
                           true);
