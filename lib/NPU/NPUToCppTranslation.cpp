@@ -320,6 +320,20 @@ static LogicalResult printOperation(CppEmitter &emitter,
 }
 
 static LogicalResult printOperation(CppEmitter &emitter,
+                                    LLVM::ZeroOp zeroOp) {
+  auto& os = emitter.ostream();
+  if (failed(emitter.emitAssignPrefix(*zeroOp.getOperation())))
+    return failure();
+  
+  os << "(";
+  if (failed(emitter.emitType(zeroOp.getLoc(), zeroOp.getType())))
+    return failure();
+  os << ")0";
+
+  return success();
+}
+
+static LogicalResult printOperation(CppEmitter &emitter,
                                     emitc::AssignOp assignOp) {
   auto variableOp = cast<emitc::VariableOp>(assignOp.getVar().getDefiningOp());
   OpResult result = variableOp->getResult(0);
@@ -440,6 +454,14 @@ static LogicalResult printOperation(CppEmitter &emitter, arith::SubIOp subOp) {
 
 static LogicalResult printOperation(CppEmitter &emitter, arith::AndIOp andOp) {
   return printArithBinaryOp(emitter, andOp, "&");
+}
+
+static LogicalResult printOperation(CppEmitter &emitter, arith::XOrIOp xorOp) {
+  return printArithBinaryOp(emitter, xorOp, "^");
+}
+
+static LogicalResult printOperation(CppEmitter &emitter, arith::OrIOp orOp) {
+  return printArithBinaryOp(emitter, orOp, "|");
 }
 
 static LogicalResult printOperation(CppEmitter &emitter, arith::ShRUIOp shrOp) {
@@ -843,7 +865,7 @@ static LogicalResult printLLVMGEPOp(CppEmitter &emitter,
       bool isDynamic = (index == LLVM::GEPOp::kDynamicIndex);
 
       if (auto structType = dyn_cast<LLVM::LLVMStructType>(elemType)) {
-        assert(structType.isPacked() && !isDynamic);
+        // assert(structType.isPacked() && !isDynamic);
 
         auto elemTypes = structType.getBody();
         assert(elemTypes.size() > index);
@@ -2676,7 +2698,7 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
                 arith::ShLIOp, arith::DivSIOp, arith::RemSIOp, arith::DivUIOp,
                 arith::RemUIOp, arith::MulIOp, arith::CmpIOp, arith::SubIOp,
                 arith::ShRUIOp, arith::MaxNumFOp, arith::MinNumFOp,
-                arith::AddFOp, arith::AndIOp,
+                arith::AddFOp, arith::AndIOp, arith::OrIOp, arith::XOrIOp,
                 arith::DivFOp, arith::CmpFOp, arith::IndexCastOp>(
               [&](auto op) { return printOperation(*this, op); })
           .Case<emitc::LiteralOp>([&](auto op) { return success(); })
@@ -2693,7 +2715,7 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
           .Case<LLVM::GEPOp>([&](auto op) { return printLLVMGEPOp(*this, op); })
           .Case<LLVM::LoadOp, LLVM::StoreOp>(
               [&](auto op) { return printLLVMLdStOp(*this, op); })
-          .Case<LLVM::ConstantOp, LLVM::UndefOp>(
+          .Case<LLVM::ConstantOp, LLVM::UndefOp, LLVM::ZeroOp>(
               [&](auto op) { return printOperation(*this, op); })
           .Case<memref::LoadOp, memref::StoreOp>(
               [&](auto op) { return printMemrefLdStOp(*this, op); })

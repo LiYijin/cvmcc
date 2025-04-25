@@ -434,7 +434,10 @@ Operation *ConvertPolygeistToNPUPass::vectorizeLLVMStore(LLVM::StoreOp storeOp) 
 
   auto loc = storeOp.getLoc();
   auto elementType = storeOp.getValue().getType();
-  auto vectorType = VectorType::get({vectorizeSize}, elementType);
+  
+  auto vectorType = dyn_cast_or_null<VectorType>(elementType);
+  if (!vectorType)
+    vectorType = VectorType::get({vectorizeSize}, elementType);
   auto addr = storeOp.getAddr();
 
   if (!isLoopInvariant(addr)) {
@@ -445,7 +448,7 @@ Operation *ConvertPolygeistToNPUPass::vectorizeLLVMStore(LLVM::StoreOp storeOp) 
     SmallVector<int64_t> shape{ShapedType::kDynamic};
 
     Value memref = builder.create<polygeist::Pointer2MemrefOp>(loc,
-        MemRefType::get(shape, elementType), addr);
+        MemRefType::get(shape, vectorType.getElementType()), addr);
     Value zero = builder.create<arith::ConstantOp>(loc, builder.getIndexAttr(0));
     auto permutationMap = AffineMap::getMultiDimIdentityMap(1, builder.getContext());
 
@@ -613,6 +616,11 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
       }
 
       return ifOp->getResult(cast<OpResult>(operand).getResultNumber());
+      // ICT_ERROR("ConvertPolygeistToNPUPass::vectorizeOperand(): "
+      //           "scf.if with multi-results not supported now!\n");
+      // ifOp->print(llvm::errs());
+      // llvm::errs() << "\n";
+      // exit(-1);
     } else {
       ICT_ERROR("ConvertPolygeistToNPUPass::vectorizeOperand(): operand not "
               "found in valueVectorMap\n");
@@ -1415,6 +1423,99 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
 
     convertScfParallelToScfFor(gpuFunc);
   });
+
+  ICT_DEBUG("Before processing scf.if with vectorized condition: \n");
+  getOperation()->dump();
+  ICT_DEBUG("end dump\n");
+
+  SmallVector<Operation*> toEraseOps;
+  /// Processing the scf.if with vectorized condition expr.
+  getOperation()->walk([&](scf::IfOp ifOp) {
+    auto condition = ifOp->getOperand(0);
+    if (condition.getType().isInteger(1))
+      return;
+    
+    auto vecType = dyn_cast<VectorType>(condition.getType());
+    assert(vecType && vecType.getElementType().isInteger(1));
+    
+    auto numResults = ifOp.getNumResults();
+    assert(numResults <= 1);
+
+    auto& thenBranch = ifOp.getThenRegion().front();
+    auto& elseBranch = ifOp.getElseRegion().front();
+
+    auto loc = ifOp.getLoc();
+    OpBuilder builder(ifOp);
+    
+    if (numResults == 1 && isa<VectorType>(ifOp.getResultTypes().front())) {
+      auto thenYieldVal = thenBranch.getTerminator()->getOperand(0);
+      auto elseYieldVal = elseBranch.getTerminator()->getOperand(0);
+
+      IRMapping mapper;
+      
+      // Clone all ops except the yieldOp in then block
+      for (auto &op : thenBranch.without_terminator()) {
+        builder.clone(op, mapper);
+      }
+
+      // Clone all ops except the yieldOp in else block
+      for (auto &op : elseBranch.without_terminator()) {
+        builder.clone(op, mapper);
+      }
+
+      auto selectOp = builder.create<arith::SelectOp>(
+          loc, condition,
+          mapper.lookupOrDefault(thenYieldVal),
+          mapper.lookupOrDefault(elseYieldVal));
+      
+      ifOp->replaceAllUsesWith(selectOp);
+      toEraseOps.push_back(ifOp);
+      return;
+    }
+
+    if (numResults == 0) {
+      auto thenWrite = dyn_cast_or_null<vector::TransferWriteOp>(thenBranch.getTerminator()->getPrevNode());
+      auto elseWrite = dyn_cast_or_null<vector::TransferWriteOp>(elseBranch.getTerminator()->getPrevNode());
+
+      if (thenWrite && elseWrite &&
+          thenWrite.getSource() == elseWrite.getSource() &&
+          thenWrite.getIndices() == elseWrite.getIndices()) {
+        
+        IRMapping mapper;
+        for (auto &op : thenBranch.without_terminator()) {
+          if (&op != thenWrite) {
+            builder.clone(op, mapper);
+          }
+        }
+        for (auto &op : elseBranch.without_terminator()) {
+          if (&op != elseWrite) {
+            builder.clone(op, mapper);
+          }
+        }
+
+        auto selectOp = builder.create<arith::SelectOp>(
+            loc, condition,
+            mapper.lookupOrDefault(thenWrite.getValue()),
+            mapper.lookupOrDefault(elseWrite.getValue()));
+
+        auto newWrite = builder.create<vector::TransferWriteOp>(
+            ifOp.getLoc(), selectOp, thenWrite.getSource(), thenWrite.getIndices(),
+            thenWrite.getPermutationMapAttr(), thenWrite.getInBoundsAttr());
+        
+        ifOp.replaceAllUsesWith(newWrite);
+        toEraseOps.push_back(ifOp);
+        return;
+      }
+    }
+    
+    ICT_ERROR("ConvertPolygeistToNPUPass::runOnOperation(): Unspported case for scf.if:\n");
+    ifOp->print(llvm::errs());
+    exit(-1);
+  });
+
+  for (auto op : toEraseOps) {
+    op->erase();
+  }
 
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After vectorize:\n");
   getOperation()->dump();
