@@ -742,6 +742,9 @@ Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
           arith::CmpFOp>(op))
     return vectorGeneralOp(op);
   
+  if (isa<npu::SigmoidOp, npu::GeluOp>(op))
+    return vectorGeneralOp(op);
+  
   if (auto selectOp = dyn_cast<arith::SelectOp>(op)) {
     if (isSupportedType(selectOp.getType()))
       return vectorGeneralOp(op);
@@ -760,6 +763,7 @@ Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
   
   if (auto funcCallOp = dyn_cast<func::CallOp>(op))
     return vectorFuncCallOp(funcCallOp);   // Now, should not reach here.
+
   return nullptr;
 }
 
@@ -1630,6 +1634,8 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
         }
         return true;
       });
+
+      target.addIllegalOp<npu::GeluOp, npu::SigmoidOp>();
 
       target.addIllegalDialect<mlir::vector::VectorDialect>();
       target.addIllegalOp<mlir::gpu::BlockIdOp, mlir::gpu::ThreadIdOp>();

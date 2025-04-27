@@ -166,23 +166,6 @@ def VAbsF32Op : NPU_Op<"vabs_f32", [Pure]> {
   let hasCanonicalizer = 1;
 }
 
-def SSQRTF32Op : NPU_Op<"ssqrt_f32", [Pure, SameOperandsAndResultType]> {
-  let summary = "Scalar float32 sqrt operation";
-  let description = [{
-    The `ssqrt_f32` operation compute sqrt value of input scalar.
-  }];
-
-  let arguments = (ins F32:$operand);
-  let results = (outs F32:$res);
-}
-
-def SSigmoidF32Op : NPU_Op<"ssigmoid_f32", [Pure, SameOperandsAndResultType]> {
-  let summary = "Scalar float32 sigmoid operation";
-
-  let arguments = (ins F32:$operand);
-  let results = (outs F32:$res);
-}
-
 def VMaxF32Op : NPU_Op<"vmax_f32", [Pure]> {
   let summary = "Vector float32 max operation";
   let description = [{
@@ -209,6 +192,15 @@ def VMinF32Op : NPU_Op<"vmin_f32", [Pure]> {
   let builders = [
     OpBuilder<(ins "Value":$lhs, "Value":$rhs, "IntegerAttr":$numElems)>
   ];
+}
+
+def VGeluF32Op : NPU_Op<"vgelu_f32", [Pure, AllTypesMatch<["operand", "res"]>]> {
+  let summary = "Vector float32 GeLU operation";
+
+  let arguments = (ins AnyVector:$operand, I32Attr:$numElems);
+  let results = (outs AnyVector:$res);
+
+  let hasCanonicalizer = 1;
 }
 
 def VTanhF32Op : NPU_Op<"vtanh_f32", [Pure]> {
@@ -257,6 +249,20 @@ def VRecipF32Op : NPU_Op<"vrecip_f32", [Pure]> {
   ];
 
   let hasCanonicalizeMethod = 1;
+}
+
+def SigmoidOp : NPU_Op<"sigmoid", [Pure, SameOperandsAndResultType]> {
+  let summary = "Scalar float sigmoid operation";
+
+  let arguments = (ins AnyTypeOf<[AnyFloat, AnyVector]>:$operand);
+  let results = (outs AnyTypeOf<[AnyFloat, AnyVector]>:$res);
+}
+
+def GeluOp : NPU_Op<"gelu", [Pure, SameOperandsAndResultType]> {
+  let summary = "Scalar float GeLU operation";
+
+  let arguments = (ins AnyTypeOf<[AnyFloat, AnyVector]>:$operand);
+  let results = (outs AnyTypeOf<[AnyFloat, AnyVector]>:$res);
 }
 
 def NPU_BlockIdOp : NPU_Op<"block_id", [Pure]> {

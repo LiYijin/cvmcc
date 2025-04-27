@@ -689,6 +689,8 @@ using MathRsqrtToNPULowering = MathUnaryOpToNPULowering<math::RsqrtOp, npu::VRsq
 using MathSqrtToNPULowering = MathUnaryOpToNPULowering<math::SqrtOp, npu::VSqrtF32Op>;
 using MathLogToNPULowering = MathUnaryOpToNPULowering<math::LogOp, npu::VLogF32Op>;
 using MathAbsToNPULowering = MathUnaryOpToNPULowering<math::AbsFOp, npu::VAbsF32Op>;
+using MathGeluToNPULowering = MathUnaryOpToNPULowering<npu::GeluOp, npu::VGeluF32Op>;
+using MathSigmoidToNPULowering = MathUnaryOpToNPULowering<npu::SigmoidOp, npu::VSigmoidF32Op>;
 
 /****** The following is GPU dialect convert to NPU dialect******/
 struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
@@ -1017,6 +1019,8 @@ void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                MathSqrtToNPULowering,
                MathLogToNPULowering,
                MathAbsToNPULowering,
+               MathGeluToNPULowering,
+               MathSigmoidToNPULowering,
                GPUBlockIdToNPULowering,
                MemRefAtomicRMWToNPULowering // TODO
               >(typeConverter, &ctx);

@@ -520,7 +520,16 @@ void VSigmoidF32Op::build(mlir::OpBuilder &builder, mlir::OperationState &state,
 
 void VSigmoidF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
                                                 MLIRContext *context) {
-  results.add<ScalarizeUnaryPattern<VSigmoidF32Op, SSigmoidF32Op>>(context);
+  results.add<ScalarizeUnaryPattern<VSigmoidF32Op, SigmoidOp>>(context);
+}
+
+//===----------------------------------------------------------------------===//
+// VGeluF32Op
+//===----------------------------------------------------------------------===//
+
+void VGeluF32Op::getCanonicalizationPatterns(RewritePatternSet &results,
+                                             MLIRContext *context) {
+  results.add<ScalarizeUnaryPattern<VGeluF32Op, GeluOp>>(context);
 }
 
 //===----------------------------------------------------------------------===//
