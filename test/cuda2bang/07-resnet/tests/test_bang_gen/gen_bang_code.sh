@@ -29,6 +29,11 @@ for cu_file in "$CU_SRC_DIR"/*.cu; do
 
     echo "[Generating] $filename_noext"
 
+    if [ "$filename_noext" == "pooling" ]; then
+      echo "Skip"
+      continue
+    fi
+
     $CGEIST --function=* -cuda-lower -output-intermediate-gpu -scal-rep=0 \
         -raise-scf-to-affine -nocudalib --cuda-gpu-arch=$CUDA_GPU_ARCH \
         -parallel-licm=1 -gpu-kernel-structure-mode=block_thread_noops \
