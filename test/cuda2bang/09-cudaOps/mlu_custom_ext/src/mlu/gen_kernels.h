@@ -36,3 +36,4 @@ void matmul_7_kernel_entry(float* v1, float* v2, float* v3, int32_t v4, int32_t 
 void product_reduction_kernel_entry(float* v1, float* v2, int32_t v3, int32_t v4, int32_t v5, int32_t v6, int elem_num);
 void triplet_margin_loss_kernel_entry(float* v1, float* v2, float* v3, float v4, float* v5, int32_t v6, int elem_num);
 void selu_forward_kernel_entry(float* v1, float* v2, int32_t v3, int elem_num);
+void softplus_kernel_entry(float* v1, float* v2, int32_t v3, int elem_num);

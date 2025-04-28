@@ -33,3 +33,4 @@ from .custom_ops import matmul_8_mlu
 from .custom_ops import product_reduction_mlu
 from .custom_ops import triplet_margin_loss_mlu
 from .custom_ops import selu_forward_mlu
+from .custom_ops import softplus_mlu
