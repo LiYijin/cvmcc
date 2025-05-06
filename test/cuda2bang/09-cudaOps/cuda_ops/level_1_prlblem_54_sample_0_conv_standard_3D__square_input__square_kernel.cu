@@ -1,6 +1,6 @@
 #include <cuda_runtime.h>
 
-__global__ void conv3d_forward_kernel(
+__global__ void conv_std_3d_sq_inp_sq_kernel(
     const float* __restrict__ input,
     const float* __restrict__ weight,
     float* __restrict__ output,

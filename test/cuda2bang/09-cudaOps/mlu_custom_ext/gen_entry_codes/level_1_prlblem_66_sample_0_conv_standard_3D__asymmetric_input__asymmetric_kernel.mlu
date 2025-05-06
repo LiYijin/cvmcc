@@ -1,0 +1,13 @@
+// ********** Entry Functions **********
+
+// Auto-generated entry function for conv3d_forward_kernel
+void conv_std_3d_asymm_inp_asymm_kernel_entry(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13, int32_t v14, int32_t v15, int32_t v16, int32_t v17, int32_t v18, int32_t v19, int32_t v20, int32_t v21, int32_t v22, int32_t v23, int32_t v24, int32_t v25, int32_t v26, int elem_num) {
+    cnrtQueue_t queue;
+    cnrtQueueCreate(&queue);
+    cnrtDim3_t dim = {1, 1, 1};
+    cnrtFunctionType_t c = CNRT_FUNC_TYPE_BLOCK;
+    dim.x = elem_num / 32;
+    conv3d_forward_kernel<<<dim, c, queue>>>(v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26);
+    cnrtQueueSync(queue);
+    cnrtQueueDestroy(queue);
+}

@@ -1,0 +1,15 @@
+// ********** Entry Functions **********
+
+// Auto-generated entry function for batched_matrix_multiply_kernel
+void batched_matrix_multiply_kernel_entry(float* v1, float* v2, float* v3, int32_t v4, int32_t v5, int32_t v6, int32_t v7, int elem_num) {
+    cnrtQueue_t queue;
+    cnrtQueueCreate(&queue);
+    cnrtDim3_t dim = {1, 1, 1};
+    cnrtFunctionType_t c = CNRT_FUNC_TYPE_BLOCK;
+    dim.x = v7 / 32;
+    dim.y = v5;
+    dim.z = v4;
+    batched_matrix_multiply_kernel<<<dim, c, queue>>>(v1, v2, v3, v4, v5, v6, v7);
+    cnrtQueueSync(queue);
+    cnrtQueueDestroy(queue);
+}

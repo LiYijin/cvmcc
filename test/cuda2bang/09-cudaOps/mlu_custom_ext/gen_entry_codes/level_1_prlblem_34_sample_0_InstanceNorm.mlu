@@ -1,0 +1,24 @@
+// ********** Entry Functions **********
+
+// Auto-generated entry function for compute_mean_var_kernel
+void compute_mean_var_kernel_entry(float* v1, float* v2, float* v3, int32_t v4, int32_t v5, int32_t v6, int32_t v7, int elem_num) {
+    cnrtQueue_t queue;
+    cnrtQueueCreate(&queue);
+    cnrtDim3_t dim = {1, 1, 1};
+    cnrtFunctionType_t c = CNRT_FUNC_TYPE_BLOCK;
+    dim.x = elem_num / 32;
+    compute_mean_var_kernel<<<dim, c, queue>>>(v1, v2, v3, v4, v5, v6, v7);
+    cnrtQueueSync(queue);
+    cnrtQueueDestroy(queue);
+}
+
+void instance_norm_kernel_entry(float* v1, float* v2, float* v3, float* v4, float* v5, float* v6, float v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int elem_num) {
+    cnrtQueue_t queue;
+    cnrtQueueCreate(&queue);
+    cnrtDim3_t dim = {1, 1, 1};
+    cnrtFunctionType_t c = CNRT_FUNC_TYPE_BLOCK;
+    dim.x = elem_num / 32;
+    instance_norm_kernel(v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11);
+    cnrtQueueSync(queue);
+    cnrtQueueDestroy(queue);  
+}
