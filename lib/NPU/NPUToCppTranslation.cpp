@@ -1234,6 +1234,7 @@ static LogicalResult printNPUUnaryOp(CppEmitter &emitter, OpTy npuUOp) {
           .Case("vrsqrt_f32", "__bang_active_rsqrthp")
           .Case("vabs_f32", "__bang_active_abs")
           .Case("vlog_f32", "__bang_active_loghp")
+          .Case("vgelu_f32", "__bang_active_gelup")
           .Default("");                     // TODO
 
   if (intrinsic.empty())
@@ -1352,6 +1353,7 @@ DEFINE_NPU_UNARYOP_EMITTER(npu::VSqrtF32Op)
 DEFINE_NPU_UNARYOP_EMITTER(npu::VRsqrtF32Op)
 DEFINE_NPU_UNARYOP_EMITTER(npu::VAbsF32Op)
 DEFINE_NPU_UNARYOP_EMITTER(npu::VLogF32Op)
+DEFINE_NPU_UNARYOP_EMITTER(npu::VGeluF32Op)
 
 #undef DEFINE_NPU_UNARYOP_EMITTER
 
@@ -2724,7 +2726,7 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
                 npu::MovUBToUBReadOp, npu::VAddF32Op, npu::VSubF32Op,
                 npu::VMulF32Op, npu::VTanhF32Op, npu::VExpF32Op,
                 npu::VSqrtF32Op, npu::VRsqrtF32Op,
-                npu::VRecipF32Op, npu::VSigmoidF32Op,
+                npu::VRecipF32Op, npu::VSigmoidF32Op, npu::VGeluF32Op,
                 npu::VMaxF32Op, npu::VMinF32Op,
                 npu::MOVEVF32Op, npu::BlockIdOp, npu::BlockNumOp,
                 npu::LoadF32Op, npu::AtomicAddF32Op, npu::MlpOp,

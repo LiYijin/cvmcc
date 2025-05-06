@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include "cuda_op.h"
 
+#pragma lower_to(_ZL4geluf, "npu.gelu")
 static __inline__ __device__ float gelu(float val)
 {
   float temp = val * val;
