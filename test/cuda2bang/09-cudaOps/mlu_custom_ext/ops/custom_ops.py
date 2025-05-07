@@ -104,3 +104,6 @@ def triplet_margin_loss_mlu(anchor:Tensor,positive:Tensor,negative:Tensor,):
 
 def selu_forward_mlu(x:Tensor,):
     return torch.ops.mlu_custom_ext.selu_forward_mlu(x,)
+
+def softplus_mlu(input:Tensor,):
+    return torch.ops.mlu_custom_ext.softplus_mlu(input,)

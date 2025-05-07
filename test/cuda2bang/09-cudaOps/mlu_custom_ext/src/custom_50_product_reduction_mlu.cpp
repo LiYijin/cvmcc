@@ -36,11 +36,12 @@ torch::Tensor product_reduction_mlu(torch::Tensor input) {
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
     auto elem_num = input_contiguous.numel();
-    product_reduction_kernel_entry(
+    LaunchMluKernel(product_reduction_kernel,
+    {blocks, 1, 1},
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(output_ptr),
     batch_size, dim1, dim2, reduction_dim
-    , elem_num);
+    );
     
     return output;
     

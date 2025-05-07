@@ -38,7 +38,7 @@ torch::Tensor tensor_matrix_multiply_mlu(torch::Tensor A, torch::Tensor B) {
     int blocks_per_k = (k + threads_per_block - 1) / threads_per_block;
     
     // Use a 2D grid: x dimension is total_batches, y dimension is blocks per k
-    // dim3 grid_dim(total_batches, blocks_per_k);
+    cnrtDim3_t grid_dim{total_batches, blocks_per_k, 1};
     // dim3 block_dim(threads_per_block);
     
     // Launch kernel
@@ -46,8 +46,8 @@ torch::Tensor tensor_matrix_multiply_mlu(torch::Tensor A, torch::Tensor B) {
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
     auto elem_num = A_contiguous.numel();
-    tensor_matrix_multiply_kernel_entry(
-        reinterpret_cast<float*>(A_ptr), reinterpret_cast<float*>(B_ptr), reinterpret_cast<float*>(C_ptr), b, i, j, l, k, elem_num);
+    LaunchMluKernel(tensor_matrix_multiply_kernel, grid_dim,
+        reinterpret_cast<float*>(A_ptr), reinterpret_cast<float*>(B_ptr), reinterpret_cast<float*>(C_ptr), b, i, j, l, k);
     
     // Synchronize to ensure completion
     //cudaDeviceSynchronize(elem_num);

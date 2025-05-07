@@ -24,15 +24,15 @@ torch::Tensor matmul_3_mlu(torch::Tensor A, torch::Tensor B) {
     
     auto C = at::zeros({M, N}, at::device(A_contiguous.device()).dtype(A_contiguous.dtype()));
     
+    constexpr int BLOCK_SIZE = 16;
     // const dim3 block(BLOCK_SIZE, BLOCK_SIZE);
-    // const dim3 grid((N + BLOCK_SIZE -1)/BLOCK_SIZE, (M + BLOCK_SIZE -1)/BLOCK_SIZE);
+    const cnrtDim3_t grid{(N + BLOCK_SIZE -1)/BLOCK_SIZE, (M + BLOCK_SIZE -1)/BLOCK_SIZE, 1};
     
     // Launch the kernel
     auto C_contiguous = torch_mlu::cnnl_contiguous(C);
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
-    auto elem_num = A_contiguous.numel();
-    MatMulKernel_3_entry(reinterpret_cast<float*>(A_ptr), reinterpret_cast<float*>(B_ptr), reinterpret_cast<float*>(C_ptr), M, N, K, elem_num);
+    LaunchMluKernel(MatMul_3_Kernel, grid, reinterpret_cast<float*>(A_ptr), reinterpret_cast<float*>(B_ptr), reinterpret_cast<float*>(C_ptr), M, N, K);
     
     return C;
     

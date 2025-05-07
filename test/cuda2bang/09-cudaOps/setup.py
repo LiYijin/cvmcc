@@ -1,9 +1,5 @@
 import os
 import glob
-import sys
-import shutil
-
-from setuptools.dist import Distribution
 
 from setuptools import setup, find_packages
 from torch_mlu.utils.cpp_extension import MLUExtension, BuildExtension
@@ -15,32 +11,16 @@ if __name__ == "__main__":
     sources = glob.glob(os.path.join(extensions_dir, "*.cpp")) + glob.glob(
         os.path.join(extensions_dir, "mlu", "*.mlu")
     )
-
     sources = [os.path.join(extensions_dir, s) for s in sources]
-    include_dirs = [extensions_dir]
 
     mlu_extension = MLUExtension(
         name="mlu_custom_ext._C",
-        sources=sorted(sources),
-        include_dirs=include_dirs,
-        verbose=True,
-        extra_cflags=["-w"],
-        extra_link_args=["-w"],
+        sources=sources,
         extra_compile_args={
-            "cxx": [
-                "-O3",
-                "-std=c++17",
-            ],
-            "cncc": ["-O3", "--bang-mlu-arch=mtp_372", "-I{}".format(extensions_dir)],
+            "cxx": ["-O3", "-std=c++17"],
+            "cncc": ["-O3", "--bang-mlu-arch=mtp_372"],
         },
     )
-
-    dist = Distribution()
-    dist.script_name = os.path.basename(sys.argv[0])
-    dist.script_args = sys.argv[1:]
-    if dist.script_args == ["clean"]:
-        if os.path.exists(os.path.abspath("build")):
-            shutil.rmtree("build")
 
     setup(
         name="mlu_custom_ext",

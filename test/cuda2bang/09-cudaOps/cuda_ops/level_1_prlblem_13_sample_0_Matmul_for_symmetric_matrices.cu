@@ -11,8 +11,8 @@ __global__ void symmetric_matmul_kernel(const float* A, const float* B, float* C
     
     int bx = blockIdx.x;
     int by = blockIdx.y;
-    int tx = threadIdx.x;
-    int ty = threadIdx.y;
+    int tx = threadIdx.x % BLOCK_SIZE;
+    int ty = threadIdx.x / BLOCK_SIZE;
     
     // Index of first sub-matrix of A processed by block
     int aBegin = N * BLOCK_SIZE * by;

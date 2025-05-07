@@ -25,14 +25,14 @@ torch::Tensor matmul_6_mlu(torch::Tensor A, torch::Tensor B) {
     auto options = at::TensorOptions().dtype(A_contiguous.dtype()).device(A_contiguous.device());
     auto C = at::zeros({M, N}, options);
     
+    constexpr int TILE_SIZE = 16;
     // dim3 block_size(TILE_SIZE, TILE_SIZE);
-    // dim3 grid_size((N + TILE_SIZE - 1) / TILE_SIZE, (M + TILE_SIZE - 1) / TILE_SIZE);
+    cnrtDim3_t grid_size{(N + TILE_SIZE - 1) / TILE_SIZE, (M + TILE_SIZE - 1) / TILE_SIZE, 1};
     
     auto C_contiguous = torch_mlu::cnnl_contiguous(C);
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
-    auto elem_num = A_contiguous.numel();
-    MatMulKernel_6_entry(reinterpret_cast<float*>(A_ptr), reinterpret_cast<float*>(B_ptr), reinterpret_cast<float*>(C_ptr), M, K, N, elem_num);
+    LaunchMluKernel(MatMul_6_Kernel, grid_size, reinterpret_cast<float*>(A_ptr), reinterpret_cast<float*>(B_ptr), reinterpret_cast<float*>(C_ptr), M, K, N);
     
     return C;
     

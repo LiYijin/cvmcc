@@ -26,12 +26,13 @@ torch::Tensor leaky_relu_mlu(torch::Tensor input) {
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
     auto elem_num = input_contiguous.numel();
-    leaky_relu_kernel_entry(
+    LaunchMluKernel(leaky_relu_kernel,
+    {num_blocks, 1, 1},
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(output_ptr),
     negative_slope,
     size
-    , elem_num);
+    );
     
     return output;
     

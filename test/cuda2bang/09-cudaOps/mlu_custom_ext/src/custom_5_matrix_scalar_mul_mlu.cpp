@@ -26,12 +26,13 @@ torch::Tensor matrix_scalar_mul_mlu(torch::Tensor A) {
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
     auto elem_num = A_contiguous.numel();
-    matrix_scalar_mul_kernel_entry(
+    LaunchMluKernel(matrix_scalar_mul_kernel,
+    {num_blocks, 1, 1},
     reinterpret_cast<float*>(A_ptr),
     s,
     reinterpret_cast<float*>(C_ptr),
     size
-    , elem_num);
+    );
     
     return C;
     

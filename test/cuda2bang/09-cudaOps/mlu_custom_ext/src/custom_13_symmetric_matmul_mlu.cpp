@@ -23,18 +23,17 @@ torch::Tensor symmetric_matmul_mlu(torch::Tensor A, torch::Tensor B) {
     
     const int BLOCK_SIZE = 32;
     // dim3 threads(BLOCK_SIZE, BLOCK_SIZE);
-    // dim3 grid((N + BLOCK_SIZE - 1) / BLOCK_SIZE, (N + BLOCK_SIZE - 1) / BLOCK_SIZE);
+    cnrtDim3_t grid{(N + BLOCK_SIZE - 1) / BLOCK_SIZE, (N + BLOCK_SIZE - 1) / BLOCK_SIZE, 1};
     
     auto C_contiguous = torch_mlu::cnnl_contiguous(C);
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
-    auto elem_num = A_contiguous.numel();
-    symmetric_matmul_kernel_entry(
+    LaunchMluKernel(symmetric_matmul_kernel,
+    grid,
     reinterpret_cast<float*>(A_ptr),
     reinterpret_cast<float*>(B_ptr),
     reinterpret_cast<float*>(C_ptr),
-    N
-    , elem_num);
+    N);
     
     return C;
     
