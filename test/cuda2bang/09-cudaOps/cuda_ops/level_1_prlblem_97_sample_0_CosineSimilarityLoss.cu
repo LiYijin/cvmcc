@@ -12,7 +12,7 @@ __global__ void cosine_similarity_loss_kernel(
     if (sample_idx >= batch_size) return;
 
     // Shared memory for reductions
-    extern __shared__ float sdata[];
+    __shared__ float sdata[256];
 
     // Pointers to data for this sample
     const float* pred = predictions + sample_idx * input_size;

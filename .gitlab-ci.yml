@@ -51,14 +51,10 @@ test-resnet:
   stage: test
   dependencies:
     - build
-  before_script:
-      - apt-get update
-      - apt-get install -yq libgtest-dev
   script:
-    - cd test/cuda2bang/07-resnet/tests/test_bang_gen
-    - bash gen_bang_code.sh
-    - bash test_bang_code.sh
-    - bash test_resnet.sh
+    - cd test/cuda2bang/07-resnet
+    - make -j
+    - make run
 
 test-lstm:
   stage: test

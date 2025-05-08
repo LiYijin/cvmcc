@@ -1,4 +1,4 @@
-__global__ void relu(float * in, float * out, const int n)
+__global__ void relu(float * out, float * in, int n)
 {
     // x = max(0, x)
     int pos = blockIdx.x * blockDim.x + threadIdx.x;

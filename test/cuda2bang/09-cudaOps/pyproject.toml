@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=42.0", "torch", "torch-mlu"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mlu_custom_ext"
+version = "0.1"
+description = "MLU custom extension"
+requires-python = ">=3.10"
+dependencies = ["torch", "torch-mlu"]
+
+[tool.setuptools]
+packages = ["mlu_custom_ext", "mlu_custom_ext.ops"]
+include-package-data = false

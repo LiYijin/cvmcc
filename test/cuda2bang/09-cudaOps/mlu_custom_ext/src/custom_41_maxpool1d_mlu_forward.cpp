@@ -34,8 +34,8 @@ torch::Tensor maxpool1d_mlu_forward(torch::Tensor input) {
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    auto elem_num = input_contiguous.numel();
-    maxpool1d_cuda_kernel_entry(
+    LaunchMluKernel(maxpool1d_cuda_kernel,
+    {blocks, 1, 1},
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(output_ptr),
     batch_size,
@@ -45,7 +45,7 @@ torch::Tensor maxpool1d_mlu_forward(torch::Tensor input) {
     kernel_size,
     stride,
     padding,
-    dilation, elem_num);
+    dilation);
     return output;
     
 }

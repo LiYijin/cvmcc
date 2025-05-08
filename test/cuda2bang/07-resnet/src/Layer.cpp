@@ -1,662 +1,460 @@
-#include <cmath>
 #include <algorithm>
 #include <cassert>
-#include <iostream>
+#include <cmath>
 #include <fstream>
 #include <functional>
+#include <iostream>
 
-#include <cnrt.h>
 #include <cnnl.h>
+#include <cnrt.h>
 
 #include "Layer.h"
 #include "kernels.h"
-#include "common.h"
 
 using namespace resnet;
 
-void cnnlCheck(cnnlStatus_t result,
-               char const *const func,
-               const char *const file,
-               int const line)
-{
-    if (result)
-    {
-        printf("CNNL Error: %s in %s\n", cnnlGetErrorString(result), func);
-        exit(-1);
+class CnnlWrapper {
+public:
+  static CnnlWrapper &GetInstance() {
+    static CnnlWrapper instance;
+    return instance;
+  }
+  CnnlWrapper(const CnnlWrapper &) = delete;
+  CnnlWrapper &operator=(const CnnlWrapper &) = delete;
+
+  ~CnnlWrapper() {
+    cnnlDestroyTransposeDescriptor(trans_desc_);
+    cnnlDestroyConvolutionDescriptor(conv_desc_);
+
+    cnnlDestroyPoolingDescriptor(pool_desc_);
+
+    cnnlDestroyMatMulHeuristicResult(heuristic_result_);
+    cnnlMatMulAlgoDestroy(algo_);
+    cnnlMatMulDescDestroy(matmul_desc_);
+
+    for (auto &desc : tensor_desc_) {
+      cnnlDestroyTensorDescriptor(desc);
     }
+    cnnlDestroy(handle_);
+    if (workspace_ != nullptr) {
+      cnrtFree(workspace_);
+    }
+    if (temp_buffer_ != nullptr) {
+      cnrtFree(temp_buffer_);
+    }
+    if (host_buffer_ != nullptr) {
+      cnrtFreeHost(host_buffer_);
+    }
+  }
+
+  void *GetWorkspace(size_t size) {
+    if (workspace_size_ < size) {
+      if (workspace_ != nullptr)
+        cnrtFree(workspace_);
+      workspace_size_ = size;
+      cnrtMalloc(&workspace_, workspace_size_);
+    }
+    return workspace_;
+  }
+
+  void *GetTempBuffer(size_t size) {
+    if (temp_buffer_size_ < size) {
+      if (temp_buffer_ != nullptr)
+        cnrtFree(temp_buffer_);
+      temp_buffer_size_ = size;
+      cnrtMalloc(&temp_buffer_, temp_buffer_size_);
+    }
+    return temp_buffer_;
+  }
+
+  void *GetHostBuffer(size_t size) {
+    if (host_buffer_size_ < size) {
+      if (host_buffer_ != nullptr)
+        cnrtFreeHost(host_buffer_);
+      host_buffer_size_ = size;
+      cnrtHostMalloc(&host_buffer_, host_buffer_size_);
+    }
+    return host_buffer_;
+  }
+
+  cnnlHandle_t handle_;
+  cnnlTensorDescriptor_t tensor_desc_[6];
+
+  cnnlTransposeDescriptor_t trans_desc_;
+  cnnlConvolutionDescriptor_t conv_desc_;
+
+  cnnlPoolingDescriptor_t pool_desc_;
+
+  cnnlMatMulDescriptor_t matmul_desc_;
+  cnnlMatMulAlgo_t algo_;
+  cnnlMatMulHeuristicResult_t heuristic_result_;
+
+  size_t workspace_size_ = 0, temp_buffer_size_ = 0;
+  void *workspace_ = nullptr, *temp_buffer_ = nullptr;
+  size_t host_buffer_size_ = 0;
+  void *host_buffer_ = nullptr;
+
+private:
+  CnnlWrapper() {
+    cnnlCreate(&handle_);
+    cnnlSetQueue(handle_, nullptr);
+    for (auto &desc : tensor_desc_) {
+      cnnlCreateTensorDescriptor(&desc);
+    }
+
+    cnnlCreateTransposeDescriptor(&trans_desc_);
+    cnnlCreateConvolutionDescriptor(&conv_desc_);
+
+    cnnlCreatePoolingDescriptor(&pool_desc_);
+
+    cnnlMatMulDescCreate(&matmul_desc_);
+    cnnlMatMulAlgoCreate(&algo_);
+    cnnlCreateMatMulHeuristicResult(&heuristic_result_);
+  }
+};
+
+// x: [N, Ci, Hi, Wi]
+// w: [Co, Ci, Hk, Wk]
+// y: [N, Co, Ho, Wo]
+void conv2d_cnnl(float *y, const float *x, const float *w, int N, int Ci,
+                 int Hi, int Wi, int Co, int Hk, int Wk, int Ho, int Wo,
+                 int pad, int stride, int dilation) {
+  auto &wrapper = CnnlWrapper::GetInstance();
+  cnnlHandle_t handle = wrapper.handle_;
+
+  size_t x_size = N * Ci * Hi * Wi;
+  size_t w_size = Co * Ci * Hk * Wk;
+  size_t y_size = N * Co * Ho * Wo;
+  void *temp_buffer =
+      wrapper.GetTempBuffer((x_size + w_size + y_size) * sizeof(float));
+  float *x_trans = static_cast<float *>(temp_buffer);
+  float *w_trans = x_trans + x_size;
+  float *y_trans = w_trans + w_size;
+
+  auto x_desc = wrapper.tensor_desc_[0];
+  auto w_desc = wrapper.tensor_desc_[1];
+  auto y_desc = wrapper.tensor_desc_[2];
+  auto x_trans_desc = wrapper.tensor_desc_[3];
+  auto w_trans_desc = wrapper.tensor_desc_[4];
+  auto y_trans_desc = wrapper.tensor_desc_[5];
+  int dim_x[4] = {N, Ci, Hi, Wi}, dim_w[4] = {Co, Ci, Hk, Wk},
+      dim_y[4] = {N, Co, Ho, Wo};
+  int dim_x_trans[4] = {N, Hi, Wi, Ci}, dim_w_trans[4] = {Co, Hk, Wk, Ci},
+      dim_y_trans[4] = {N, Ho, Wo, Co};
+  cnnlSetTensorDescriptor(x_desc, CNNL_LAYOUT_NCHW, CNNL_DTYPE_FLOAT, 4, dim_x);
+  cnnlSetTensorDescriptor(w_desc, CNNL_LAYOUT_NCHW, CNNL_DTYPE_FLOAT, 4, dim_w);
+  cnnlSetTensorDescriptor(y_desc, CNNL_LAYOUT_NCHW, CNNL_DTYPE_FLOAT, 4, dim_y);
+  cnnlSetTensorDescriptor(x_trans_desc, CNNL_LAYOUT_NHWC, CNNL_DTYPE_FLOAT, 4,
+                          dim_x_trans);
+  cnnlSetTensorDescriptor(w_trans_desc, CNNL_LAYOUT_NHWC, CNNL_DTYPE_FLOAT, 4,
+                          dim_w_trans);
+  cnnlSetTensorDescriptor(y_trans_desc, CNNL_LAYOUT_NHWC, CNNL_DTYPE_FLOAT, 4,
+                          dim_y_trans);
+
+  auto trans_desc = wrapper.trans_desc_;
+  int perm_in[4] = {0, 2, 3, 1};
+  cnnlSetTransposeDescriptor(trans_desc, 4, perm_in);
+  {
+    size_t workspace_size = 0;
+    void *workspace = nullptr;
+    cnnlGetTransposeWorkspaceSize(handle, x_desc, trans_desc, &workspace_size);
+    if (workspace_size > 0) {
+      workspace = wrapper.GetWorkspace(workspace_size);
+    }
+    cnnlTranspose_v2(handle, trans_desc, x_desc, x, x_trans_desc, x_trans,
+                     workspace, workspace_size);
+  }
+  {
+    size_t workspace_size = 0;
+    void *workspace = nullptr;
+    cnnlGetTransposeWorkspaceSize(handle, w_desc, trans_desc, &workspace_size);
+    if (workspace_size > 0) {
+      workspace = wrapper.GetWorkspace(workspace_size);
+    }
+    cnnlTranspose_v2(handle, trans_desc, w_desc, w, w_trans_desc, w_trans,
+                     workspace, workspace_size);
+  }
+
+  int paddings[4] = {pad, pad, pad, pad};
+  int strides[2] = {stride, stride};
+  int dilations[2] = {dilation, dilation};
+  int group_count = 1;
+  auto conv_desc = wrapper.conv_desc_;
+  cnnlSetConvolutionDescriptor(conv_desc, 4, paddings, strides, dilations,
+                               group_count, CNNL_DTYPE_FLOAT);
+  cnnlSetConvolutionDescriptorAlgoSearchMode(
+      conv_desc, CNNL_CONVOLUTION_FWD_ALGO_SEARCH_FAST);
+  {
+    cnnlConvolutionForwardAlgo_t algo = CNNL_CONVOLUTION_FWD_ALGO_DIRECT;
+    size_t workspace_size = 0;
+    void *workspace = nullptr;
+    cnnlGetConvolutionForwardWorkspaceSize(handle, x_trans_desc, w_trans_desc,
+                                           y_trans_desc, nullptr, conv_desc,
+                                           algo, &workspace_size);
+    if (workspace_size > 0) {
+      workspace = wrapper.GetWorkspace(workspace_size);
+    }
+
+    int requested_algo_count = 1, returned_algo_count = 0;
+    cnnlConvolutionFwdAlgoPerf_t perf_results;
+    cnnlFindConvolutionForwardAlgorithm(
+        handle, conv_desc, CNNL_NO_QUANTIZE, nullptr, x_trans_desc, x_trans,
+        w_trans_desc, w_trans, nullptr, nullptr, nullptr, y_trans_desc, y_trans,
+        requested_algo_count, &returned_algo_count, &perf_results, workspace,
+        workspace_size);
+    algo = perf_results.algo;
+    cnnlConvolutionForward(handle, conv_desc, algo, nullptr, x_trans_desc,
+                           x_trans, w_trans_desc, w_trans, nullptr, nullptr,
+                           workspace, workspace_size, nullptr, y_trans_desc,
+                           y_trans);
+  }
+  int perm_out[4] = {0, 3, 1, 2};
+  cnnlSetTransposeDescriptor(trans_desc, 4, perm_out);
+  {
+    size_t workspace_size = 0;
+    void *workspace = nullptr;
+    cnnlGetTransposeWorkspaceSize(handle, y_trans_desc, trans_desc,
+                                  &workspace_size);
+    if (workspace_size > 0) {
+      workspace = wrapper.GetWorkspace(workspace_size);
+    }
+    cnnlTranspose_v2(handle, trans_desc, y_trans_desc, y_trans, y_desc, y,
+                     workspace, workspace_size);
+  }
 }
 
-#define CNNL_CHECK(val) cnnlCheck((val), #val, __FILE__, __LINE__)
+// x: [N, C, Hi, Wi]
+// y: [N, C, Ho, Wo]
+void pool2d_cnnl(float *y, const float *x, int N, int C, int Hi, int Wi, int Ho,
+                 int Wo, int mode, int kernel_size, int pad, int stride,
+                 int dilation) {
+  auto &wrapper = CnnlWrapper::GetInstance();
+  cnnlHandle_t handle = wrapper.handle_;
 
-namespace resnet
-{
-    // LayerGraph
-    void LayerGraph::AddEdge(Layer *from, Layer *to)
-    {
-        layerCollection_.insert(from);
-        layerCollection_.insert(to);
-        edgeGraph_[from].emplace_back(to);
-        invEdgeGraph_[to].emplace_back(from);
+  auto x_desc = wrapper.tensor_desc_[0];
+  auto y_desc = wrapper.tensor_desc_[1];
+  int dim_x[4] = {N, C, Hi, Wi}, dim_y[4] = {N, C, Ho, Wo};
+  cnnlSetTensorDescriptor(x_desc, CNNL_LAYOUT_NCHW, CNNL_DTYPE_FLOAT, 4, dim_x);
+  cnnlSetTensorDescriptor(y_desc, CNNL_LAYOUT_NCHW, CNNL_DTYPE_FLOAT, 4, dim_y);
+
+  auto pool_desc = wrapper.pool_desc_;
+  cnnlPoolingMode_t pool_mode =
+      mode == 0 ? CNNL_POOLING_MAX : CNNL_POOLING_AVERAGE_COUNT_INCLUDE_PADDING;
+  cnnlSetPooling2dDescriptor_v2(pool_desc, pool_mode, CNNL_NOT_PROPAGATE_NAN,
+                                kernel_size, kernel_size, pad, pad, pad, pad,
+                                stride, stride, dilation, dilation, false);
+
+  size_t extra_input_size = 0;
+  void *extra_input = nullptr, *extra_input_host = nullptr;
+  cnnlGetPoolingExtraInputSize(handle, pool_mode, Wo, Ho, &extra_input_size);
+  if (extra_input_size > 0) {
+    extra_input_host = wrapper.GetHostBuffer(extra_input_size);
+    extra_input = wrapper.GetTempBuffer(extra_input_size);
+    cnnlInitPoolingExtraInput(handle, pool_desc, x_desc, y_desc,
+                              extra_input_host);
+    cnrtMemcpyAsync_V2(extra_input, extra_input_host, extra_input_size, nullptr,
+                       cnrtMemcpyHostToDev);
+  }
+  size_t workspace_size = 0;
+  void *workspace = nullptr;
+  cnnlGetPoolingWorkspaceSize(handle, pool_mode, Wo, Ho, &workspace_size);
+  if (workspace_size > 0) {
+    workspace = wrapper.GetWorkspace(workspace_size);
+  }
+  cnnlPoolingForward_v2(handle, pool_desc, nullptr, x_desc, x, nullptr,
+                        extra_input, y_desc, y, workspace, workspace_size);
+}
+
+// A: [M, K], B: [K, N], C: [M, N]
+void matmul_cnnl(float *c, const float *a, const float *b, int M, int N, int K,
+                 bool trans_a = false, bool trans_b = false) {
+  auto &wrapper = CnnlWrapper::GetInstance();
+  cnnlHandle_t handle = wrapper.handle_;
+  const float alpha = 1.0f, beta = 0.0f;
+
+  auto a_desc = wrapper.tensor_desc_[0];
+  auto b_desc = wrapper.tensor_desc_[1];
+  auto c_desc = wrapper.tensor_desc_[2];
+  int a_dim[2] = {M, K}, b_dim[2] = {K, N}, c_dim[2] = {M, N};
+  if (trans_a)
+    std::swap(a_dim[0], a_dim[1]);
+  if (trans_b)
+    std::swap(b_dim[0], b_dim[1]);
+  cnnlSetTensorDescriptor(a_desc, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 2,
+                          a_dim);
+  cnnlSetTensorDescriptor(b_desc, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 2,
+                          b_dim);
+  cnnlSetTensorDescriptor(c_desc, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 2,
+                          c_dim);
+
+  auto matmul_desc = wrapper.matmul_desc_;
+  int transA = trans_a, transB = trans_b;
+  cnnlSetMatMulDescAttr(matmul_desc, CNNL_MATMUL_DESC_TRANSA, &transA,
+                        sizeof(transA));
+  cnnlSetMatMulDescAttr(matmul_desc, CNNL_MATMUL_DESC_TRANSB, &transB,
+                        sizeof(transB));
+
+  size_t workspace_size = 0;
+  void *workspace = nullptr;
+  cnnlMatMulAlgo_t algo = wrapper.algo_;
+  cnnlMatMulHeuristicResult_t heuristic_result = wrapper.heuristic_result_;
+  int requested_algo_count = 1, return_algo_count = 0;
+  cnnlGetMatMulAlgoHeuristic(handle, matmul_desc, a_desc, b_desc, c_desc,
+                             c_desc, /*prefer*/ nullptr, requested_algo_count,
+                             &heuristic_result, &return_algo_count);
+  cnnlGetMatMulHeuristicResult(heuristic_result, algo, &workspace_size);
+  if (workspace_size > 0)
+    workspace = wrapper.GetWorkspace(workspace_size);
+
+  cnnlMatMul_v2(handle, matmul_desc, algo, &alpha, a_desc, a, b_desc, b, &beta,
+                c_desc, c, workspace, workspace_size, c_desc, c);
+}
+
+void softmax_cnnl(float *y, const float *x, int size) {
+  auto &wrapper = CnnlWrapper::GetInstance();
+  cnnlHandle_t handle = wrapper.handle_;
+
+  auto desc_x = wrapper.tensor_desc_[0];
+  int dim_x[3] = {1, 1, size};
+  cnnlSetTensorDescriptor(desc_x, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 3,
+                          dim_x);
+
+  cnnlSoftmaxAlgorithm_t algo_ = CNNL_SOFTMAX_ACCURATE;
+  cnnlSoftmaxMode_t mode_ = CNNL_SOFTMAX_MODE_LOW_DIMENSION;
+  cnnlComputationPreference_t pref_ = CNNL_COMPUTATION_HIGH_PRECISION;
+
+  cnnlSoftmaxForward(handle, algo_, mode_, nullptr, desc_x, x, nullptr, desc_x,
+                     y);
+}
+
+namespace resnet {
+// LayerGraph
+void LayerGraph::AddEdge(Layer *from, Layer *to) {
+  layerCollection_.insert(from);
+  layerCollection_.insert(to);
+  edgeGraph_[from].emplace_back(to);
+  invEdgeGraph_[to].emplace_back(from);
+}
+void LayerGraph::TopoSort() {
+  assert(invEdgeGraph_.size() > 0);
+  std::queue<Layer *> que;
+  std::map<Layer *, int> indegrees;
+  std::vector<Layer *>().swap(layers_); // clear layers_
+
+  for (auto node : layerCollection_) {
+    indegrees[node] = 0;
+  }
+
+  for (auto edgeSet : invEdgeGraph_) {
+    for (auto node : edgeSet.second) {
+      indegrees[node]++;
     }
-    void LayerGraph::TopoSort()
-    {
-        assert(invEdgeGraph_.size() > 0);
-        std::queue<Layer *> que;
-        std::map<Layer *, int> indegrees;
-        std::vector<Layer *>().swap(layers_); // clear layers_
+  }
 
-        for (auto node : layerCollection_)
-        {
-            indegrees[node] = 0;
-        }
-
-        for (auto edgeSet : invEdgeGraph_)
-        {
-            for (auto node : edgeSet.second)
-            {
-                indegrees[node]++;
-            }
-        }
-
-        for (auto node : layerCollection_)
-        {
-            if (indegrees[node] == 0)
-            {
-                que.push(node);
-            }
-        }
-
-        while (!que.empty())
-        {
-            Layer *srcNode = que.front();
-            layers_.emplace_back(srcNode);
-            que.pop();
-            for (auto dstNode : invEdgeGraph_[srcNode])
-            {
-                int ind = --indegrees[dstNode];
-                if (ind == 0)
-                {
-                    que.push(dstNode);
-                }
-            }
-        }
-
-        std::reverse(layers_.begin(), layers_.end());
+  for (auto node : layerCollection_) {
+    if (indegrees[node] == 0) {
+      que.push(node);
     }
+  }
 
-    // Layer
-    // Forward: Launch MLU kernel
-    void Conv2d::Forward()
-    {
-        // printf("[Conv2d]\n");
-        int H = in_shape[2], W = in_shape[3], C = in_shape[1], N = in_shape[0];
-        int K = kernel_size, CO = out_channels, S = stride, P = padding;
-
-        int PH = H + 2 * P, PW = W + 2 * P;
-        int countAPadding = PH * PW * C; // image_size_after_padding
-        int radiusF = (K - 1) / 2;
-        int countF = K * K * C;
-        int totalF = K * K * C * CO;
-
-        int L = (H - K + 2 * P) / S + 1; // H_out
-        int M = (W - K + 2 * P) / S + 1; // W_out
-        int countRet = L * M * CO;
-
-        int countAKnum = L * M; // image_size_out
-        int countAc = countAKnum * countF;
-
-        // Prepare device data
-        cnrtQueue_t queue;
-        CNRT_CHECK(cnrtQueueCreate(&queue));
-
-        cnrtDim3_t dim;
-        cnrtFunctionType_t func_type;
-        get_policy_function_block(&dim, &func_type);
-
-        d_ptr input_padding;
-        d_ptr input_col;
-        d_ptr filter_trans;
-        d_ptr output_col;
-        CNRT_CHECK(cnrtMalloc((void **)&input_padding, countAPadding * sizeof(d_type)));
-        CNRT_CHECK(cnrtMalloc((void **)&input_col, countAc * sizeof(d_type)));
-        CNRT_CHECK(cnrtMalloc((void **)&filter_trans, totalF * sizeof(d_type)));
-        CNRT_CHECK(cnrtMalloc((void **)&output_col, countRet * sizeof(d_type)));
-
-        // Calculation
-        // 1. Padding
-        if (P > 0)
-        {
-            for (int i = 0; i < C; i++)
-            {
-                int block_num = 32;
-                dim.x = PH * PW / block_num;
-                float *src_mlu_ptr = this->input + i * H * W;
-                float *dst_mlu_ptr = input_padding + i * PH * PW;
-                void *args[] = {&src_mlu_ptr, &dst_mlu_ptr, &H, &W, &P};
-                CNRT_CHECK(cnrtInvokeKernel((void *)&paddingNaive, dim, func_type, args, 0, queue));
-            }
-            // dim.x = C;
-
-            // void *args[] = {&this->input, &input_padding};
-            // if (H == 224 && W == 224 && P == 3)
-            // {
-            //     CNRT_CHECK(cnrtInvokeKernel((void *)&PaddingKernel<224, 224, 3>, dim, func_type, args, 0, queue));
-            // }
-            // else if (H == 112 && W == 112 && P == 3)
-            // {
-            //     CNRT_CHECK(cnrtInvokeKernel((void *)&PaddingKernel<112, 112, 3>, dim, func_type, args, 0, queue));
-            // }
-            // else if (H == 112 && W == 112 && P == 1)
-            // {
-            //     CNRT_CHECK(cnrtInvokeKernel((void *)&PaddingKernel<112, 112, 1>, dim, func_type, args, 0, queue));
-            // }
-            // else if (H == 56 && W == 56 && P == 1)
-            // {
-            //     CNRT_CHECK(cnrtInvokeKernel((void *)&PaddingKernel<56, 56, 1>, dim, func_type, args, 0, queue));
-            // }
-            // else if (H == 28 && W == 28 && P == 1)
-            // {
-            //     CNRT_CHECK(cnrtInvokeKernel((void *)&PaddingKernel<28, 28, 1>, dim, func_type, args, 0, queue));
-            // }
-            // else if (H == 14 && W == 14 && P == 1)
-            // {
-            //     CNRT_CHECK(cnrtInvokeKernel((void *)&PaddingKernel<14, 14, 1>, dim, func_type, args, 0, queue));
-            // }
-            // else if (H == 7 && W == 7 && P == 1)
-            // {
-            //     CNRT_CHECK(cnrtInvokeKernel((void *)&PaddingKernel<7, 7, 1>, dim, func_type, args, 0, queue));
-            // }
-        }
-
-        // 2. Im2Col
-        unsigned int KERNELS_NUM = L * M * C;
-
-        dim.x = 1;
-        dim.y = 1;
-
-        if (P == 0)
-        {
-            void *args[] = {&input_col, &this->input,
-                            &KERNELS_NUM, &radiusF, &countF,
-                            &L, &M, &H, &W, &K, &C, &S};
-            dim.x = C;
-            CNRT_CHECK(cnrtInvokeKernel((void *)&Im2ColKernel, dim, func_type, args, 0, queue));
-        }
-        else
-        {
-            void *args[] = {&input_col, &input_padding,
-                            &KERNELS_NUM, &radiusF, &countF,
-                            &L, &M, &PH, &PW, &K, &C, &S};
-            dim.x = C;
-            CNRT_CHECK(cnrtInvokeKernel((void *)&Im2ColKernel, dim, func_type, args, 0, queue));
-        }
-
-        // 3. Filter Trans
-        int ge_m = countAKnum;
-        int ge_k = K * K * C;
-        int ge_n = CO;
-
-        dim.x = 512;
-
-        for (int i = 0; i < (ge_n * ge_k) / 512; i++)
-        {
-            int offset = i * 512;
-            void *args[] = {&this->weights, &filter_trans, &ge_n, &ge_k, &offset};
-            CNRT_CHECK(cnrtInvokeKernel((void *)&transposeNaive, dim, func_type, args, 0, queue));
-        }
-
-        // dim.x = ge_k;
-
-        // void *args[] = {&this->weights, &filter_trans};
-        // if (ge_n == 64 && ge_k == 7 * 7 * 3)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<64, 7 * 7 * 3>, dim, func_type, args, 0, queue));
-        // }
-        // else if (ge_n == 1 && ge_k == 512)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<1, 512>, dim, func_type, args, 0, queue));
-        // }
-        // else if (ge_n == 64 && ge_k == 3 * 3 * 64)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<64, 3 * 3 * 64>, dim, func_type, args, 0, queue));
-        // }
-        // else if (ge_n == 128 && ge_k == 3 * 3 * 64)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<128, 3 * 3 * 64>, dim, func_type, args, 0, queue));
-        // }
-        // else if (ge_n == 128 && ge_k == 1 * 1 * 64)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<128, 1 * 1 * 64>, dim, func_type, args, 0, queue));
-        // }
-        // else if (ge_n == 128 && ge_k == 3 * 3 * 128)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<128, 3 * 3 * 128>, dim, func_type, args, 0, queue));
-        // }
-        // else if (ge_n == 256 && ge_k == 3 * 3 * 128)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<256, 3 * 3 * 128>, dim, func_type, args, 0, queue));
-        // }
-        // else if (ge_n == 256 && ge_k == 3 * 3 * 256)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<256, 3 * 3 * 256>, dim, func_type, args, 0, queue));
-        // }
-        // else if (ge_n == 256 && ge_k == 1 * 1 * 128)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<256, 1 * 1 * 128>, dim, func_type, args, 0, queue));
-        // }
-        // else if (ge_n == 512 && ge_k == 3 * 3 * 256)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<512, 3 * 3 * 256>, dim, func_type, args, 0, queue));
-        // }
-        // else if (ge_n == 512 && ge_k == 3 * 3 * 512)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<512, 3 * 3 * 512>, dim, func_type, args, 0, queue));
-        // }
-        // else if (ge_n == 512 && ge_k == 1 * 1 * 256)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<512, 1 * 1 * 256>, dim, func_type, args, 0, queue));
-        // }
-
-        // 4. GEMM: output_col = input_col * filter_trans
-
-        // CNNL
-        // Create CNNL Handle
-        cnnlHandle_t handle;
-        CNNL_CHECK(cnnlCreate(&handle));
-        CNNL_CHECK(cnnlSetQueue(handle, queue));
-
-        int input_col_shape[2] = {ge_m, ge_k};
-        int filter_trans_shape[2] = {ge_k, ge_n};
-        int output_col_shape[2] = {ge_m, ge_n};
-
-        const float alpha = 1.0f;
-        const float beta = 0.0f;
-
-        // Create tensor desc
-        cnnlTensorDescriptor_t desc_input_col;
-        CNNL_CHECK(cnnlCreateTensorDescriptor(&desc_input_col));
-        CNNL_CHECK(cnnlSetTensorDescriptor(desc_input_col, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 2, input_col_shape));
-
-        cnnlTensorDescriptor_t desc_filter_trans;
-        CNNL_CHECK(cnnlCreateTensorDescriptor(&desc_filter_trans));
-        CNNL_CHECK(cnnlSetTensorDescriptor(desc_filter_trans, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 2, filter_trans_shape));
-
-        cnnlTensorDescriptor_t desc_output_col;
-        CNNL_CHECK(cnnlCreateTensorDescriptor(&desc_output_col));
-        CNNL_CHECK(cnnlSetTensorDescriptor(desc_output_col, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 2, output_col_shape));
-
-        // Invoker Kernel
-        CNNL_CHECK(cnnlMatMul(handle, false, false, &alpha, desc_input_col, input_col, desc_filter_trans, filter_trans, &beta, desc_output_col, output_col));
-
-        // Destroy
-        CNNL_CHECK(cnnlDestroyTensorDescriptor(desc_input_col));
-        CNNL_CHECK(cnnlDestroyTensorDescriptor(desc_filter_trans));
-        CNNL_CHECK(cnnlDestroyTensorDescriptor(desc_output_col));
-        CNNL_CHECK(cnnlDestroy(handle));
-
-        // 5. Output Trans
-        dim.x = 512;
-
-        for (int i = 0; i < (ge_m * ge_n) / 512; i++)
-        {
-            int offset = i * 512;
-            void *args[] = {&output_col, &this->output, &ge_m, &ge_n, &offset};
-            CNRT_CHECK(cnrtInvokeKernel((void *)&transposeNaive, dim, func_type, args, 0, queue));
-        }
-        // dim.x = ge_n;
-
-        // void *args2[] = {&output_col, &this->output};
-        // if (ge_m == 112 * 112 && ge_n == 64)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<112 * 112, 64>, dim, func_type, args2, 0, queue));
-        // }
-        // else if (ge_m == 1000 && ge_n == 1)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<1000, 1>, dim, func_type, args2, 0, queue));
-        // }
-        // else if (ge_m == 56 * 56 && ge_n == 64)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<56 * 56, 64>, dim, func_type, args2, 0, queue));
-        // }
-        // else if (ge_m == 28 * 28 && ge_n == 128)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<28 * 28, 128>, dim, func_type, args2, 0, queue));
-        // }
-        // else if (ge_m == 14 * 14 && ge_n == 256)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<14 * 14, 256>, dim, func_type, args2, 0, queue));
-        // }
-        // else if (ge_m == 7 * 7 && ge_n == 512)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&TransposeKernel<7 * 7, 512>, dim, func_type, args2, 0, queue));
-        // }
-
-        CNRT_CHECK(cnrtFree(input_padding));
-        CNRT_CHECK(cnrtFree(input_col));
-        CNRT_CHECK(cnrtFree(filter_trans));
-        CNRT_CHECK(cnrtFree(output_col));
-
-        CNRT_CHECK(cnrtQueueDestroy(queue));
-
-        // d_ptr output_check = new d_type[10];
-        // CNRT_CHECK(cnrtMemcpy(output_check, this->output, 10 * sizeof(d_type), cnrtMemcpyDevToHost));
-        // for (int i = 0; i < 10; i++)
-        // {
-        //     printf("%f ", output_check[i]);
-        // }
-        // printf("...\n");
-        // delete[] output_check;
+  while (!que.empty()) {
+    Layer *srcNode = que.front();
+    layers_.emplace_back(srcNode);
+    que.pop();
+    for (auto dstNode : invEdgeGraph_[srcNode]) {
+      int ind = --indegrees[dstNode];
+      if (ind == 0) {
+        que.push(dstNode);
+      }
     }
-    void BatchNorm2d::Forward()
-    {
-        // printf("[BatchNorm2d]\n");
-        int N = in_shape[0], C = in_shape[1], H = in_shape[2], W = in_shape[3];
-        int image_size = H * W;
-        int elem_num = N * C * image_size;
+  }
 
-        // Prepare device data
-        cnrtQueue_t queue;
-        CNRT_CHECK(cnrtQueueCreate(&queue));
+  std::reverse(layers_.begin(), layers_.end());
+}
 
-        cnrtDim3_t dim;
-        cnrtFunctionType_t func_type;
-        get_policy_function_block(&dim, &func_type);
+// Layer
+// Forward: Launch MLU kernel
+void Conv2d::Forward() {
+  int N = in_shape[0], Ci = in_shape[1], Hi = in_shape[2], Wi = in_shape[3];
+  int Co = out_channels, Hk = kernel_size, Wk = kernel_size;
+  int Ho = out_shape[2], Wo = out_shape[3];
+  conv2d_cnnl(this->output, this->input, this->weights, N, Ci, Hi, Wi, Co, Hk,
+              Wk, Ho, Wo, padding, stride, dilation);
+}
 
-        // Calculation
-        for (int i = 0; i < C; i++)
-        {
-            int offset = i * image_size;
-            void *args[] = {&this->input, &this->output, &this->weights, &this->biases, &N, &C, &image_size, &offset};
-            CNRT_CHECK(cnrtInvokeKernel((void *)&batchnorm2d_v5, dim, func_type, args, 0, queue));
-        }
+void BatchNorm2d::Forward() {
+  int C = in_shape[1], H = in_shape[2], W = in_shape[3];
+  int image_size = H * W;
+  void *args[] = {&this->output, &this->input, &this->weights,
+                  &this->biases, &C,           &image_size};
 
-        CNRT_CHECK(cnrtQueueDestroy(queue));
+  unsigned block_size = 256;
+  unsigned n_tasks = (C * image_size + block_size - 1) / block_size;
+  cnrtDim3_t dim = {n_tasks, 1, 1};
+  cnrtFunctionType_t func_type = CNRT_FUNC_TYPE_BLOCK;
+  CNRT_CHECK(
+      cnrtInvokeKernel((void *)&batchnorm, dim, func_type, args, 0, nullptr));
+}
 
-        // d_ptr output_check = new d_type[10];
-        // CNRT_CHECK(cnrtMemcpy(output_check, this->output, 10 * sizeof(d_type), cnrtMemcpyDevToHost));
-        // for (int i = 0; i < 10; i++)
-        // {
-        //     printf("%f ", output_check[i]);
-        // }
-        // printf("...\n");
-        // delete[] output_check;
-    }
-    void InplaceRelu::Forward()
-    {
-        // printf("[InplaceRelu]\n");
-        int elem_num = shape4_size(in_shape);
+void InplaceRelu::Forward() {
+  int elem_num = shape4_size(out_shape);
+  void *args[] = {&this->output, &this->input, &elem_num};
 
-        // Prepare device data
-        cnrtQueue_t queue;
-        CNRT_CHECK(cnrtQueueCreate(&queue));
+  unsigned block_size = 256;
+  unsigned n_tasks = (elem_num + block_size - 1) / block_size;
+  cnrtDim3_t dim = {n_tasks, 1, 1};
+  cnrtFunctionType_t func_type = CNRT_FUNC_TYPE_BLOCK;
+  CNRT_CHECK(cnrtInvokeKernel((void *)&relu, dim, func_type, args, 0, nullptr));
+}
 
-        cnrtDim3_t dim;
-        cnrtFunctionType_t func_type;
-        get_policy_function_block(&dim, &func_type);
+void Pool2d::Forward() {
+  int N = in_shape[0], C = in_shape[1], Hi = in_shape[2], Wi = in_shape[3];
+  int Ho = out_shape[2], Wo = out_shape[3];
+  pool2d_cnnl(this->output, this->input, N, C, Hi, Wi, Ho, Wo,
+              MODE == PoolType::MAX ? 0 : 1, kernel_size, padding, stride, 1);
+}
 
-        // Calculation
-        void *args[] = {&this->input, &this->output, &elem_num};
-        CNRT_CHECK(cnrtInvokeKernel((void *)&relu, dim, func_type, args, 0, queue));
+void Residual::Forward() {
+  int elem_num = shape4_size(out_shape);
+  void *args[] = {&this->output, &this->src0->output, &this->src1->output,
+                  &elem_num};
 
-        CNRT_CHECK(cnrtQueueDestroy(queue));
+  unsigned block_size = 256;
+  unsigned n_tasks = (elem_num + block_size - 1) / block_size;
+  cnrtDim3_t dim = {n_tasks, 1, 1};
+  cnrtFunctionType_t func_type = CNRT_FUNC_TYPE_BLOCK;
+  CNRT_CHECK(cnrtInvokeKernel((void *)&add, dim, func_type, args, 0, nullptr));
+}
 
-        // d_ptr output_check = new d_type[10];
-        // CNRT_CHECK(cnrtMemcpy(output_check, this->output, 10 * sizeof(d_type), cnrtMemcpyDevToHost));
-        // for (int i = 0; i < 10; i++)
-        // {
-        //     printf("%f ", output_check[i]);
-        // }
-        // printf("...\n");
-        // delete[] output_check;
-    }
-    void Pool2d::Forward()
-    {
-        // printf("[Pool2d]\n");
-        int H = in_shape[2], W = in_shape[3], C = in_shape[1], N = in_shape[0];
-        int P = padding, K = kernel_size, S = stride;
-        int PH = H + 2 * P, PW = W + 2 * P;
-        int in_elem_num = shape4_size(in_shape);
-        int out_elem_num = shape4_size(out_shape);
+void Linear::Forward() {
+  // 1. Matmul
+  int M = out_shape[0];
+  int K = in_shape[1];
+  int N = out_shape[1];
+  matmul_cnnl(this->output, this->input, this->weights, M, N, K, false, false);
 
-        // Prepare device data
-        cnrtQueue_t queue;
-        CNRT_CHECK(cnrtQueueCreate(&queue));
+  // 2. Add
+  void *args[] = {&this->output, &this->output, &this->biases, &N};
 
-        cnrtDim3_t dim;
-        cnrtFunctionType_t func_type;
-        get_policy_function_block(&dim, &func_type);
+  unsigned block_size = 256;
+  unsigned n_tasks = (N + block_size - 1) / block_size;
+  cnrtDim3_t dim = {n_tasks, 1, 1};
+  cnrtFunctionType_t func_type = CNRT_FUNC_TYPE_BLOCK;
+  CNRT_CHECK(cnrtInvokeKernel((void *)&add, dim, func_type, args, 0, nullptr));
+}
 
-        d_ptr input_padding;
-        CNRT_CHECK(cnrtMalloc((void **)&input_padding, out_elem_num * sizeof(d_type)));
+void Softmax::Forward() {
+  softmax_cnnl(this->output, this->input, out_shape[1]);
+}
 
-        // Calculation
-        // 1. Padding
-        for (int i = 0; i < C; i++)
-        {
-            int block_num = 32;
-            dim.x = PH * PW / block_num;
-            float *src_mlu_ptr = this->input + i * H * W;
-            float *dst_mlu_ptr = input_padding + i * PH * PW;
-            void *args[] = {&src_mlu_ptr, &dst_mlu_ptr, &H, &W, &P};
-            CNRT_CHECK(cnrtInvokeKernel((void *)&paddingNaive, dim, func_type, args, 0, queue));
-        }
+void Split::Forward() {
+  int elem_num = shape4_size(in_shape);
 
-        // if (H == 224 && W == 224 && P == 3)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&PaddingKernel<224, 224, 3>, dim, func_type, args, 0, queue));
-        // }
-        // else if (H == 112 && W == 112 && P == 3)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&PaddingKernel<112, 112, 3>, dim, func_type, args, 0, queue));
-        // }
-        // else if (H == 56 && W == 56 && P == 1)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&PaddingKernel<56, 56, 1>, dim, func_type, args, 0, queue));
-        // }
-        // else if (H == 28 && W == 28 && P == 1)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&PaddingKernel<28, 28, 1>, dim, func_type, args, 0, queue));
-        // }
-        // else if (H == 14 && W == 14 && P == 1)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&PaddingKernel<14, 14, 1>, dim, func_type, args, 0, queue));
-        // }
-        // else if (H == 7 && W == 7 && P == 1)
-        // {
-        //     CNRT_CHECK(cnrtInvokeKernel((void *)&PaddingKernel<7, 7, 1>, dim, func_type, args, 0, queue));
-        // }
-
-        // 2. Pool
-        int mode = MODE == PoolType::MAX ? 0 : 1;
-
-        dim.x = C;
-
-        void *args1[] = {&input_padding, &this->output,
-                         &C, &PH, &PW, &out_shape[2], &out_shape[3],
-                         &K, &K, &S, &S, &mode};
-        CNRT_CHECK(cnrtInvokeKernel((void *)&Pool2dKernel, dim, func_type, args1, 0, queue));
-
-        CNRT_CHECK(cnrtFree(input_padding));
-
-        CNRT_CHECK(cnrtQueueDestroy(queue));
-
-        // d_ptr output_check = new d_type[10];
-        // CNRT_CHECK(cnrtMemcpy(output_check, this->output, 10 * sizeof(d_type), cnrtMemcpyDevToHost));
-        // for (int i = 0; i < 10; i++)
-        // {
-        //     printf("%f ", output_check[i]);
-        // }
-        // printf("...\n");
-        // delete[] output_check;
-    }
-    void Residual::Forward()
-    {
-        // printf("[Residual]\n");
-        int in_elem_num = shape4_size(in_shape);
-
-        // Prepare device data
-        cnrtQueue_t queue;
-        CNRT_CHECK(cnrtQueueCreate(&queue));
-
-        cnrtDim3_t dim;
-        cnrtFunctionType_t func_type;
-        get_policy_function_block(&dim, &func_type);
-
-        // Calculation
-        void *args[] = {&this->src0->output, &this->src1->output, &this->output, &in_elem_num};
-        CNRT_CHECK(cnrtInvokeKernel((void *)&add, dim, func_type, args, 0, queue));
-
-        CNRT_CHECK(cnrtQueueDestroy(queue));
-
-        // d_ptr output_check = new d_type[10];
-        // CNRT_CHECK(cnrtMemcpy(output_check, this->output, 10 * sizeof(d_type), cnrtMemcpyDevToHost));
-        // for (int i = 0; i < 10; i++)
-        // {
-        //     printf("%f ", output_check[i]);
-        // }
-        // printf("...\n");
-        // delete[] output_check;
-    }
-    void Linear::Forward()
-    {
-        // printf("[Linear]\n");
-        int IN_SHAPE = 512;
-        int OUT_SHAPE = 1000;
-        int FC_N = 1;
-        int in_elem_num = shape4_size(in_shape);
-        int out_elem_num = shape4_size(out_shape);
-
-        // Prepare device data
-        cnrtQueue_t queue;
-        CNRT_CHECK(cnrtQueueCreate(&queue));
-
-        cnrtDim3_t dim;
-        cnrtFunctionType_t func_type;
-        get_policy_function_block(&dim, &func_type);
-
-        // Calculation
-        // 1. GEMM: this->output = this->weights * this->input
-        int ge_m = OUT_SHAPE;
-        int ge_k = IN_SHAPE;
-        int ge_n = FC_N;
-
-        // CNNL
-        // Create CNNL Handle
-        cnnlHandle_t handle;
-        CNNL_CHECK(cnnlCreate(&handle));
-        CNNL_CHECK(cnnlSetQueue(handle, queue));
-
-        int input_col_shape[2] = {ge_k, ge_n};
-        int weight_shape[2] = {ge_m, ge_k};
-        int output_col_shape[2] = {ge_m, ge_n};
-
-        const float alpha = 1.0f;
-        const float beta = 0.0f;
-
-        // Create tensor desc
-        cnnlTensorDescriptor_t desc_input_col;
-        CNNL_CHECK(cnnlCreateTensorDescriptor(&desc_input_col));
-        CNNL_CHECK(cnnlSetTensorDescriptor(desc_input_col, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 2, input_col_shape));
-
-        cnnlTensorDescriptor_t desc_weight;
-        CNNL_CHECK(cnnlCreateTensorDescriptor(&desc_weight));
-        CNNL_CHECK(cnnlSetTensorDescriptor(desc_weight, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 2, weight_shape));
-
-        cnnlTensorDescriptor_t desc_output_col;
-        CNNL_CHECK(cnnlCreateTensorDescriptor(&desc_output_col));
-        CNNL_CHECK(cnnlSetTensorDescriptor(desc_output_col, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 2, output_col_shape));
-
-        // Invoker Kernel
-        CNNL_CHECK(cnnlMatMul(handle, false, false, &alpha, desc_weight, this->weights, desc_input_col, this->input, &beta, desc_output_col, this->output));
-
-        // Destroy
-        CNNL_CHECK(cnnlDestroyTensorDescriptor(desc_input_col));
-        CNNL_CHECK(cnnlDestroyTensorDescriptor(desc_weight));
-        CNNL_CHECK(cnnlDestroyTensorDescriptor(desc_output_col));
-        CNNL_CHECK(cnnlDestroy(handle));
-
-        // 2. Add
-        dim.x = 1;
-        dim.y = 1;
-
-        void *args1[] = {&this->biases, &this->output, &this->output, &out_elem_num};
-        CNRT_CHECK(cnrtInvokeKernel((void *)&add, dim, func_type, args1, 0, queue));
-
-        CNRT_CHECK(cnrtQueueDestroy(queue));
-
-        // d_ptr output_check = new d_type[10];
-        // CNRT_CHECK(cnrtMemcpy(output_check, this->output, 10 * sizeof(d_type), cnrtMemcpyDevToHost));
-        // for (int i = 0; i < 10; i++)
-        // {
-        //     printf("%f ", output_check[i]);
-        // }
-        // printf("...\n");
-        // delete[] output_check;
-    }
-
-    void Softmax::Forward()
-    {
-        // printf("[Softmax]\n");
-
-        int classes = 1000;
-
-        // Prepare device data
-        cnrtQueue_t queue;
-        CNRT_CHECK(cnrtQueueCreate(&queue));
-
-        // CNNL
-        int shape[3] = {1000, 1, 1};
-
-        // Create CNNL Handle
-        cnnlHandle_t handle;
-        CNNL_CHECK(cnnlCreate(&handle));
-        CNNL_CHECK(cnnlSetQueue(handle, queue));
-
-        // Create opeator desc
-        cnnlConvolutionDescriptor_t softmax_desc;
-        cnnlCreateConvolutionDescriptor(&softmax_desc);
-
-        cnnlSoftmaxAlgorithm_t algo = CNNL_SOFTMAX_ACCURATE;
-
-        // Create tensor desc
-        cnnlTensorDescriptor_t desc_input;
-        CNNL_CHECK(cnnlCreateTensorDescriptor(&desc_input));
-        CNNL_CHECK(cnnlSetTensorDescriptor(desc_input, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 3, shape));
-
-        cnnlTensorDescriptor_t desc_output;
-        CNNL_CHECK(cnnlCreateTensorDescriptor(&desc_output));
-        CNNL_CHECK(cnnlSetTensorDescriptor(desc_output, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 3, shape));
-
-        // Invoker Kernel
-        CNNL_CHECK(cnnlSoftmaxForward(handle,
-                                      algo, CNNL_SOFTMAX_MODE_HIGH_DIMENSION,
-                                      (void *)1, desc_input, this->input,
-                                      (void *)1, desc_output, this->output));
-
-        // Destroy
-        CNNL_CHECK(cnnlDestroyConvolutionDescriptor(softmax_desc));
-        CNNL_CHECK(cnnlDestroyTensorDescriptor(desc_input));
-        CNNL_CHECK(cnnlDestroyTensorDescriptor(desc_output));
-        CNNL_CHECK(cnnlDestroy(handle));
-
-        CNRT_CHECK(cnrtQueueDestroy(queue));
-
-        // d_ptr output_check = new d_type[10];
-        // CNRT_CHECK(cnrtMemcpy(output_check, this->output, 10 * sizeof(d_type), cnrtMemcpyDevToHost));
-        // for (int i = 0; i < 10; i++)
-        // {
-        //     printf("%f ", output_check[i]);
-        // }
-        // printf("...\n");
-        // delete[] output_check;
-    }
-
-    void Split::Forward()
-    {
-        // printf("[Split]\n");
-        int elem_num = shape4_size(in_shape);
-
-        CNRT_CHECK(cnrtMemcpy(this->outputLayer1->input, this->input, elem_num * sizeof(d_type), cnrtMemcpyDevToDev));
-        CNRT_CHECK(cnrtMemcpy(this->outputLayer2->input, this->input, elem_num * sizeof(d_type), cnrtMemcpyDevToDev));
-    }
+  CNRT_CHECK(cnrtMemcpyAsync_V2(this->outputLayer1->input, this->input,
+                                elem_num * sizeof(d_type), nullptr,
+                                cnrtMemcpyDevToDev));
+  CNRT_CHECK(cnrtMemcpyAsync_V2(this->outputLayer2->input, this->input,
+                                elem_num * sizeof(d_type), nullptr,
+                                cnrtMemcpyDevToDev));
+}
 } // namespace resnet

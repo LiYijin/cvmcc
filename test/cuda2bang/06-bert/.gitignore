@@ -1,4 +1,3 @@
 kernels/*.mlu
-kernels/*.log
 bin/
 obj/

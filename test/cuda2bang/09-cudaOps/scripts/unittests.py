@@ -1,11 +1,9 @@
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 import math
 import torch_mlu
-import copy
 import mlu_custom_ext
 import unittest
 
@@ -176,29 +174,25 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.tanh_mlu(x_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    # FIXME: FAIL
-    # def test_23_softmax_mlu(self):
+    def test_23_softmax_mlu(self):
 
-    #     batch_size = 16
-    #     # dim = 16384
-    #     dim = 4096
-    #     x_cpu = torch.randn(batch_size, dim)
-    #     x_mlu = x_cpu.to("mlu")
-    #     result_cpu = F.softmax(x_cpu, dim=1)
-    #     result_mlu = mlu_custom_ext.ops.softmax_mlu(x_mlu)
-    #     np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
+        batch_size = 16
+        dim = 16384
+        x_cpu = torch.randn(batch_size, dim)
+        x_mlu = x_cpu.to("mlu")
+        result_cpu = F.softmax(x_cpu, dim=1)
+        result_mlu = mlu_custom_ext.ops.softmax_mlu(x_mlu)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    # FIXME: ERROR
-    # def test_26_gelu_mlu(self):
+    def test_26_gelu_mlu(self):
 
-    #     batch_size = 16
-    #     # dim = 16384
-    #     dim = 4096
-    #     x_cpu = torch.randn(batch_size, dim)
-    #     x_mlu = x_cpu.to("mlu")
-    #     result_cpu = F.gelu(x_cpu)
-    #     result_mlu = mlu_custom_ext.ops.gelu_mlu(x_mlu)
-    #     np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
+        batch_size = 16
+        dim = 16384
+        x_cpu = torch.randn(batch_size, dim)
+        x_mlu = x_cpu.to("mlu")
+        result_cpu = F.gelu(x_cpu, approximate="tanh")
+        result_mlu = mlu_custom_ext.ops.gelu_mlu(x_mlu)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
     def test_27_selu_forward_mlu(self):
 
@@ -210,17 +204,15 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.selu_forward_mlu(x_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    # FIXME: ERROR
-    # def test_28_hardsigmoid_mlu(self):
+    def test_28_hardsigmoid_mlu(self):
 
-    #     batch_size = 16
-    #     # dim = 16384
-    #     dim = 4096
-    #     x_cpu = torch.randn(batch_size, dim)
-    #     x_mlu = x_cpu.to("mlu")
-    #     result_cpu = F.hardsigmoid(x_cpu)
-    #     result_mlu = mlu_custom_ext.ops.hardsigmoid_mlu(x_mlu)
-    #     np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
+        batch_size = 16
+        dim = 16384
+        x_cpu = torch.randn(batch_size, dim)
+        x_mlu = x_cpu.to("mlu")
+        result_cpu = F.hardsigmoid(x_cpu)
+        result_mlu = mlu_custom_ext.ops.hardsigmoid_mlu(x_mlu)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
     def test_29_softplus_mlu(self):
 
@@ -232,56 +224,52 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.softplus_mlu(x_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    # FIXME: FAIL
-    # def test_31_elu_forward_mlu(self):
+    def test_31_elu_forward_mlu(self):
 
-    #     batch_size = 16
-    #     # dim = 16384
-    #     dim = 4096
-    #     alpha = 1.0
-    #     x_cpu = torch.randn(batch_size, dim)
-    #     x_mlu = x_cpu.to("mlu")
-    #     result_cpu = F.elu(x_cpu, alpha=alpha)
-    #     result_mlu = mlu_custom_ext.ops.elu_forward_mlu(x_mlu)
-    #     np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
+        batch_size = 16
+        dim = 16384
+        alpha = 1.0
+        x_cpu = torch.randn(batch_size, dim)
+        x_mlu = x_cpu.to("mlu")
+        result_cpu = F.elu(x_cpu, alpha=alpha)
+        result_mlu = mlu_custom_ext.ops.elu_forward_mlu(x_mlu)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    # FIXME: ERROR
-    # def test_39_l2_normalize_mlu(self):
+    def test_39_l2_normalize_mlu(self):
 
-    #     batch_size = 16
-    #     # dim = 16384
-    #     dim = 4096
-    #     x_cpu = torch.randn(batch_size, dim)
-    #     x_mlu = x_cpu.to("mlu")
-    #     result_cpu = F.normalize(x_cpu, p=2, dim=1)
-    #     result_mlu = mlu_custom_ext.ops.l2_normalize_mlu(x_mlu)
-    #     np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
+        batch_size = 16
+        dim = 16384
+        x_cpu = torch.randn(batch_size, dim)
+        x_mlu = x_cpu.to("mlu")
+        result_cpu = F.normalize(x_cpu, p=2, dim=1)
+        result_mlu = mlu_custom_ext.ops.l2_normalize_mlu(x_mlu)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    # FIXME: FAIL
-    # def test_41_maxpool1d_mlu_forward(self):
+    @unittest.skip("Skip test_41_maxpool1d_mlu_forward before fixing kernel")
+    def test_41_maxpool1d_mlu_forward(self):
 
-    #     batch_size = 16
-    #     features = 64
-    #     sequence_length = 128
-    #     kernel_size = 4
-    #     stride = 2
-    #     padding = 2
-    #     dilation = 3
-    #     return_indices = False
-    #     x_cpu = torch.randn(batch_size, features, sequence_length)
-    #     x_mlu = x_cpu.to("mlu")
-    #     result_cpu = F.max_pool1d(
-    #     x_cpu,
-    #     kernel_size=kernel_size,
-    #     stride=stride,
-    #     padding=padding,
-    #     dilation=dilation,
-    #     return_indices=return_indices,
-    #     )
-    #     result_mlu = mlu_custom_ext.ops.maxpool1d_mlu_forward(
-    #     x_mlu,
-    #     )
-    #     np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
+        batch_size = 16
+        features = 64
+        sequence_length = 128
+        kernel_size = 4
+        stride = 2
+        padding = 2
+        dilation = 3
+        return_indices = False
+        x_cpu = torch.randn(batch_size, features, sequence_length)
+        x_mlu = x_cpu.to("mlu")
+        result_cpu = F.max_pool1d(
+        x_cpu,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        return_indices=return_indices,
+        )
+        result_mlu = mlu_custom_ext.ops.maxpool1d_mlu_forward(
+        x_mlu,
+        )
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
     def test_47_sum_reduction_mlu(self):
 
@@ -307,23 +295,22 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.product_reduction_mlu(x_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    # FIXME: FAIL
-    # def test_88_new_gelu_mlu(self):
+    def test_88_new_gelu_mlu(self):
 
-    #     batch_size = 2000
-    #     dim = 2000
-    #     x_cpu = torch.randn(batch_size, dim)
-    #     x_mlu = x_cpu.to("mlu")
-    #     result_cpu = (
-    #     0.5
-    #     * x_cpu
-    #     * (
-    #     1.0
-    #     + torch.tanh(math.sqrt(2.0 / math.pi) * (x_cpu + 0.044715 * torch.pow(x_cpu, 3.0)))
-    #     )
-    #     )
-    #     result_mlu = mlu_custom_ext.ops.new_gelu_mlu(x_mlu)
-    #     np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
+        batch_size = 2000
+        dim = 2000
+        x_cpu = torch.randn(batch_size, dim)
+        x_mlu = x_cpu.to("mlu")
+        result_cpu = (
+        0.5
+        * x_cpu
+        * (
+        1.0
+        + torch.tanh(math.sqrt(2.0 / math.pi) * (x_cpu + 0.044715 * torch.pow(x_cpu, 3.0)))
+        )
+        )
+        result_mlu = mlu_custom_ext.ops.new_gelu_mlu(x_mlu)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
     def test_89_scan_mlu(self):
 
@@ -372,37 +359,35 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.mse_mlu(predictions_mlu, targets_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    # FIXME: FAIL
-    # def test_97_cosine_similarity_loss_mlu(self):
+    def test_97_cosine_similarity_loss_mlu(self):
 
-    #     batch_size = 128
-    #     input_shape = (512,)
-    #     dim = 1
-    #     predictions_cpu = torch.randn(batch_size, *input_shape)
-    #     targets_cpu = torch.randn(batch_size, *input_shape)
-    #     predictions_mlu = predictions_cpu.to("mlu")
-    #     targets_mlu = targets_cpu.to("mlu")
-    #     cosine_sim = F.cosine_similarity(predictions_cpu, targets_cpu, dim=1)
-    #     result_cpu = 1 - cosine_sim
-    #     result_mlu = mlu_custom_ext.ops.cosine_similarity_loss_mlu(predictions_mlu, targets_mlu)
-    #     np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
+        batch_size = 128
+        input_shape = (512,)
+        dim = 1
+        predictions_cpu = torch.randn(batch_size, *input_shape)
+        targets_cpu = torch.randn(batch_size, *input_shape)
+        predictions_mlu = predictions_cpu.to("mlu")
+        targets_mlu = targets_cpu.to("mlu")
+        cosine_sim = F.cosine_similarity(predictions_cpu, targets_cpu, dim=1)
+        result_cpu = 1 - cosine_sim
+        result_mlu = mlu_custom_ext.ops.cosine_similarity_loss_mlu(predictions_mlu, targets_mlu)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    # FIXME: ERROR
-    # def test_99_triplet_margin_loss_mlu(self):
+    def test_99_triplet_margin_loss_mlu(self):
 
-    #     batch_size = 128
-    #     input_shape = (512,)
-    #     dim = 1
-    #     margin = 1.0
-    #     anchor_cpu = torch.randn(batch_size, *input_shape)
-    #     positive_cpu = torch.randn(batch_size, *input_shape)
-    #     negative_cpu = torch.randn(batch_size, *input_shape)
-    #     anchor_mlu = anchor_cpu.to("mlu")
-    #     positive_mlu = positive_cpu.to("mlu")
-    #     negative_mlu = negative_cpu.to("mlu")
-    #     result_cpu = F.triplet_margin_loss(anchor_cpu, positive_cpu, negative_cpu, margin=margin)
-    #     result_mlu = mlu_custom_ext.ops.triplet_margin_loss_mlu(anchor_mlu, positive_mlu, negative_mlu)
-    #     np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
+        batch_size = 128
+        input_shape = (4096,)
+        dim = 1
+        margin = 1.0
+        anchor_cpu = torch.randn(batch_size, *input_shape)
+        positive_cpu = torch.randn(batch_size, *input_shape)
+        negative_cpu = torch.randn(batch_size, *input_shape)
+        anchor_mlu = anchor_cpu.to("mlu")
+        positive_mlu = positive_cpu.to("mlu")
+        negative_mlu = negative_cpu.to("mlu")
+        result_cpu = F.triplet_margin_loss(anchor_cpu, positive_cpu, negative_cpu, margin=margin)
+        result_mlu = mlu_custom_ext.ops.triplet_margin_loss_mlu(anchor_mlu, positive_mlu, negative_mlu)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
 if __name__ == "__main__":
     unittest.main()

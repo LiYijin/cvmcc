@@ -19,17 +19,17 @@ torch::Tensor l2_normalize_mlu(torch::Tensor x) {
     int64_t dim = x_contiguous.size(1);
     auto y = at::empty_like(x_contiguous);
     
-    int64_t threads = 256;
+    // int64_t threads = 256;
     int64_t blocks = batch_size;
-    size_t shared_mem_size = threads * sizeof(float);
+    // size_t shared_mem_size = threads * sizeof(float);
     
     auto y_contiguous = torch_mlu::cnnl_contiguous(y);
     auto y_impl = getMluTensorImpl(y_contiguous);
     auto y_ptr = y_impl->mlu_data_ptr();
-    auto elem_num = x_contiguous.numel();
-    l2_normalize_kernel_entry(
+    LaunchMluKernel(l2_normalize_kernel,
+    {blocks, 1, 1},
     reinterpret_cast<float*>(x_ptr), reinterpret_cast<float*>(y_ptr), batch_size, dim
-    , elem_num);
+    );
     
     return y;
     

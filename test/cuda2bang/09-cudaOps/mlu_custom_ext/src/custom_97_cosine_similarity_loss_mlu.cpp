@@ -23,21 +23,21 @@ torch::Tensor cosine_similarity_loss_mlu(torch::Tensor predictions, torch::Tenso
     
     auto losses = at::empty({batch_size}, predictions_contiguous.options());
     
-    const int64_t threads = 256;
+    // const int64_t threads = 256;
     const int64_t blocks = batch_size;
-    const size_t shared_mem_size = threads * sizeof(float);
+    // const size_t shared_mem_size = threads * sizeof(float);
     
     auto losses_contiguous = torch_mlu::cnnl_contiguous(losses);
     auto losses_impl = getMluTensorImpl(losses_contiguous);
     auto losses_ptr = losses_impl->mlu_data_ptr();
-    auto elem_num = predictions_contiguous.numel();
-    cosine_similarity_loss_kernel_entry(
+    LaunchMluKernel(cosine_similarity_loss_kernel,
+    {blocks, 1, 1},
     reinterpret_cast<float*>(predictions_ptr),
     reinterpret_cast<float*>(targets_ptr),
     reinterpret_cast<float*>(losses_ptr),
     batch_size,
     input_size
-    , elem_num);
+    );
     
     return losses;
     

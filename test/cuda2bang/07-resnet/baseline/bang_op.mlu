@@ -1,0 +1,94 @@
+#include <bang.h>
+
+constexpr int MAX_NRAM_SIZE = __MLU_NRAM_SIZE__ * 1000;
+constexpr int NFU_ALIGN_SIZE = 128;
+constexpr int align_num = NFU_ALIGN_SIZE / sizeof(float);
+__nram__ uint8_t nram_buffer[MAX_NRAM_SIZE];
+
+__mlu_global__ void add(float *output, float *a, float *b, int elem_num) {
+  int elem_per_task = elem_num / taskDim;
+  int nram_length = MAX_NRAM_SIZE / sizeof(float) / 2 / align_num * align_num;
+  float *a_nram = (float *)nram_buffer;
+  float *b_nram = a_nram + nram_length;
+
+  const float *src1 = a + taskId * elem_per_task;
+  const float *src2 = b + taskId * elem_per_task;
+  float *dst = output + taskId * elem_per_task;
+
+  if (taskId == taskDim - 1) {
+    elem_per_task += elem_num % taskDim;
+  }
+  int loop_num = elem_per_task / nram_length;
+  int rem_elem_num = elem_per_task % nram_length;
+
+  for (int i = 0; i < loop_num; i++) {
+    __memcpy(a_nram, src1 + i * nram_length, nram_length * sizeof(float),
+             GDRAM2NRAM);
+    __memcpy(b_nram, src2 + i * nram_length, nram_length * sizeof(float),
+             GDRAM2NRAM);
+    __bang_add(a_nram, a_nram, b_nram, nram_length);
+    __memcpy(dst + i * nram_length, a_nram, nram_length * sizeof(float),
+             NRAM2GDRAM);
+  }
+  if (rem_elem_num != 0) {
+    __memcpy(a_nram, src1 + loop_num * nram_length, rem_elem_num * sizeof(float),
+             GDRAM2NRAM);
+    __memcpy(b_nram, src2 + loop_num * nram_length, rem_elem_num * sizeof(float),
+             GDRAM2NRAM);
+    __bang_add(a_nram, a_nram, b_nram, rem_elem_num);
+    __memcpy(dst + loop_num * nram_length, a_nram,
+             rem_elem_num * sizeof(float), NRAM2GDRAM);
+  }
+}
+
+// input: [C, L]
+// scale: [C]
+// bias: [C]
+// output: [C, L]
+// C % taskDim == 0
+__mlu_global__ void batchnorm(float *output, float *input, float *scales,
+                              float *biases, int channel_num, int length) {
+  int channel_per_task = channel_num / taskDim;
+
+  const float *src = input + taskId * channel_per_task * length;
+  float *dst = output + taskId * channel_per_task * length;
+
+  float *src_nram = (float *)nram_buffer; // [channel_per_task * length]
+  for (int i = 0; i < channel_per_task; i++) {
+    int c = taskId * channel_per_task + i;
+    float scale = scales[c];
+    float bias = biases[c];
+    __memcpy(src_nram, src + i * length, length * sizeof(float), GDRAM2NRAM);
+    __bang_fusion(FUSION_FMA, src_nram, src_nram, scale, bias, length);
+    __memcpy(dst + i * length, src_nram, length * sizeof(float), NRAM2GDRAM);
+  }
+}
+
+__mlu_global__ void relu(float *out, float *in, int elem_num) {
+  int nram_length = MAX_NRAM_SIZE / sizeof(float) / align_num * align_num;
+  int elem_per_task = elem_num / taskDim;
+  const float *src = in + taskId * elem_per_task;
+  float *dst = out + taskId * elem_per_task;
+
+  if (taskId == taskDim - 1) {
+    elem_per_task += elem_num % taskDim;
+  }
+  int loop_num = elem_per_task / nram_length;
+  int rem_elem_num = elem_per_task % nram_length;
+
+  float *data_nram = (float *)nram_buffer;
+  for (int i = 0; i < loop_num; i++) {
+    __memcpy(data_nram, src + i * nram_length, nram_length * sizeof(float),
+             GDRAM2NRAM);
+    __bang_relu(data_nram, data_nram, nram_length);
+    __memcpy(dst + i * nram_length, data_nram, nram_length * sizeof(float),
+             NRAM2GDRAM);
+  }
+  if (rem_elem_num != 0) {
+    __memcpy(data_nram, src + loop_num * nram_length,
+             rem_elem_num * sizeof(float), GDRAM2NRAM);
+    __bang_relu(data_nram, data_nram, rem_elem_num);
+    __memcpy(dst + loop_num * nram_length, data_nram,
+             rem_elem_num * sizeof(float), NRAM2GDRAM);
+  }
+}

@@ -33,16 +33,16 @@ torch::Tensor matvec_mul_mlu(torch::Tensor A, torch::Tensor B) {
     auto C = at::empty({M, 1}, A_contiguous.options());
     
     // Launch kernel
-    int64_t threads = 256;
+    // int64_t threads = 256;
     int64_t blocks = M;
-    size_t shared_mem_size = threads * sizeof(float);
+    // size_t shared_mem_size = threads * sizeof(float);
     
     auto C_contiguous = torch_mlu::cnnl_contiguous(C);
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
-    auto elem_num = A_contiguous.numel();
-    matvec_mul_kernel_entry(
-    reinterpret_cast<float*>(A_ptr), reinterpret_cast<float*>(B_ptr), reinterpret_cast<float*>(C_ptr), M, K, elem_num);
+    LaunchMluKernel(matvec_mul_kernel,
+    {blocks, 1, 1},
+    reinterpret_cast<float*>(A_ptr), reinterpret_cast<float*>(B_ptr), reinterpret_cast<float*>(C_ptr), M, K);
     
     return C;
     

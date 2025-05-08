@@ -1,4 +1,4 @@
-__global__ void add(float* in1, float* in2, float* out, int n)
+__global__ void add(float* out, float* in1, float* in2, int n)
 {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n)

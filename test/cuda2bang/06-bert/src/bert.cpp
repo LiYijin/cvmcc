@@ -375,23 +375,18 @@ int main() {
   network->Solve();
   network->Fetch(output_result.data());
 
-  for (unsigned int i = expect_result.size() - 10; i < expect_result.size();
-       ++i) {
-    printf("output_result: %f, expected %f\n", output_result[i], expect_result[i]);
-  }
-
   double diff = 0;
   for (unsigned int i = 0; i < expect_result.size(); ++i) {
     diff += std::abs(output_result[i] - expect_result[i]);
   }
   double avg_diff = diff / expect_result.size();
-  printf("ave det is %.6lf\n", avg_diff);
+  std::cout << "Average diff: " << avg_diff << std::endl;
   if (!(avg_diff < 1e-2)) {
-    printf("Result mismatch!\n");
+    std::cout << "Result mismatch!" << std::endl;
     return 1;
   }
 
-  int warmup = 5, repeat = 10;
+  int warmup = 10, repeat = 100;
   for (int i = 0; i < warmup; ++i) {
     network->Solve();
   }
@@ -405,5 +400,7 @@ int main() {
   std::chrono::duration<double, std::milli> latency = end - start;
   std::cout << "Average time: " << latency.count() / repeat << " ms"
             << std::endl;
+  network->Finalize();
+  delete network;
   return 0;
 }

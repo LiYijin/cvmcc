@@ -5,7 +5,7 @@ __global__ void l2_normalize_kernel(const float* x, float* y, int batch_size, in
     const float* x_sample = x + sample_idx * dim;
     float* y_sample = y + sample_idx * dim;
 
-    extern __shared__ float sdata[];
+    __shared__ float sdata[256];
 
     // Each thread computes partial sum of squares
     float partial_sum = 0.0f;

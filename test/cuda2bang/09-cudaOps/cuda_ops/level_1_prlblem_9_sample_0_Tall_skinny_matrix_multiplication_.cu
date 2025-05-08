@@ -14,8 +14,8 @@ __global__ void tall_skinny_matmul_kernel(
     
     int bx = blockIdx.x;
     int by = blockIdx.y;
-    int tx = threadIdx.x;
-    int ty = threadIdx.y;
+    int tx = threadIdx.x % TILE_SIZE;
+    int ty = threadIdx.x / TILE_SIZE;
     
     int row = by * TILE_SIZE + ty;
     int col = bx * TILE_SIZE + tx;
