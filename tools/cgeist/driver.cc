@@ -60,6 +60,7 @@
 #include "mlir/Target/LLVMIR/Export.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
+#include "mlir/Parser/Parser.h"
 
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Verifier.h"
@@ -472,6 +473,31 @@ int emitBinary(char *Argv0, const char *filename,
   return Res;
 }
 
+static bool loadMLIR(mlir::OwningOpRef<mlir::ModuleOp> &module,
+                     std::vector<std::string> &files) {
+  if (!module.get() || !files.size())
+    return false;
+  
+  llvm::SourceMgr sourceMgr;
+  for (auto &file : files) {
+    llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> fileOrErr =
+        llvm::MemoryBuffer::getFileOrSTDIN(file);
+    if (std::error_code ec = fileOrErr.getError()) {
+      llvm::errs() << "Could not open input file: '" << ec.message() << "'\n";
+      return false; 
+    }
+    sourceMgr.AddNewSourceBuffer(std::move(*fileOrErr), llvm::SMLoc());
+  }
+
+  auto context = module->getContext();
+  module = mlir::parseSourceFile<mlir::ModuleOp>(sourceMgr, context);
+  if (!module) {
+    llvm::errs() << "Error can't load mlir file!\n";
+    return false;
+  }
+  return true;
+}
+
 #include "Lib/clang-mlir.cc"
 int main(int argc, char **argv) {
 
@@ -599,7 +625,11 @@ int main(int argc, char **argv) {
   llvm::DataLayout DL("");
   llvm::Triple gpuTriple;
   llvm::DataLayout gpuDL("");
-  if (!parseMLIR(argv[0], files, cfunction, includeDirs, defines, module,
+
+  if (Lang == "mlir") {
+    if (!loadMLIR(module, files))
+      return 1;
+  } else if (!parseMLIR(argv[0], files, cfunction, includeDirs, defines, module,
                  triple, DL, gpuTriple, gpuDL)) {
     return 1;
   }
