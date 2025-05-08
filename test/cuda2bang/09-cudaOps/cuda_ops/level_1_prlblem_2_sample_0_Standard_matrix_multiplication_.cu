@@ -8,8 +8,8 @@ __global__ void matmul_2_kernel(const float* A, const float* B, float* C,
     int blockCol = blockIdx.x;
     
     // Thread row and column within block
-    int row = threadIdx.y;
-    int col = threadIdx.x;
+    int row = threadIdx.x / 16;
+    int col = threadIdx.x % 16;
     
     // Each thread computes one element of the block sub-matrix
     float sum = 0.0f;

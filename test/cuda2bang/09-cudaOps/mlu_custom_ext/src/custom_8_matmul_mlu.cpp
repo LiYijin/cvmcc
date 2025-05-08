@@ -24,19 +24,20 @@ torch::Tensor matmul_5_mlu(torch::Tensor a, torch::Tensor b) {
     
     auto c = at::zeros({M, N}, a_contiguous.options());
     
+    constexpr int TILE_SIZE = 32;
     // dim3 threadsPerBlock(TILE_SIZE, TILE_SIZE);
-    // dim3 numBlocks((N + TILE_SIZE - 1) / TILE_SIZE,
-    // (M + TILE_SIZE - 1) / TILE_SIZE);
+    cnrtDim3_t numBlocks{(N + TILE_SIZE - 1) / TILE_SIZE,
+        (M + TILE_SIZE - 1) / TILE_SIZE, 1};
     
     auto c_contiguous = torch_mlu::cnnl_contiguous(c);
     auto c_impl = getMluTensorImpl(c_contiguous);
     auto c_ptr = c_impl->mlu_data_ptr();
-    auto elem_num = a_contiguous.numel();
-    matmul_5_kernel_entry(
+    LaunchMluKernel(matmul_5_kernel,
+    numBlocks,
     reinterpret_cast<float*>(a_ptr),
     reinterpret_cast<float*>(b_ptr),
     reinterpret_cast<float*>(c_ptr),
-    M, N, K, elem_num);
+    M, N, K);
     
     return c;
     

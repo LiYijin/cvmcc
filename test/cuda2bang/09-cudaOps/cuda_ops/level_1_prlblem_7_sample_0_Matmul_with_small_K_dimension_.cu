@@ -10,8 +10,8 @@ __global__ void matmul_4_kernel(const float* __restrict__ A, const float* __rest
     int by = blockIdx.y;
 
     // Thread row and column within block
-    int tx = threadIdx.x;
-    int ty = threadIdx.y;
+    int tx = threadIdx.x % TILE_SIZE;
+    int ty = threadIdx.x / TILE_SIZE;
 
     // Row index of C and A
     int row = by * TILE_SIZE + ty;

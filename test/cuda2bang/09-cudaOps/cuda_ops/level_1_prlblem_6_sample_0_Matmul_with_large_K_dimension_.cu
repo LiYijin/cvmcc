@@ -12,8 +12,8 @@ __global__ void MatMul_3_Kernel(const float* __restrict__ A, const float* __rest
     float Cvalue = 0;
 
     // Thread row and column within the block
-    int row = threadIdx.y;
-    int col = threadIdx.x;
+    int row = threadIdx.x / BLOCK_SIZE;
+    int col = threadIdx.x % BLOCK_SIZE;
 
     // Row and column indices of the element in C
     int rowC = blockRow * BLOCK_SIZE + row;

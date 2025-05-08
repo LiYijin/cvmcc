@@ -86,10 +86,3 @@ pythonenv*
 # tmp output from tests
 *.exec1
 *.out1
-*.o
-*.egg
-/test/cuda2bang/*/mlu_custom_ext.egg-info/
-/test/cuda2bang/*/__pycache__/
-/test/cuda2bang/*/build/
-/test/cuda2bang/*/dist/
-

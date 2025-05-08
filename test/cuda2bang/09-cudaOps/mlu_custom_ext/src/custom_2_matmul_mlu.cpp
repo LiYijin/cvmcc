@@ -25,18 +25,17 @@ torch::Tensor matmul_2_mlu(torch::Tensor A, torch::Tensor B) {
     auto C = at::zeros({M, N}, A_contiguous.options());
     
     // dim3 threadsPerBlock(16, 16);
-    // dim3 numBlocks((N + 15) / 16, (M + 15) / 16);
+    cnrtDim3_t numBlocks{(N + 15) / 16, (M + 15) / 16, 1};
     
     auto C_contiguous = torch_mlu::cnnl_contiguous(C);
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
-    auto elem_num = A_contiguous.numel();
-    matmul_2_kernel_entry(
+    LaunchMluKernel(matmul_2_kernel,
+    numBlocks,
     reinterpret_cast<float*>(A_ptr),
     reinterpret_cast<float*>(B_ptr),
     reinterpret_cast<float*>(C_ptr),
-    M, N, K
-    , elem_num);
+    M, N, K);
     
     return C;
     

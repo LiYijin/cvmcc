@@ -31,19 +31,19 @@ torch::Tensor matmul_8_mlu(torch::Tensor A, torch::Tensor B) {
     
     auto C = at::zeros({M, N}, A_contiguous.options());
     
+    constexpr int BLOCK_SIZE = 16;
     // dim3 dimBlock(BLOCK_SIZE, BLOCK_SIZE);
-    // dim3 dimGrid((N + BLOCK_SIZE - 1) / BLOCK_SIZE, (M + BLOCK_SIZE - 1) / BLOCK_SIZE);
+    cnrtDim3_t dimGrid{(N + BLOCK_SIZE - 1) / BLOCK_SIZE, (M + BLOCK_SIZE - 1) / BLOCK_SIZE, 1};
     
     auto C_contiguous = torch_mlu::cnnl_contiguous(C);
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
-    auto elem_num = A_contiguous.numel();
-    MatMulKernel_8_entry(
+    LaunchMluKernel(MatMul_8_Kernel,
+    dimGrid,
     reinterpret_cast<float*>(A_ptr),
     reinterpret_cast<float*>(B_ptr),
     reinterpret_cast<float*>(C_ptr),
-    M, N, K
-    , elem_num);
+    M, N, K);
     
     return C;
     

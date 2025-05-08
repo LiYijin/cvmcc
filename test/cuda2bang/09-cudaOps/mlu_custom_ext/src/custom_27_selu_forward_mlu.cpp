@@ -25,7 +25,7 @@ torch::Tensor selu_forward_mlu(torch::Tensor x) {
     auto y_impl = getMluTensorImpl(y_contiguous);
     auto y_ptr = y_impl->mlu_data_ptr();
     auto elem_num = x_contiguous.numel();
-    selu_forward_kernel_entry(reinterpret_cast<float*>(x_ptr), reinterpret_cast<float*>(y_ptr), N, elem_num);
+    LaunchMluKernel(selu_forward_kernel, {blocks, 1, 1}, reinterpret_cast<float*>(x_ptr), reinterpret_cast<float*>(y_ptr), N);
     
     return y;
     

@@ -28,19 +28,19 @@ torch::Tensor matmul_4_mlu(torch::Tensor A, torch::Tensor B) {
     const int TILE_SIZE = 16;
     
     // dim3 block(TILE_SIZE, TILE_SIZE);
-    // dim3 grid((N + TILE_SIZE - 1) / TILE_SIZE, (M + TILE_SIZE - 1) / TILE_SIZE);
+    cnrtDim3_t grid{(N + TILE_SIZE - 1) / TILE_SIZE, (M + TILE_SIZE - 1) / TILE_SIZE, 1};
     
     auto C_contiguous = torch_mlu::cnnl_contiguous(C);
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
-    auto elem_num = A_contiguous.numel();
-    matmul_4_kernel_entry(
+    LaunchMluKernel(matmul_4_kernel,
+    grid,
     reinterpret_cast<float*>(A_ptr),
     reinterpret_cast<float*>(B_ptr),
     reinterpret_cast<float*>(C_ptr),
     M,
     N,
-    K, elem_num);
+    K);
     
     return C;
     
