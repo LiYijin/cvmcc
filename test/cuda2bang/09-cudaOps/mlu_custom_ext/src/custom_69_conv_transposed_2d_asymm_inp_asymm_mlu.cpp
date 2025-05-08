@@ -11,12 +11,7 @@ using namespace torch_mlu;
 
 torch::Tensor conv_transposed_2d_asymm_inp_asymm_mlu(
     torch::Tensor input,
-    torch::Tensor weight,
-    std::tuple<int, int> stride,
-    std::tuple<int, int> padding,
-    std::tuple<int, int> output_padding,
-    std::tuple<int, int> dilation,
-    int groups
+    torch::Tensor weight
 ) {
 
     std::tuple<int, int> stride (1, 1);
@@ -54,9 +49,6 @@ torch::Tensor conv_transposed_2d_asymm_inp_asymm_mlu(
     auto output = at::zeros({batch_size, out_channels, height_out, width_out},
     input_contiguous.options());
     
-    const //dim3 blocks(width_out, height_out, batch_size * out_channels);
-    const //dim3 threads(1);
-    
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
@@ -91,10 +83,7 @@ torch::Tensor conv_transposed_2d_asymm_inp_asymm_mlu(
 
 
 TORCH_LIBRARY_FRAGMENT(mlu_custom_ext, m) {
-    m.def("conv_transposed_2d_asymm_inp_asymm_mlu(
-    Tensor input,
-    Tensor weight
-) -> Tensor");
+    m.def("conv_transposed_2d_asymm_inp_asymm_mlu(Tensor input,Tensor weight) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(mlu_custom_ext, PrivateUse1, m) {

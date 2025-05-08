@@ -45,7 +45,7 @@ torch::Tensor conv_std_3d_sq_inp_sq_mlu(
     int out_height = (input_height + 2 * padding_h - kernel_height) / stride_h + 1;
     int out_width = (input_width + 2 * padding_w - kernel_width) / stride_w + 1;
 
-    auto output = ath::zeros({batch_size, out_channels, out_depth, out_height, out_width}, input_contiguous.options());
+    auto output = at::zeros({batch_size, out_channels, out_depth, out_height, out_width}, input_contiguous.options());
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();

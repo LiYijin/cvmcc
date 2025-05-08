@@ -62,7 +62,7 @@ torch::Tensor instance_norm_mlu(
         reinterpret_cast<float*>(beta_ptr),
         reinterpret_cast<float*>(y_ptr),
         (float)epsilon,
-        N, C, H, W
+        N, C, H, W, elem_num
     );
 
     return y;

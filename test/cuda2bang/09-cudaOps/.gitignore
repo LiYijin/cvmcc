@@ -2,5 +2,6 @@ build/
 dist/
 gen_bang_ops/
 mlu_custom_ext/src/mlu/*.mlu
+mlu_custom_ext/src/mlu/*.log
 __pycache__/
 *.egg-info/
