@@ -106,6 +106,9 @@ static cl::opt<bool> EmitROCM("emit-rocm", cl::init(false),
 static cl::opt<std::string> EmitNPU("emit-npu", cl::init(""),
                                   cl::desc("Emit NPU code, target NPU backend"));
 
+static cl::opt<bool> EmitDCU("emit-dcu", cl::init(false),
+                             cl::desc("Emit DCU code"));
+
 static cl::opt<bool> UseMyPass("use-my-pass", cl::init(false),
                                cl::desc("Use my pass"));
 
@@ -752,7 +755,13 @@ int main(int argc, char **argv) {
       return 5;
     }
 
+    std::string module5;
     ICT_DEBUG("driver.cc: After return 5, module:\n");
+    if (EmitDCU) {
+      llvm::raw_string_ostream module5_stream(module5);
+      module->print(module5_stream);
+      module5_stream.flush();
+    }
     module->dump();
     ICT_DEBUG("driver.cc: After return 5, module: end\n");
 
@@ -924,6 +933,18 @@ int main(int argc, char **argv) {
     ICT_DEBUG("driver.cc: After return 7, module:\n");
     module->dump();
     ICT_DEBUG("driver.cc: After return 7, module: end\n");
+
+    if (EmitDCU) {
+      llvm::errs() << module5 << '\n';
+      std::ofstream out(Output);
+      if (out.fail()) {
+        outs() << "Not able to open file: " << Output << "\n";
+        return -1;
+      }
+      std::ifstream inputFile(files[0]);
+      out << inputFile.rdbuf();
+      return 0;
+    }
 
     mlir::PassManager pm(&context);
     enablePrinting(pm);

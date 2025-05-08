@@ -1,0 +1,1 @@
+POLYGEIST_VECTORIZE_SIZE=256 POLYGEIST_GPU_KERNEL_BLOCK_SIZE=256 ./gen_dcu_code.sh -v add.cu -o add.hip
