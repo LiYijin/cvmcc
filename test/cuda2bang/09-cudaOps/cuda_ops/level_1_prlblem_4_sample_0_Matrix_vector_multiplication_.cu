@@ -5,7 +5,7 @@ __global__ void matvec_mul_kernel(const float* A, const float* B, float* C, int 
     int row = blockIdx.x;  // Each block computes one row
     int tid = threadIdx.x;
 
-    extern __shared__ float shared_sum[];  // Shared memory for partial sums
+    __shared__ float shared_sum[256];  // Shared memory for partial sums
 
     // Each thread computes partial sum over parts of K
     float sum = 0.0f;

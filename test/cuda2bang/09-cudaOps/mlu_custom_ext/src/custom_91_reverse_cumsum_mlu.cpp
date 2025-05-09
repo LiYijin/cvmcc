@@ -25,7 +25,6 @@ torch::Tensor reverse_cumsum_mlu(torch::Tensor x) {
     auto y_contiguous = torch_mlu::cnnl_contiguous(y);
     auto y_impl = getMluTensorImpl(y_contiguous);
     auto y_ptr = y_impl->mlu_data_ptr();
-    auto elem_num = x_contiguous.numel();
     LaunchMluKernel(reverse_cumsum_kernel, {N, 1, 1}, reinterpret_cast<float*>(x_ptr), reinterpret_cast<float*>(y_ptr), N, M);
     
     // Wait for the CUDA kernel to finish

@@ -24,8 +24,7 @@ torch::Tensor new_gelu_mlu(torch::Tensor x) {
     auto y_contiguous = torch_mlu::cnnl_contiguous(y);
     auto y_impl = getMluTensorImpl(y_contiguous);
     auto y_ptr = y_impl->mlu_data_ptr();
-    auto elem_num = x_contiguous.numel();
-    new_gelu_kernel_entry(reinterpret_cast<float*>(x_ptr), reinterpret_cast<float*>(y_ptr), size, elem_num);
+    LaunchMluKernel(new_gelu_kernel, {blocks, 1, 1}, reinterpret_cast<float*>(x_ptr), reinterpret_cast<float*>(y_ptr), size);
     
     return y;
     

@@ -60,6 +60,7 @@
 #include "mlir/Target/LLVMIR/Export.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
+#include "mlir/Parser/Parser.h"
 
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Verifier.h"
@@ -104,6 +105,9 @@ static cl::opt<bool> EmitROCM("emit-rocm", cl::init(false),
 
 static cl::opt<std::string> EmitNPU("emit-npu", cl::init(""),
                                   cl::desc("Emit NPU code, target NPU backend"));
+
+static cl::opt<bool> EmitDCU("emit-dcu", cl::init(false),
+                             cl::desc("Emit DCU code"));
 
 static cl::opt<bool> UseMyPass("use-my-pass", cl::init(false),
                                cl::desc("Use my pass"));
@@ -472,6 +476,31 @@ int emitBinary(char *Argv0, const char *filename,
   return Res;
 }
 
+static bool loadMLIR(mlir::OwningOpRef<mlir::ModuleOp> &module,
+                     std::vector<std::string> &files) {
+  if (!module.get() || !files.size())
+    return false;
+  
+  llvm::SourceMgr sourceMgr;
+  for (auto &file : files) {
+    llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> fileOrErr =
+        llvm::MemoryBuffer::getFileOrSTDIN(file);
+    if (std::error_code ec = fileOrErr.getError()) {
+      llvm::errs() << "Could not open input file: '" << ec.message() << "'\n";
+      return false; 
+    }
+    sourceMgr.AddNewSourceBuffer(std::move(*fileOrErr), llvm::SMLoc());
+  }
+
+  auto context = module->getContext();
+  module = mlir::parseSourceFile<mlir::ModuleOp>(sourceMgr, context);
+  if (!module) {
+    llvm::errs() << "Error can't load mlir file!\n";
+    return false;
+  }
+  return true;
+}
+
 #include "Lib/clang-mlir.cc"
 int main(int argc, char **argv) {
 
@@ -599,7 +628,11 @@ int main(int argc, char **argv) {
   llvm::DataLayout DL("");
   llvm::Triple gpuTriple;
   llvm::DataLayout gpuDL("");
-  if (!parseMLIR(argv[0], files, cfunction, includeDirs, defines, module,
+
+  if (Lang == "mlir") {
+    if (!loadMLIR(module, files))
+      return 1;
+  } else if (!parseMLIR(argv[0], files, cfunction, includeDirs, defines, module,
                  triple, DL, gpuTriple, gpuDL)) {
     return 1;
   }
@@ -722,7 +755,13 @@ int main(int argc, char **argv) {
       return 5;
     }
 
+    std::string module5;
     ICT_DEBUG("driver.cc: After return 5, module:\n");
+    if (EmitDCU) {
+      llvm::raw_string_ostream module5_stream(module5);
+      module->print(module5_stream);
+      module5_stream.flush();
+    }
     module->dump();
     ICT_DEBUG("driver.cc: After return 5, module: end\n");
 
@@ -894,6 +933,18 @@ int main(int argc, char **argv) {
     ICT_DEBUG("driver.cc: After return 7, module:\n");
     module->dump();
     ICT_DEBUG("driver.cc: After return 7, module: end\n");
+
+    if (EmitDCU) {
+      llvm::errs() << module5 << '\n';
+      std::ofstream out(Output);
+      if (out.fail()) {
+        outs() << "Not able to open file: " << Output << "\n";
+        return -1;
+      }
+      std::ifstream inputFile(files[0]);
+      out << inputFile.rdbuf();
+      return 0;
+    }
 
     mlir::PassManager pm(&context);
     enablePrinting(pm);

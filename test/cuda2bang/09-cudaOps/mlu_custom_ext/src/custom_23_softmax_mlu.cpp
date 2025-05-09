@@ -21,16 +21,15 @@ torch::Tensor softmax_mlu(torch::Tensor input) {
     auto dim = input_contiguous.size(1);
     auto output = at::empty_like(input_contiguous);
     
-    int64_t threads = 512; // Adjust as needed
+    // int64_t threads = 512; // Adjust as needed
     int64_t blocks = batch_size;
     
-    size_t shared_mem_size = 2 * threads * sizeof(float);
+    // size_t shared_mem_size = 2 * threads * sizeof(float);
     
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    auto elem_num = input_contiguous.numel();
-    softmax_kernel_batch_entry(reinterpret_cast<float*>(input_ptr), reinterpret_cast<float*>(output_ptr), batch_size, dim, elem_num);
+    LaunchMluKernel(softmax_kernel_batch, {blocks, 1, 1}, reinterpret_cast<float*>(input_ptr), reinterpret_cast<float*>(output_ptr), batch_size, dim);
     
     return output;
     

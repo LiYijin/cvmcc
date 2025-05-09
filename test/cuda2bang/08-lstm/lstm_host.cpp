@@ -1,6 +1,7 @@
 #include "cnrt.h"
 #include <chrono>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <vector>
 
@@ -66,37 +67,34 @@ int main() {
   network->Initialize(input);
   network->Solve();
   network->Fetch(output);
-  if (!std::equal(output.begin(), output.end(), expect_result.begin(), [](float a, float b) {
-        return std::abs(a - b) < 1e-2;
-      })) {
-    printf("Result mismatch!\n");
+
+  double diff = 0;
+  for (unsigned int i = 0; i < expect_result.size(); ++i) {
+    diff += std::abs(output[i] - expect_result[i]);
+  }
+  double avg_diff = diff / expect_result.size();
+  std::cout << "Average diff: " << avg_diff << std::endl;
+  if (!(avg_diff < 1e-3)) {
+    std::cout << "Result mismatch!" << std::endl;
     return 1;
   }
 
-  enum { kWarmUp = 10, kLoop = 100 };
-  // Warm-up, 100 times
-  for (int i = 0; i < kWarmUp; i++) {
+  int warmup = 10, repeat = 100;
+  for (int i = 0; i < warmup; ++i) {
     network->Solve();
   }
-  double min_ms = std::numeric_limits<double>::max();
-  double max_ms = std::numeric_limits<double>::min();
-  double total_ms = 0.00000f;
-  for (int i = 0; i < kLoop; i++) {
-    cnrtQueueSync(NULL);
-    auto start = std::chrono::steady_clock::now();
+  cnrtQueueSync(nullptr);
+  auto start = std::chrono::high_resolution_clock::now();
+  for (int i = 0; i < repeat; ++i) {
     network->Solve();
-    cnrtQueueSync(NULL);
-    auto end = std::chrono::steady_clock::now();
-    std::chrono::duration<double, std::milli> elapsed = end - start;
-    double iteration_ms = elapsed.count();
-    printf("Iteration time %f ms\n", iteration_ms);
-    min_ms = std::min(iteration_ms, min_ms);
-    max_ms = std::max(iteration_ms, max_ms);
-    total_ms = total_ms + iteration_ms;
   }
-  printf("Sumamry: [min, max, mean] = [%f, %f, %f] ms\n", min_ms, max_ms,
-         total_ms / kLoop);
+  cnrtQueueSync(nullptr);
+  auto end = std::chrono::high_resolution_clock::now();
+  std::chrono::duration<double, std::milli> latency = end - start;
+  std::cout << "Average time: " << latency.count() / repeat << " ms" << std::endl;
   network->Finalize();
+  delete network;
+  return 0;
 }
 
 Wave::Wave() {

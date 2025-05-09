@@ -9,8 +9,8 @@ __global__ void matrix_multiply_kernel(const float* A, const float* B, float* C,
 
     int bx = blockIdx.x;
     int by = blockIdx.y;
-    int tx = threadIdx.x;
-    int ty = threadIdx.y;
+    int tx = threadIdx.x % TILE_SIZE;
+    int ty = threadIdx.x / TILE_SIZE;
 
     int row = by * TILE_SIZE + ty;
     int col = bx * TILE_SIZE + tx;

@@ -8,7 +8,7 @@ __global__ void softmax_kernel_batch(const float* __restrict__ input, float* __r
     int batch = blockIdx.x;
     if (batch < batch_size) {
         // Shared memory for max and sum
-        extern __shared__ float sdata[];
+        __shared__ float sdata[512];
         float* smax = sdata;
         float* ssum = sdata + blockDim.x;
 

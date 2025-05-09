@@ -45,7 +45,6 @@ torch::Tensor tensor_matrix_multiply_mlu(torch::Tensor A, torch::Tensor B) {
     auto C_contiguous = torch_mlu::cnnl_contiguous(C);
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
-    auto elem_num = A_contiguous.numel();
     LaunchMluKernel(tensor_matrix_multiply_kernel, grid_dim,
         reinterpret_cast<float*>(A_ptr), reinterpret_cast<float*>(B_ptr), reinterpret_cast<float*>(C_ptr), b, i, j, l, k);
     

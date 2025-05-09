@@ -21,19 +21,20 @@ torch::Tensor matrix_multiply_mlu(torch::Tensor A, torch::Tensor B) {
     const int N = A_contiguous.size(0);
     auto C = at::zeros({N, N}, A_contiguous.options());
     
+    constexpr int TILE_SIZE = 32;
     // dim3 threadsPerBlock(TILE_SIZE, TILE_SIZE);
-    // dim3 numBlocks((N + TILE_SIZE - 1) / TILE_SIZE, (N + TILE_SIZE - 1) / TILE_SIZE);
+    cnrtDim3_t numBlocks{(N + TILE_SIZE - 1) / TILE_SIZE, (N + TILE_SIZE - 1) / TILE_SIZE, 1};
     
     auto C_contiguous = torch_mlu::cnnl_contiguous(C);
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
-    auto elem_num = A_contiguous.numel();
-    matrix_multiply_kernel_entry(
+    LaunchMluKernel(matrix_multiply_kernel,
+    numBlocks,
     reinterpret_cast<float*>(A_ptr),
     reinterpret_cast<float*>(B_ptr),
     reinterpret_cast<float*>(C_ptr),
     N
-    , elem_num);
+    );
     
     return C;
     

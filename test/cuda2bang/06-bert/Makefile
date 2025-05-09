@@ -21,9 +21,14 @@ MLU_FLAG = -I$(INC_DIR) --bang-mlu-arch=mtp_372 -std=c++17 -fPIC -O3
 CXX_FLAG = -I$(INC_DIR) -I$(NEUWARE_HOME)/include -std=c++17 -fPIC -O3
 LINK_FLAG = -L$(NEUWARE_HOME)/lib64 -lstdc++ -lm -lcnrt -lcnnl
 
-# TODO: fix vectorization for layernorm
+VECTORIZE_SIZE_activate=384
+VECTORIZE_SIZE_add_bias=768
+VECTORIZE_SIZE_add_bias_large=384
+VECTORIZE_SIZE_add_input=768
 VECTORIZE_SIZE_layernorm=768
-VECTORIZE_SIZE=32
+VECTORIZE_SIZE_reshape_384768_1238464=32
+VECTORIZE_SIZE_softmax=32
+VECTORIZE_SIZE_transpose=32
 
 BLOCK_SIZE_activate=384
 BLOCK_SIZE_add_bias=768
@@ -46,7 +51,7 @@ $(CXX_OBJ): $(OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp
 	$(CC) -c $< -o $@ $(CXX_FLAG)
 
 $(MLU_FILE): $(MLU_DIR)/%.mlu: $(CU_DIR)/%.cu
-	POLYGEIST_VECTORIZE_SIZE=$(if $(VECTORIZE_SIZE_$*),$(VECTORIZE_SIZE_$*),$(VECTORIZE_SIZE)) \
+	POLYGEIST_VECTORIZE_SIZE=$(VECTORIZE_SIZE_$*) \
 	POLYGEIST_GPU_KERNEL_BLOCK_SIZE=$(BLOCK_SIZE_$*) \
 		../gen_bang_code.sh $<
 

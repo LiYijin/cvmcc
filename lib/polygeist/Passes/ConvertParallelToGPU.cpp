@@ -2417,8 +2417,8 @@ struct WrapAndReplaceBarrierPass
     // get kernel function.
     // TODO: In fact, after deleting launch functions and inling, now there is
     // no device_stub function.
-    std::vector<func::FuncOp> kernelFuncs;
-    m->walk([&](func::FuncOp func) {
+    std::vector<FunctionOpInterface> kernelFuncs;
+    m->walk([&](FunctionOpInterface func) {
       auto V = func->getAttr("polygeist.device_only_func");
       if(!V)
         return;
@@ -2441,7 +2441,7 @@ struct WrapAndReplaceBarrierPass
     for(auto func : kernelFuncs) {
       // change func's symbol visibility to public.
       SymbolOpInterface funcSymbol =
-          dyn_cast<SymbolOpInterface>(symbolTable.lookup(func.getName()));
+          dyn_cast_or_null<SymbolOpInterface>(symbolTable.lookup(func.getName()));
       if (funcSymbol) {
         if(!funcSymbol.isPublic()) {
           funcSymbol.setPublic();

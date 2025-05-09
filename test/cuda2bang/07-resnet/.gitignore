@@ -1,6 +1,3 @@
-**/bin/
-**/obj/
-**/obj_dev/
-**/obj_host/
-tests/test_bang_gen/gen_results/*.mlu
-tests/test_bang_gen/gen_results/*.log
+kernels/*.mlu
+bin/
+obj/
