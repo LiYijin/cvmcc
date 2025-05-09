@@ -197,3 +197,9 @@ def conv_std_3d_asymm_inp_asymm_mlu(input:Tensor,weight:Tensor,bias:Tensor,):
 
 def tall_skinny_matmul_mlu(A:Tensor,B:Tensor,):
     return torch.ops.mlu_custom_ext.tall_skinny_matmul_mlu(A,B,)
+
+def matmul_lower_triu_mlu(A:Tensor,B:Tensor,):
+    return torch.ops.mlu_custom_ext.matmul_lower_triu_mlu(A,B,)
+
+def instance_norm_mlu(x:Tensor,gamma:Tensor,beta:Tensor):
+    return torch.ops.mlu_custom_ext.instance_norm_mlu(x,gamma,beta,)
