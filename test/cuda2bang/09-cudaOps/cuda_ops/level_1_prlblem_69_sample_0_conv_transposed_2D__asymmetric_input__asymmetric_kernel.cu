@@ -1,6 +1,6 @@
 #include <cuda_runtime.h>
 
-__global__ void conv_transpose2d_kernel(
+__global__ void conv_transposed_2d_asymm_inp_asymm_kernel(
     const float* input,
     const float* weight,
     float* output,

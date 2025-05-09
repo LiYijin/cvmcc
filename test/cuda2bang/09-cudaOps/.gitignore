@@ -1,5 +1,6 @@
 build/
 dist/
 mlu_custom_ext/src/mlu/*.mlu
+mlu_custom_ext/src/mlu/*.log
 __pycache__/
 *.egg-info/

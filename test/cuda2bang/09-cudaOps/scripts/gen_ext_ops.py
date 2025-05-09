@@ -36,27 +36,40 @@ configs = {
     'level_1_prlblem_28_sample_0_HardSigmoid': (1, 256),
     'level_1_prlblem_29_sample_0_Softplus': (1, 256),
     'level_1_prlblem_31_sample_0_ELU': (1, 1024),
+    'level_1_prlblem_33_sample_0_BatchNorm': (1, 256),
     'level_1_prlblem_39_sample_0_L2Norm_': (1, 256),
+    'level_1_prlblem_40_sample_0_LayerNorm': (1, 256),
     'level_1_prlblem_41_sample_0_Max_Pooling_1D': (1, 1024),
+    'level_1_prlblem_42_sample_0_Max_Pooling_2D': (1, 256),
+    'level_1_prlblem_45_sample_0_Average_Pooling_2D': (1, 1024),
     'level_1_prlblem_47_sample_0_Sum_reduction_over_a_dimension': (1, 256),
     'level_1_prlblem_50_sample_0_Product_reduction_over_a_dimension': (1, 256),
+    'level_1_prlblem_53_sample_0_Min_reduction_over_a_dimension': (1, 256),
     'level_1_prlblem_88_sample_0_MinGPTNewGelu': (256, 256),
     'level_1_prlblem_89_sample_0_cumsum': (1, 256),
     'level_1_prlblem_90_sample_0_cumprod': (1, 256),
     'level_1_prlblem_91_sample_0_cumsum_reverse': (1, 1),
+    'level_1_prlblem_93_sample_0_masked_cumsum': (1, 256),
     'level_1_prlblem_94_sample_0_MSELoss': (256, 256),
+    'level_1_prlblem_95_sample_0_CrossEntropyLoss': (1, 128),
     'level_1_prlblem_97_sample_0_CosineSimilarityLoss': (1, 256),
     'level_1_prlblem_99_sample_0_TripletMarginLoss': (1, 256),
+    'level_1_prlblem_95_sample_0_CrossEntropyLoss': (1, 256),
+    'level_1_prlblem_98_sample_0_KLDivLoss': (1, 256),
 }
 
 def generate_op(cu_file):
     basename = cu_file.stem
-    if not basename in configs:
-        return 2    # skip unconfigured ops
+    # if not basename in configs:
+    #     return 2    # skip unconfigured ops
 
     print(f"Generating {basename}...")
     bang_file = bang_ops_dir / f"{basename}.mlu"
-    vectorize_width, block_size = configs[basename]
+    if basename in configs:
+        vectorize_width, block_size = configs[basename]
+    else:
+        vectorize_width = 1
+        block_size = 256
     env = os.environ.copy()
     env['POLYGEIST_VECTORIZE_SIZE'] = str(vectorize_width)
     env['POLYGEIST_GPU_KERNEL_BLOCK_SIZE'] = str(block_size)
