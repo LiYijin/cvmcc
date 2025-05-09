@@ -24,13 +24,13 @@ torch::Tensor matmul_lower_triu_mlu(torch::Tensor A, torch::Tensor B) {
     auto C_contiguous = torch_mlu::cnnl_contiguous(C);
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
-    auto elem_num = A_contiguous.numel();
-    lower_triangular_matmul_kernel_entry(
-        reinterpret_cast<float*>(A_ptr),
-        reinterpret_cast<float*>(B_ptr),
-        reinterpret_cast<float*>(C_ptr),
-        N
-        , elem_num);
+    int64_t blocks = N;
+    LaunchMluKernel(lower_triangular_matmul_kernel, 
+    {blocks, 1, 1}, 
+    reinterpret_cast<float*>(A_ptr),
+    reinterpret_cast<float*>(B_ptr),
+    reinterpret_cast<float*>(C_ptr),
+    N);
 
     return C;
 }

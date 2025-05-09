@@ -50,12 +50,13 @@ torch::Tensor batched_matmul_mlu(torch::Tensor A, torch::Tensor B) {
     auto C_contiguous = torch_mlu::cnnl_contiguous(C);
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
-    auto elem_num = A_contiguous.numel();
-    batched_matrix_multiply_kernel_entry(
+    int64_t blocks = M;
+    LaunchMluKernel(batched_matrix_multiply_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(A_ptr),
     reinterpret_cast<float*>(B_ptr),
     reinterpret_cast<float*>(C_ptr),
-    batch_size, M, K, N, elem_num);
+    batch_size, M, K, N);
     
     return C;
     

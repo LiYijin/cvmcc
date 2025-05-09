@@ -37,12 +37,13 @@ torch::Tensor tensor_matmul_mlu(torch::Tensor A, torch::Tensor B) {
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
     auto elem_num = A_contiguous.numel();
-    tensor_matmul_kernel_entry(
+    int64_t blocks = N;
+    LaunchMluKernel(tensor_matmul_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(A_ptr),
     reinterpret_cast<float*>(B_ptr),
     reinterpret_cast<float*>(C_ptr),
-    N, M, K, L
-    , elem_num);
+    N, M, K, L);
     
     return C;
     

@@ -27,14 +27,14 @@ torch::Tensor argmin_mlu(torch::Tensor input) {
     // const int threads = 256;
     // const int blocks = (batch_size * dim2 + threads - 1) / threads;
 
-    auto elem_num = input_contiguous.numel();
-    argmin_dim1_kernel_entry(
-        reinterpret_cast<float*>(input_ptr),
-        reinterpret_cast<int64_t*>(output_ptr),
-        batch_size,
-        dim1,
-        dim2
-        , elem_num);
+    int64_t blocks = input_contiguous.numel() / 256;
+    LaunchMluKernel(argmin_dim1_kernel, 
+    {blocks, 1, 1}, 
+    reinterpret_cast<float*>(input_ptr),
+    reinterpret_cast<int64_t*>(output_ptr),
+    batch_size,
+    dim1,
+    dim2);
     
     return output;
     

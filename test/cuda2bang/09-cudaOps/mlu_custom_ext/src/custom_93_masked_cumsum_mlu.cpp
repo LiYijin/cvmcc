@@ -29,14 +29,13 @@ torch::Tensor masked_cumsum_mlu(torch::Tensor x, torch::Tensor mask) {
     auto out_contiguous = torch_mlu::cnnl_contiguous(out);
     auto out_impl = getMluTensorImpl(out_contiguous);
     auto out_ptr = out_impl->mlu_data_ptr();
-    auto elem_num = x_contiguous.numel();
-    masked_cumsum_kernel_entry(
+    LaunchMluKernel(masked_cumsum_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(x_ptr),
     reinterpret_cast<int8_t*>(mask_ptr),
     reinterpret_cast<float*>(out_ptr),
     batch_size,
-    seq_len
-    , elem_num);
+    seq_len);
     
     return out;
     

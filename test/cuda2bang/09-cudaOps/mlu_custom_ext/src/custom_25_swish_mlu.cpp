@@ -18,18 +18,16 @@ torch::Tensor swish_mlu(torch::Tensor input) {
     auto size = input_contiguous.numel();
     auto output = at::empty_like(input_contiguous);
     
-    const int threads = 256;
-    const int blocks = (size + threads - 1) / threads;
-    
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    auto elem_num = input_contiguous.numel();
-    swish_kernel_entry(
+
+    int64_t blocks = input_contiguous.numel() / 256;
+    LaunchMluKernel(swish_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(output_ptr),
-    size
-    , elem_num);
+    size);
     
     return output;
     

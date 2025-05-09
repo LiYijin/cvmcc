@@ -18,12 +18,6 @@ torch::Tensor smooth_l1_loss_mlu(torch::Tensor predictions, torch::Tensor target
     auto targets_impl = getMluTensorImpl(targets_contiguous);
     auto targets_ptr = targets_impl->mlu_data_ptr();
     
-    AT_ASSERTM(predictions_contiguous.dim() == 1 || predictions_contiguous.dim() == 2, "predictions_contiguous must be 1D or 2D");
-    AT_ASSERTM(targets_contiguous.dim() == 1 || targets_contiguous.dim() == 2, "targets_contiguous must be 1D or 2D");
-    AT_ASSERTM(predictions_contiguous.sizes() == targets_contiguous.sizes(), "predictions_contiguous and targets_contiguous must have the same size");
-    AT_ASSERTM(predictions_contiguous.scalar_type() == at::ScalarType::Float, "predictions_contiguous must be float");
-    AT_ASSERTM(targets_contiguous.scalar_type() == at::ScalarType::Float, "targets_contiguous must be float");
-    
     auto size = predictions_contiguous.numel();
     auto output = at::zeros_like(predictions_contiguous);
     
@@ -34,7 +28,9 @@ torch::Tensor smooth_l1_loss_mlu(torch::Tensor predictions, torch::Tensor target
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
     auto elem_num = predictions_contiguous.numel();
-    smooth_l1_loss_kernel_launcher_entry(reinterpret_cast<float*>(predictions_ptr), reinterpret_cast<float*>(targets_ptr), reinterpret_cast<float*>(output_ptr), size, elem_num);
+    LaunchMluKernel(smooth_l1_loss_kernel_launcher, 
+    {num_blocks, 1, 1}, 
+    reinterpret_cast<float*>(predictions_ptr), reinterpret_cast<float*>(targets_ptr), reinterpret_cast<float*>(output_ptr), size);
     
     return at::mean(output, elem_num);
     

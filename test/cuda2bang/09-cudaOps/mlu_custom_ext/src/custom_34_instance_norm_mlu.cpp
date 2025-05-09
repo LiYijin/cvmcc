@@ -45,25 +45,25 @@ torch::Tensor instance_norm_mlu(
     auto var_contiguous = torch_mlu::cnnl_contiguous(var);
     auto var_impl = getMluTensorImpl(var_contiguous);
     auto var_ptr = var_impl->mlu_data_ptr();
-    auto elem_num = x_contiguous.numel();
-    compute_mean_var_kernel_entry(
-        reinterpret_cast<float*>(x_ptr), 
-        reinterpret_cast<float*>(mean_ptr), 
-        reinterpret_cast<float*>(var_ptr), N, C, H, W, elem_num
-    );
+    int64_t blocks = x_contiguous.numel();
+    LaunchMluKernel(compute_mean_var_kernel, 
+    {blocks, 1, 1}, 
+    reinterpret_cast<float*>(x_ptr), 
+    reinterpret_cast<float*>(mean_ptr), 
+    reinterpret_cast<float*>(var_ptr), N, C, H, W);
 
     int total_elements = N * C * H * W;
 
-    instance_norm_kernel_entry(
-        reinterpret_cast<float*>(x_ptr),
-        reinterpret_cast<float*>(mean_ptr),
-        reinterpret_cast<float*>(var_ptr),
-        reinterpret_cast<float*>(gamma_ptr),
-        reinterpret_cast<float*>(beta_ptr),
-        reinterpret_cast<float*>(y_ptr),
-        (float)epsilon,
-        N, C, H, W, elem_num
-    );
+    LaunchMluKernel(instance_norm_kernel, 
+    {blocks, 1, 1}, 
+    reinterpret_cast<float*>(x_ptr),
+    reinterpret_cast<float*>(mean_ptr),
+    reinterpret_cast<float*>(var_ptr),
+    reinterpret_cast<float*>(gamma_ptr),
+    reinterpret_cast<float*>(beta_ptr),
+    reinterpret_cast<float*>(y_ptr),
+    (float)epsilon,
+    N, C, H, W);
 
     return y;
 }

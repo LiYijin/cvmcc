@@ -33,12 +33,12 @@ torch::Tensor min_reduction_mlu(torch::Tensor input) {
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    auto elem_num = input_contiguous.numel();
-    min_reduction_kernel_entry(
+
+    LaunchMluKernel(min_reduction_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(output_ptr),
-    batch_size, dim1, dim2, reduce_dim
-    , elem_num);
+    batch_size, dim1, dim2, reduce_dim);
     
     return output;
     

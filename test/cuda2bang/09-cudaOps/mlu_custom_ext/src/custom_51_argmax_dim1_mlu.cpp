@@ -28,14 +28,14 @@ torch::Tensor argmax_dim1_mlu(torch::Tensor input) {
     //dim3 block(256);
     //dim3 grid(batch_size, (dim2 + block.x - 1) / block.x);
     
-    auto elem_num = input_contiguous.numel();
-    argmax_dim1_kernel_entry(
+    int64_t blocks = input_contiguous.numel() / 256;
+    LaunchMluKernel(argmax_dim1_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<int64_t*>(output_ptr),
     batch_size,
     dim1,
-    dim2
-    , elem_num);
+    dim2);
     
     return output;
     

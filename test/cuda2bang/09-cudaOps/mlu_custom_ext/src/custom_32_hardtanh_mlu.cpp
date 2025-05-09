@@ -26,14 +26,14 @@ torch::Tensor hardtanh_mlu(torch::Tensor input) {
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    auto elem_num = input_contiguous.numel();
-    hardtanh_kernel_entry(
+    int64_t blocks = input_contiguous.numel() / 256;
+    LaunchMluKernel(hardtanh_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(output_ptr),
     size,
     min_val,
-    max_val
-    , elem_num);
+    max_val);
     
     return output;
     

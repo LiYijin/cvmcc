@@ -48,8 +48,9 @@ torch::Tensor batch_norm_mlu(
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    auto elem_num = input_contiguous.numel();
-    batch_norm_kernel_entry(
+
+    LaunchMluKernel(batch_norm_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(gamma_ptr),
     reinterpret_cast<float*>(beta_ptr),
@@ -60,8 +61,7 @@ torch::Tensor batch_norm_mlu(
     channels,
     height,
     width,
-    epsilon
-    , elem_num);
+    epsilon);
     
     return {output};
     

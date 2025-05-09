@@ -31,11 +31,13 @@ torch::Tensor diag_matmul_mlu(torch::Tensor diag, torch::Tensor mat) {
     auto out_impl = getMluTensorImpl(out_contiguous);
     auto out_ptr = out_impl->mlu_data_ptr();
     auto elem_num = diag_contiguous.numel();
-    diag_matmul_kernel_entry(
+    int64_t blocks = N;
+    LaunchMluKernel(diag_matmul_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(diag_ptr),
     reinterpret_cast<float*>(mat_ptr),
     reinterpret_cast<float*>(out_ptr),
-    N, M, elem_num);
+    N, M);
     
     return out;
     

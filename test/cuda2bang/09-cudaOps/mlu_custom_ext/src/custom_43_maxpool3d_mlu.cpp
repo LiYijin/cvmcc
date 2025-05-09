@@ -39,8 +39,9 @@ torch::Tensor maxpool3d_mlu(torch::Tensor input) {
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    auto elem_num = input_contiguous.numel();
-    maxpool3d_kernel_entry(
+
+    LaunchMluKernel(maxpool3d_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(output_ptr),
     batch_size,
@@ -54,8 +55,7 @@ torch::Tensor maxpool3d_mlu(torch::Tensor input) {
     dilation,
     out_dim1,
     out_dim2,
-    out_dim3
-    , elem_num);
+    out_dim3);
     
     return output;
     

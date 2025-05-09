@@ -24,12 +24,14 @@ torch::Tensor kl_div_mlu(torch::Tensor log_predictions, torch::Tensor targets) {
     
     const int block_size = 256;
     const int num_blocks = (batch_size * num_classes + block_size - 1) / block_size;
+    auto elem_num = log_predictions_contiguous.numel();
     
     auto out_contiguous = torch_mlu::cnnl_contiguous(out);
     auto out_impl = getMluTensorImpl(out_contiguous);
     auto out_ptr = out_impl->mlu_data_ptr();
-    auto elem_num = log_predictions_contiguous.numel();
-    kl_div_kernel_entry(reinterpret_cast<float*>(log_predictions_ptr), reinterpret_cast<float*>(targets_ptr), reinterpret_cast<float*>(out_ptr), batch_size, num_classes, elem_num);
+    LaunchMluKernel(kl_div_kernel, 
+    {num_blocks, 1, 1}, 
+    reinterpret_cast<float*>(log_predictions_ptr), reinterpret_cast<float*>(targets_ptr), reinterpret_cast<float*>(out_ptr), batch_size, num_classes);
     
     return out.sum(1).mean(elem_num);
     

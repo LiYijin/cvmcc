@@ -34,12 +34,13 @@ torch::Tensor cross_entropy_mlu(torch::Tensor predictions, torch::Tensor targets
     auto losses_impl = getMluTensorImpl(losses_contiguous);
     auto losses_ptr = losses_impl->mlu_data_ptr();
     auto elem_num = predictions_contiguous.numel();
-    cross_entropy_kernel_entry(
+    LaunchMluKernel(cross_entropy_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(predictions_ptr),
     targets_contiguous.data_ptr<int64_t>(),
     reinterpret_cast<float*>(losses_ptr),
     batch_size,
-    num_classes, elem_num);
+    num_classes);
     
     // Wait for the kernel to finish
     //cudaDeviceSynchronize(elem_num);

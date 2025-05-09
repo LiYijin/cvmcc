@@ -18,18 +18,17 @@ torch::Tensor sigmoid_mlu_forward(torch::Tensor input) {
     auto output = at::empty_like(input_contiguous);
     
     int size = input_contiguous.numel();
-    const int threads = 256;
-    const int blocks = (size + threads - 1) / threads;
     
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    auto elem_num = input_contiguous.numel();
-    sigmoid_kernel_entry(
+    
+    int64_t blocks = size;
+    LaunchMluKernel(sigmoid_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(output_ptr),
-    size
-    , elem_num);
+    size);
     
     return output;
     

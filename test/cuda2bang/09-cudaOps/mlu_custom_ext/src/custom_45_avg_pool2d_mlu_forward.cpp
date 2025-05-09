@@ -36,13 +36,14 @@ torch::Tensor avg_pool2d_mlu_forward(torch::Tensor input) {
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    auto elem_num = input_contiguous.numel();
-    avg_pool2d_kernel_entry(
+
+    LaunchMluKernel(avg_pool2d_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(output_ptr),
     N, C, H_in, W_in,
     H_out, W_out,
-    kernel_size, stride, padding, elem_num);
+    kernel_size, stride, padding);
     
     return output;
     

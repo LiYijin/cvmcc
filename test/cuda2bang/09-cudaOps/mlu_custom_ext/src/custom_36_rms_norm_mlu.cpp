@@ -23,24 +23,24 @@ torch::Tensor rms_norm_mlu(torch::Tensor x) {
     
     auto out = at::empty_like(x_contiguous);
     
-    const int threads_per_block = num_features;
-    const int blocks = batch_size * dim1 * dim2;
+    // const int threads_per_block = num_features;
+    // const int blocks = batch_size * dim1 * dim2;
     
-    const int shared_mem_size = threads_per_block * sizeof(float);
+    // const int shared_mem_size = threads_per_block * sizeof(float);
     
     auto out_contiguous = torch_mlu::cnnl_contiguous(out);
     auto out_impl = getMluTensorImpl(out_contiguous);
     auto out_ptr = out_impl->mlu_data_ptr();
-    auto elem_num = x_contiguous.numel();
-    rms_norm_kernel_entry(
+    int64_t blocks = x_contiguous.numel() / 256;
+    LaunchMluKernel(rms_norm_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(x_ptr),
     reinterpret_cast<float*>(out_ptr),
     batch_size,
     num_features,
     dim1,
     dim2,
-    eps
-    , elem_num);
+    eps);
     
     return out;
     

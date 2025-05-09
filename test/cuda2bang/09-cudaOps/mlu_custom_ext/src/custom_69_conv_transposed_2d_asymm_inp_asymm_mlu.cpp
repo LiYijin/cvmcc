@@ -52,8 +52,9 @@ torch::Tensor conv_transposed_2d_asymm_inp_asymm_mlu(
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    auto elem_num = input_contiguous.numel();
-    conv_transposed_2d_asymm_inp_asymm_kernel_entry(
+    int64_t blocks = input_contiguous.numel() / 256;
+    LaunchMluKernel(conv_transposed_2d_asymm_inp_asymm_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(weight_ptr),
     reinterpret_cast<float*>(output_ptr),
@@ -74,8 +75,7 @@ torch::Tensor conv_transposed_2d_asymm_inp_asymm_mlu(
     out_padding_w,
     dilation_h,
     dilation_w,
-    groups
-    , elem_num);
+    groups);
     
     return output;
     

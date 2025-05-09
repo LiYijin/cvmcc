@@ -47,14 +47,14 @@ torch::Tensor mean_reduction_mlu(torch::Tensor input) {
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    auto elem_num = input_contiguous.numel();
-    mean_reduction_kernel_entry(
+
+    LaunchMluKernel(mean_reduction_kernel, 
+    {blocks, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(output_ptr),
     reduce_dim_size,
     outer_size,
-    inner_size
-    , elem_num);
+    inner_size);
     
     return output;
     

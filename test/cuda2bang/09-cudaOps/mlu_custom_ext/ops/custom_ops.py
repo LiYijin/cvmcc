@@ -3,8 +3,8 @@ import torch
 from torch import Tensor
 
 
-def batch_norm_mlu(input:Tensor,gamma:Tensor,beta:Tensor,running_mean:Tensor,running_var:Tensor,epsilon:float,):
-    return torch.ops.mlu_custom_ext.batch_norm_mlu(input,gamma,beta,running_mean,running_var,epsilon,)
+def batch_norm_mlu(input:Tensor,gamma:Tensor,beta:Tensor,running_mean:Tensor,running_var:Tensor):
+    return torch.ops.mlu_custom_ext.batch_norm_mlu(input,gamma,beta,running_mean,running_var,)
 
 def diag_matmul_mlu(diag:Tensor,mat:Tensor,):
     return torch.ops.mlu_custom_ext.diag_matmul_mlu(diag,mat,)

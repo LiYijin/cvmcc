@@ -44,14 +44,20 @@ torch::Tensor layer_norm_mlu(torch::Tensor input, torch::Tensor weight, torch::T
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
 
-    auto elem_num = input_contiguous.numel();
-    compute_mean_kernel_entry(reinterpret_cast<float*>(input_ptr), reinterpret_cast<float*>(mean_ptr), batch_size, features, dim1, dim2, elem_num);
-    compute_inv_var_kernel_entry(reinterpret_cast<float*>(input_ptr), reinterpret_cast<float*>(mean_ptr), reinterpret_cast<float*>(inv_var_ptr), batch_size, features, dim1, dim2, elem_num);
+    int64_t blocks = input_contiguous.numel() / 256;
+    LaunchMluKernel(compute_mean_kernel, 
+    {blocks, 1, 1}, 
+    reinterpret_cast<float*>(input_ptr), reinterpret_cast<float*>(mean_ptr), batch_size, features, dim1, dim2);
+    LaunchMluKernel(compute_inv_var_kernel, 
+    {blocks, 1, 1}, 
+    reinterpret_cast<float*>(input_ptr), reinterpret_cast<float*>(mean_ptr), reinterpret_cast<float*>(inv_var_ptr), batch_size, features, dim1, dim2);
     
     const int output_block_size = 256;
     const int output_num_blocks = (batch_size * features * dim1 * dim2 + output_block_size - 1) / output_block_size;
     
-    layer_norm_kernel_entry(reinterpret_cast<float*>(input_ptr), reinterpret_cast<float*>(weight_ptr), reinterpret_cast<float*>(bias_ptr), reinterpret_cast<float*>(output_ptr), reinterpret_cast<float*>(mean_ptr), reinterpret_cast<float*>(inv_var_ptr), batch_size, features, dim1, dim2, elem_num);
+    LaunchMluKernel(layer_norm_kernel, 
+    {blocks, 1, 1}, 
+    reinterpret_cast<float*>(input_ptr), reinterpret_cast<float*>(weight_ptr), reinterpret_cast<float*>(bias_ptr), reinterpret_cast<float*>(output_ptr), reinterpret_cast<float*>(mean_ptr), reinterpret_cast<float*>(inv_var_ptr), batch_size, features, dim1, dim2);
     
     return output;
     

@@ -49,30 +49,30 @@ torch::Tensor conv_std_3d_sq_inp_sq_mlu(
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    auto elem_num = input_contiguous.numel();
-    conv_std_3d_sq_inp_sq_kernel_entry(
-        reinterpret_cast<float*>(input_ptr),
-        reinterpret_cast<float*>(weight_ptr),
-        reinterpret_cast<float*>(output_ptr),
-        batch_size,
-        in_channels,
-        out_channels,
-        input_depth,
-        input_height,
-        input_width,
-        kernel_depth,
-        kernel_height,
-        kernel_width,
-        stride_d,
-        stride_h,
-        stride_w,
-        padding_d,
-        padding_h,
-        padding_w,
-        out_depth,
-        out_height,
-        out_width, elem_num
-    );
+    int64_t blocks = input_contiguous.numel();
+    LaunchMluKernel(conv_std_3d_sq_inp_sq_kernel, 
+    {blocks, 1, 1}, 
+    reinterpret_cast<float*>(input_ptr),
+    reinterpret_cast<float*>(weight_ptr),
+    reinterpret_cast<float*>(output_ptr),
+    batch_size,
+    in_channels,
+    out_channels,
+    input_depth,
+    input_height,
+    input_width,
+    kernel_depth,
+    kernel_height,
+    kernel_width,
+    stride_d,
+    stride_h,
+    stride_w,
+    padding_d,
+    padding_h,
+    padding_w,
+    out_depth,
+    out_height,
+    out_width);
 
     return output;
 }
