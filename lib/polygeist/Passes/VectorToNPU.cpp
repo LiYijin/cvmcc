@@ -24,9 +24,13 @@
 #include "mlir/Dialect/EmitC/IR/EmitC.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Transforms/DialectConversion.h"
+
+#include "llvm/Support/Debug.h"
 #include "NPU/MyDebug.h"
 
 #include <queue>
+
+#define DEBUG_TYPE "vector-to-npu"
 
 using namespace mlir;
 
@@ -42,7 +46,7 @@ struct VectorTransferWriteToNPULowering
                                 OpAdaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("VectorTransferWriteToNPULowering: process op: \n");
-    writeOp.dump();
+    ICT_DEBUG(*writeOp.getOperation());
     if(!llvm::isa<MemRefType>(writeOp.getSource().getType())) {
       ICT_ERROR("VectorTransferWriteToNPULowering: source type is not a memref type");
       exit(-1);
@@ -52,9 +56,9 @@ struct VectorTransferWriteToNPULowering
     auto sourcePtrType = llvm::dyn_cast<LLVM::LLVMPointerType>(adaptor.getSource().getType());
     CHECK_NULLPTR(sourcePtrType);
     unsigned srcPtrAddrspace = sourcePtrType.getAddressSpace();
-    llvm::errs() << "VectorTransferWriteToNPULowering: "
+    LLVM_DEBUG(llvm::errs() << "VectorTransferWriteToNPULowering: "
                     "sourcePtrType->getAddressSpace(): "
-                 << srcPtrAddrspace << "\n";
+                    << srcPtrAddrspace << "\n");
 
     // Create gep instruction.
     LLVM::GEPOp gepOp = rewriter.create<mlir::LLVM::GEPOp>(
@@ -73,8 +77,8 @@ struct VectorTransferWriteToNPULowering
     }
     auto numElements = vecValue.getType().getShape()[0];
 
-    if (srcPtrAddrspace == 1 || srcPtrAddrspace == 0) {
-      // If the source pointer's addrspace is 1, we should use npu.mov_ub_to_out
+    if (srcPtrAddrspace == 0) {
+      // If the source pointer's addrspace is 0, we should use npu.mov_ub_to_out
       // to move the data from UB to global memory.
       rewriter.replaceOpWithNewOp<mlir::npu::MovUBToOutOp>(
           writeOp, gepOp, vecValue, numElements);
@@ -142,7 +146,7 @@ struct VectorTransferReadToNPULowering
                                 OpAdaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("VectorTransferReadToNPULowering: process op: \n");
-    readOp.dump();
+    ICT_DEBUG(*readOp.getOperation());
     if(!llvm::isa<MemRefType>(readOp.getSource().getType()))
       return failure();
     
@@ -151,9 +155,9 @@ struct VectorTransferReadToNPULowering
         llvm::dyn_cast<LLVM::LLVMPointerType>(adaptor.getSource().getType());
     CHECK_NULLPTR(sourcePtrType);
     unsigned srcPtrAddrspace = sourcePtrType.getAddressSpace();
-    llvm::errs() << "VectorTransferReadToNPULowering: "
+    LLVM_DEBUG(llvm::errs() << "VectorTransferReadToNPULowering: "
                     "sourcePtrType->getAddressSpace(): "
-                 << srcPtrAddrspace << "\n";
+                    << srcPtrAddrspace << "\n");
 
     
     // translate the readOp to npu.mov_out_to_ub
@@ -186,7 +190,7 @@ struct VectorTransferReadToNPULowering
     scf::ForOp outMostForOp = getOutMostScfForOpOfOp(readOp);
     
     if (!outMostForOp) {
-      if (srcPtrAddrspace == 1 || srcPtrAddrspace == 0) {
+      if (srcPtrAddrspace == 0) {
         rewriter.replaceOpWithNewOp<mlir::npu::MovOutToUBOp>(
           readOp, vecValue.getType(), gepOp, numElements);
         return success();
@@ -214,7 +218,7 @@ struct VectorTransferReadToNPULowering
     // Create npu.mov_out_to_ub
     npu::MovOutToUBOp movOutToUBOp;
     npu::MovUBToUBReadOp movUBToUBReadOp;
-    if(srcPtrAddrspace == 1 || srcPtrAddrspace == 0) {
+    if(srcPtrAddrspace == 0) {
       movOutToUBOp = builder.create<mlir::npu::MovOutToUBOp>(
           readOp.getLoc(), vecValue.getType(), gepOp, numElements);
     } else if(srcPtrAddrspace == 6) {
@@ -232,7 +236,7 @@ struct VectorTransferReadToNPULowering
       // add `load` float from ub and `npu.movevf32`
       // 1. load float from ub
       npu::LoadF32Op loadF32Op;
-      if(srcPtrAddrspace == 1 || srcPtrAddrspace == 0) {
+      if(srcPtrAddrspace == 0) {
         loadF32Op = builder.create<mlir::npu::LoadF32Op>(
             readOp.getLoc(), vecValue.getType().getElementType(),
             movOutToUBOp.getRes());
@@ -251,7 +255,7 @@ struct VectorTransferReadToNPULowering
           rewriter.getI32IntegerAttr(numElements));
       rewriter.replaceOp(readOp, moveVF32Op);
     } else {
-      if(srcPtrAddrspace == 1 || srcPtrAddrspace == 0) {
+      if(srcPtrAddrspace == 0) {
         rewriter.replaceOp(readOp, movOutToUBOp);
       } else if(srcPtrAddrspace == 6) {
         rewriter.replaceOp(readOp, movUBToUBReadOp);
@@ -278,7 +282,7 @@ struct MemRefAtomicRMWToNPULowering
   matchAndRewrite(memref::AtomicRMWOp atomicRMWOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("MemRefAtomicRMWToNPULowering: process op: \n");
-    atomicRMWOp.dump();
+    ICT_DEBUG(*atomicRMWOp.getOperation());
     // Check if the atomicRMWOp is an addf operation.
     if (atomicRMWOp.getKind() != arith::AtomicRMWKind::addf) {
       ICT_ERROR(
@@ -292,10 +296,12 @@ struct MemRefAtomicRMWToNPULowering
       exit(-1);
     }
 
+    auto memrefType = atomicRMWOp.getMemRefType();
+    auto llvmPtrType = getTypeConverter()->convertType(memrefType);
+    
     // Create gep instruction.
     LLVM::GEPOp gepOp = rewriter.create<mlir::LLVM::GEPOp>(
-        atomicRMWOp.getLoc(),
-        mlir::LLVM::LLVMPointerType::get(atomicRMWOp.getContext(), 1),
+        atomicRMWOp.getLoc(), llvmPtrType,
         atomicRMWOp.getMemref().getType().getElementType(), adaptor.getMemref(),
         adaptor.getIndices());
 
@@ -313,9 +319,8 @@ struct MemRefAtomicRMWToNPULowering
       ICT_ERROR("MemRefAtomicRMWToNPULowering: vector shape is not 1\n");
       exit(-1);
     }
+    
     auto numElements = vecType.getShape()[0];
-
-    auto memrefType = atomicRMWOp.getMemRefType();
     if (memrefType.hasStaticShape() && memrefType.getNumElements() == 1) {
       // Atomic reduce into a scalar.
       
@@ -355,9 +360,6 @@ struct MemRefAtomicRMWToNPULowering
     // mov.ub.to.out -> set_atomic -> mov.out.to.ub. However, there's currently
     // no need to implement this, so we'll simply use createOp and erase the old
     // atomicRMWOp.
-
-    // rewriter.replaceOpWithNewOp<mlir::npu::AtomicAddF32Op>(
-    //     atomicRMWOp, gepOp, vectorValue, numElements);
     return success();
   }
 };
@@ -371,7 +373,7 @@ struct MemRefAllocaToNPULowering : public OpConversionPattern<memref::AllocaOp> 
   matchAndRewrite(memref::AllocaOp allocaOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("MemRefAllocaToNPULowering: process op: \n");
-    allocaOp.dump();
+    ICT_DEBUG(*allocaOp.getOperation());
     // check addrspace, if is not 5, ICT_ERROR.
     MemRefType memrefType = allocaOp.getType();
     CHECK_NULLPTR(memrefType);
@@ -406,18 +408,19 @@ struct MemRefAllocaToNPULowering : public OpConversionPattern<memref::AllocaOp> 
 
     CHECK_NULLPTR(newAllocaOp);
 
-    llvm::errs() << "MemRefAllocaToNPULowering: newAllocaOp: \n";
-    newAllocaOp.dump();
+    ICT_DEBUG("MemRefAllocaToNPULowering: newAllocaOp: \n");
+    ICT_DEBUG(*newAllocaOp.getOperation());
 
-    llvm::errs() << "MemRefAllocaToNPULowering: old allocaOp: \n";
-    allocaOp.dump();
+    ICT_DEBUG("MemRefAllocaToNPULowering: old allocaOp: \n");
+    ICT_DEBUG(*allocaOp.getOperation());
 
     // print the allocaOp's module.
     auto module = allocaOp->getParentOfType<ModuleOp>();
     CHECK_NULLPTR(module);
-    llvm::errs() << "MemRefAllocaToNPULowering: module: \n";
-    module.dump();
-    llvm::errs() << "MemRefAllocaToNPULowering: module: end\n";
+
+    ICT_DEBUG("MemRefAllocaToNPULowering: module: \n");
+    ICT_DEBUG(*module.getOperation());
+    ICT_DEBUG("MemRefAllocaToNPULowering: module: end\n");
 
     return success();
   }
@@ -435,7 +438,8 @@ struct vectorBroadcastToNPULowering
   matchAndRewrite(vector::BroadcastOp broadcastOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("vectorBroadcastToNPULowering: process op: \n");
-    broadcastOp.dump();
+    ICT_DEBUG(*broadcastOp.getOperation());
+
     auto sourceValue = broadcastOp.getSource();
     auto resVectorValue = broadcastOp.getVector();
     auto resVectorType = resVectorValue.getType();
@@ -474,7 +478,8 @@ struct ArithBinaryOpToNPULowering : public OpConversionPattern<SourceOp> {
   matchAndRewrite(SourceOp binaryOp, typename SourceOp::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("ArithBinaryOpToNPULowering: process op: \n");
-    binaryOp.dump();
+    ICT_DEBUG(*binaryOp.getOperation());
+
     auto lhsValue = binaryOp.getLhs();
     auto rhsValue = binaryOp.getRhs();
     auto lhsType = lhsValue.getType();
@@ -521,14 +526,13 @@ using ArithDivFToNPULowering = ArithBinaryOpToNPULowering<arith::DivFOp, npu::VD
 
 struct ArithMaxNumFToNPULowering : public OpConversionPattern<arith::MaxNumFOp> {
   using OpConversionPattern<arith::MaxNumFOp>::OpConversionPattern;
-  // ArithBinaryOpToNPULowering(const LLVMTypeConverter &typeConverter, MLIRContext *ctx)
-  //   : OpConversionPattern<SourceOp>(typeConverter, ctx) {}
 
   LogicalResult
   matchAndRewrite(arith::MaxNumFOp maxNumFOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("ArithMaxNumFToNPULowering: process op: \n");
-    maxNumFOp.dump();
+    ICT_DEBUG(*maxNumFOp.getOperation());
+
     auto lhsValue = adaptor.getLhs();
     auto rhsValue = adaptor.getRhs();
     auto lhsType = lhsValue.getType();
@@ -586,7 +590,8 @@ struct ArithMinNumFToNPULowering : public OpConversionPattern<arith::MinNumFOp> 
   matchAndRewrite(arith::MinNumFOp minNumFOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("ArithMinNumFToNPULowering: process op: \n");
-    minNumFOp.dump();
+    ICT_DEBUG(*minNumFOp.getOperation());
+
     auto lhsValue = adaptor.getLhs();
     auto rhsValue = adaptor.getRhs();
     auto lhsType = lhsValue.getType();
@@ -662,7 +667,8 @@ struct MathUnaryOpToNPULowering : public OpConversionPattern<SourceOp> {
   matchAndRewrite(SourceOp unaryOp, typename SourceOp::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("MathUnaryOpToNPULowering: process op: \n");
-    unaryOp.dump();
+    ICT_DEBUG(*unaryOp.getOperation());
+
     // QUESTION: Here should use adaptor.getOperand() or unaryOp.getOperand()?
     auto operandValue = unaryOp.getOperand();
     auto operandType = operandValue.getType();
@@ -702,7 +708,7 @@ struct GPUBlockIdToNPULowering : public OpConversionPattern<gpu::BlockIdOp> {
   matchAndRewrite(gpu::BlockIdOp blockIdOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("GPUBlockIdToNPULowering: process op: \n");
-    blockIdOp.dump();
+    ICT_DEBUG(*blockIdOp.getOperation());
     auto dimension = blockIdOp.getDimension();
     rewriter.replaceOpWithNewOp<npu::BlockIdOp>(blockIdOp,
         rewriter.getI64Type(), gpu::stringifyDimension(dimension).upper());
@@ -720,7 +726,7 @@ struct CastLikeOpToEmitCLowering : public OpConversionPattern<CastLikeOp> {
   matchAndRewrite(CastLikeOp castOp, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("CastLikeOpToEmitCLowering: process op: \n");
-    castOp.dump();
+    ICT_DEBUG(*castOp.getOperation());
 
     assert(castOp->getNumResults() == 1);
     
@@ -997,7 +1003,7 @@ struct ArithOpToEmitCCallLowering : public OpConversionPattern<OpTy> {
 
 // NOTE:: This function only processes vector transfer ops(i.e. read data from
 // global memory or write data to global memory). Because the typeConverter will
-// convert MemRef type to llvm.ptr with addrspace 1.
+// convert MemRef type to llvm.ptr with addrspace 0.
 void mlir::populateVectorToNPUPatterns(RewritePatternSet &patterns,
                                        MLIRContext &ctx, const LLVMTypeConverter &typeConverter) {
   patterns.add<MemRefAllocaToNPULowering,

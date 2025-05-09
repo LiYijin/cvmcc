@@ -119,8 +119,6 @@ static cl::opt<bool> WrapAndDeleteBarrier("wrap-and-delete-barrier",
 static cl::opt<std::string> NPUIRDumpFile("npu-ir-dump-file", cl::init(""),
                                           cl::desc("NPU IR dump file"));
 
-static cl::opt<std::string> CCEDumpFile("cce-dump-file", cl::init(""),
-                                        cl::desc("CCE dump file"));
 static cl::opt<std::string> BANGDumpFile("bang-dump-file", cl::init(""),
                                         cl::desc("BANG dump file"));
 static cl::opt<bool>
@@ -747,11 +745,11 @@ int main(int argc, char **argv) {
         optPM.addPass(mlir::affine::createAffineScalarReplacementPass());
     }
     if (mlir::failed(pm.run(module.get()))) {
-      module->dump();
+      ICT_DEBUG(*module->getOperation());
       return 4;
     }
     if (mlir::failed(mlir::verify(module.get()))) {
-      module->dump();
+      ICT_DEBUG(*module->getOperation());
       return 5;
     }
 
@@ -762,7 +760,7 @@ int main(int argc, char **argv) {
       module->print(module5_stream);
       module5_stream.flush();
     }
-    module->dump();
+    ICT_DEBUG(*module->getOperation());
     ICT_DEBUG("driver.cc: After return 5, module: end\n");
 
 #define optPM optPM2
@@ -816,13 +814,13 @@ int main(int argc, char **argv) {
             canonicalizerConfig, {}, {}));
       }
       if (mlir::failed(pm.run(module.get()))) {
-        module->dump();
+        ICT_DEBUG(*module->getOperation());
         return 6;
       }
     }
 
     ICT_DEBUG("driver.cc: After return 6, module:\n");
-    module->dump();
+    ICT_DEBUG(*module->getOperation());
     ICT_DEBUG("driver.cc: After return 6, module: end\n");
 
     // //TODO: maybe can use command line params
@@ -832,7 +830,7 @@ int main(int argc, char **argv) {
     //   enablePrinting(pm_t);
     //   pm_t.addPass(polygeist::createGetGPUModulesPass());
     //   if (mlir::failed(pm_t.run(module.get()))) {
-    //     module->dump();
+    //     ICT_DEBUG(*module->getOperation());
     //     return 12;
     //   }
     // }
@@ -925,13 +923,13 @@ int main(int argc, char **argv) {
       //     noptPM2.addPass(mlir::affine::createAffineScalarReplacementPass());
       // }
       if (mlir::failed(pm.run(module.get()))) {
-        module->dump();
+        ICT_DEBUG(*module->getOperation());
         return 7;
       }
     }
 
     ICT_DEBUG("driver.cc: After return 7, module:\n");
-    module->dump();
+    ICT_DEBUG(*module->getOperation());
     ICT_DEBUG("driver.cc: After return 7, module: end\n");
 
     if (EmitDCU) {
@@ -1043,13 +1041,13 @@ int main(int argc, char **argv) {
       addLICM(pm);
 
       if (mlir::failed(pm.run(module.get()))) {
-        module->dump();
+        ICT_DEBUG(*module->getOperation());
         return 8;
       }
     }
 
     ICT_DEBUG("driver.cc: Before my pass process:\n");
-    module->dump();
+    ICT_DEBUG(*module->getOperation());
     ICT_DEBUG("driver.cc: Before my pass process: end\n");
 
     /** Add my pass here.**/
@@ -1094,17 +1092,17 @@ int main(int argc, char **argv) {
       mypm.addPass(mlir::createCSEPass());
 
       if (mlir::failed(mypm.run(module.get()))) {
-        module->dump();
+        ICT_DEBUG(*module->getOperation());
         return 13;
       }
       if (mlir::failed(mlir::verify(module.get()))) {
-        module->dump();
+        ICT_DEBUG(*module->getOperation());
         return 5;
       }
 
       // Convert scf, arith, etc. to EmitC dialect.
       ICT_DEBUG("driver.cc: Before convert to EmitC dialect:\n");
-      module->dump();
+      ICT_DEBUG(*module->getOperation());
       ICT_DEBUG("driver.cc: Before convert to EmitC dialect: end\n");
 
       mlir::PassManager mypm1(&context);
@@ -1118,41 +1116,31 @@ int main(int argc, char **argv) {
       mypm1.addPass(mlir::createCSEPass());
       mypm1.addPass(mlir::createCanonicalizerPass());
       if(mlir::failed(mypm1.run(module.get()))) {
-        module->dump();
+        ICT_DEBUG(*module->getOperation());
         return 14;
       }
       if (mlir::failed(mlir::verify(module.get()))) {
-        module->dump();
+        ICT_DEBUG(*module->getOperation());
         return 5;
       }
       // print the module after convert to EmitC dialect.
       ICT_DEBUG("driver.cc: After convert to EmitC dialect:\n");
-      module->dump();
+      ICT_DEBUG(*module->getOperation());
       ICT_DEBUG("driver.cc: After convert to EmitC dialect: end\n");
 
-      
-      std::unique_ptr<llvm::raw_fd_ostream> os;
-      if (CCEDumpFile != "") {
-        std::error_code err;
-        os.reset(new llvm::raw_fd_ostream(CCEDumpFile, err));
-        if (err) {
-          llvm::errs() << "Cannot open file \"" << CCEDumpFile << "\", "
-                       << err.message();
-          return -1;
-        }
-      }
       if (BANGDumpFile != "") {
         std::error_code err;
-        os.reset(new llvm::raw_fd_ostream(BANGDumpFile, err));
+        llvm::raw_fd_ostream out(BANGDumpFile, err);
         if (err) {
           llvm::errs() << "Cannot open file \"" << BANGDumpFile << "\", "
                        << err.message();
           return -1;
         }
+        mlir::npu::translateToCpp(module.get(), out);
+        out.close();
+      } else {
+        mlir::npu::translateToCpp(module.get(), llvm::outs());
       }
-      llvm::raw_fd_ostream &out = os ? *os : llvm::outs();
-      mlir::npu::translateToCpp(module.get(), out);
-      out.close();
       ICT_DEBUG("driver.cc: After emitc::translateToCpp:\n");
       
 
@@ -1170,11 +1158,11 @@ int main(int argc, char **argv) {
       // mypm2.addPass(mlir::createCSEPass());
 
       // if (mlir::failed(mypm2.run(module.get()))) {
-      //   module->dump();
+      //   ICT_DEBUG(*module->getOperation());
       //   return 13;
       // }
       // if (mlir::failed(mlir::verify(module.get()))) {
-      //   module->dump();
+      //   ICT_DEBUG(*module->getOperation());
       //   return 5;
       // }
       
@@ -1215,7 +1203,7 @@ int main(int argc, char **argv) {
           canonicalizerConfig, {}, {}));
 
       if (mlir::failed(pm.run(module.get()))) {
-        module->dump();
+        ICT_DEBUG(*module->getOperation());
         return 12;
       }
     }
@@ -1231,7 +1219,7 @@ int main(int argc, char **argv) {
       pm.addPass(polygeist::createLowerAlternativesPass());
       pm.addPass(polygeist::createCollectKernelStatisticsPass());
       if (mlir::failed(pm.run(module.get()))) {
-        module->dump();
+        ICT_DEBUG(*module->getOperation());
         return 12;
       }
     }
@@ -1278,7 +1266,7 @@ int main(int argc, char **argv) {
       pm2.addPass(mlir::polygeist::createPolygeistCanonicalizePass(
           canonicalizerConfig, {}, {}));
       if (mlir::failed(pm2.run(module.get()))) {
-        module->dump();
+        ICT_DEBUG(*module->getOperation());
         return 9;
       }
       if (!EmitOpenMPIR) {
@@ -1382,7 +1370,7 @@ int main(int argc, char **argv) {
             canonicalizerConfig, {}, {}));
 
         if (mlir::failed(pm3.run(module.get()))) {
-          module->dump();
+          ICT_DEBUG(*module->getOperation());
           return 10;
         }
       }
@@ -1390,12 +1378,12 @@ int main(int argc, char **argv) {
     } else {
 
       if (mlir::failed(pm.run(module.get()))) {
-        module->dump();
+        ICT_DEBUG(*module->getOperation());
         return 11;
       }
     }
     if (mlir::failed(mlir::verify(module.get()))) {
-      module->dump();
+      ICT_DEBUG(*module->getOperation());
       return 5;
     }
   }
@@ -1404,7 +1392,7 @@ int main(int argc, char **argv) {
     llvm::LLVMContext llvmContext;
     auto llvmModule = mlir::translateModuleToLLVMIR(module.get(), llvmContext);
     if (!llvmModule) {
-      module->dump();
+      ICT_DEBUG(*module->getOperation());
       llvm::errs() << "Failed to emit LLVM IR\n";
       return -1;
     }
