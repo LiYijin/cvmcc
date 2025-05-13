@@ -33,6 +33,8 @@ configs = {
     'level_1_prlblem_23_sample_0_Softmax': (1, 512),
     'level_1_prlblem_26_sample_0_GELU_': (256, 256),
     'level_1_prlblem_31_sample_0_ELU': (1, 1024),
+    'level_1_prlblem_34_sample_0_InstanceNorm': (1, 32),
+    'level_1_prlblem_40_sample_0_LayerNorm': (1, 32),
     'level_1_prlblem_41_sample_0_Max_Pooling_1D': (1, 1024),
     'level_1_prlblem_45_sample_0_Average_Pooling_2D': (1, 1024),
     'level_1_prlblem_54_sample_0_conv_standard_3D__square_input__square_kernel': (1, 1024),

@@ -25,7 +25,7 @@ void selu_forward_kernel(float* v1, float* v2, int32_t v3);
 void hardsigmoid_kernel(float* v1, float* v2, int32_t v3);
 void softplus_kernel(float* v1, float* v2, int32_t v3);
 void elu_forward_kernel(float* v1, float* v2, float v3, int32_t v4);
-void frobenius_norm_kernel(float* v1, float* v2, float v3, int32_t v4);
+void frobenius_norm_kernel(float* v1, float* v2, int32_t v3);
 void l2_normalize_kernel(float* v1, float* v2, int32_t v3, int32_t v4);
 void maxpool1d_cuda_kernel(float* v1, float* v2, int32_t v3, int32_t v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10);
 void sum_reduction_kernel(float* v1, float* v2, int32_t v3, int32_t v4, int32_t v5);

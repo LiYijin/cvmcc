@@ -18,34 +18,31 @@ torch::Tensor frobenius_norm_mlu(torch::Tensor input) {
     auto size = input_contiguous.numel();
     auto output = at::empty_like(input_contiguous);
     
-    const int block_size = 256;
-    const int num_blocks = (size + block_size - 1) / block_size;
+    // auto partial_sums = at::empty({num_blocks}, input_contiguous.options());
     
-    auto partial_sums = at::empty({num_blocks}, input_contiguous.options());
-    
-    auto partial_sums_contiguous = torch_mlu::cnnl_contiguous(partial_sums);
-    auto partial_sums_impl = getMluTensorImpl(partial_sums_contiguous);
-    auto partial_sums_ptr = partial_sums_impl->mlu_data_ptr();
+    // auto partial_sums_contiguous = torch_mlu::cnnl_contiguous(partial_sums);
+    // auto partial_sums_impl = getMluTensorImpl(partial_sums_contiguous);
+    // auto partial_sums_ptr = partial_sums_impl->mlu_data_ptr();
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    int64_t blocks = (input_contiguous.numel() + 255) / 256;
+
+    int64_t blocks = (size + 255) / 256;
     LaunchMluKernel(square_sum_kernel, 
-    {blocks, 1, 1}, 
+    {1, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),
-    reinterpret_cast<float*>(partial_sums_ptr),
+    reinterpret_cast<float*>(output_ptr),
     size);
-    
-    float norm = std::sqrt(partial_sums.sum().item<float>());
-    
+   
     LaunchMluKernel(frobenius_norm_kernel, 
     {blocks, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(output_ptr),
-    norm,
     size);
+
+    output[0][0][0][0] = input[0][0][0][0] / output[0][0][0][0];
     
-    return {output};
+    return output;
     
 }
 

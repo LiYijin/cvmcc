@@ -46,7 +46,7 @@ torch::Tensor cross_entropy_mlu(torch::Tensor predictions, torch::Tensor targets
     //cudaDeviceSynchronize(elem_num);
     
     // Return mean loss
-    return losses.mean(elem_num);
+    return losses.mean();
     
 }
 
