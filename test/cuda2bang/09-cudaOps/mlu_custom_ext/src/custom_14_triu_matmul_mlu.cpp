@@ -29,9 +29,9 @@ torch::Tensor triu_matmul_mlu(torch::Tensor A, torch::Tensor B) {
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
     auto elem_num = A_contiguous.numel();
-    int64_t blocks = N;
+    cnrtDim3_t blocks = {N, N, 1};
     LaunchMluKernel(triu_matmul_kernel, 
-    {blocks, 1, 1}, 
+    blocks, 
     reinterpret_cast<float*>(A_ptr),
     reinterpret_cast<float*>(B_ptr),
     reinterpret_cast<float*>(C_ptr),

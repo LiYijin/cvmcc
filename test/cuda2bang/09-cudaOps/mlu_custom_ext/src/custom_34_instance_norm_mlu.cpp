@@ -45,7 +45,7 @@ torch::Tensor instance_norm_mlu(
     auto var_contiguous = torch_mlu::cnnl_contiguous(var);
     auto var_impl = getMluTensorImpl(var_contiguous);
     auto var_ptr = var_impl->mlu_data_ptr();
-    int64_t blocks = x_contiguous.numel();
+    int64_t blocks = (x_contiguous.numel() + 255) / 256;
     LaunchMluKernel(compute_mean_var_kernel, 
     {blocks, 1, 1}, 
     reinterpret_cast<float*>(x_ptr), 

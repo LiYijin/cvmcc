@@ -23,17 +23,19 @@ torch::Tensor diag_matmul_mlu(torch::Tensor diag, torch::Tensor mat) {
     
     auto out = at::zeros({N, M}, mat_contiguous.options());
     
-    // const //dim3 threads(16, 16);
-    // const //dim3 blocks((M + threads.x - 1) / threads.x,
+    // const dim3 threads(16, 16);
+    // const dim3 blocks((M + threads.x - 1) / threads.x,
     // (N + threads.y - 1) / threads.y);
+
+    cnrtDim3_t blocks = {M, N, 1};
     
     auto out_contiguous = torch_mlu::cnnl_contiguous(out);
     auto out_impl = getMluTensorImpl(out_contiguous);
     auto out_ptr = out_impl->mlu_data_ptr();
     auto elem_num = diag_contiguous.numel();
-    int64_t blocks = N;
+    // int64_t blocks = (M * N + 31) / 32;
     LaunchMluKernel(diag_matmul_kernel, 
-    {blocks, 1, 1}, 
+    blocks, 
     reinterpret_cast<float*>(diag_ptr),
     reinterpret_cast<float*>(mat_ptr),
     reinterpret_cast<float*>(out_ptr),

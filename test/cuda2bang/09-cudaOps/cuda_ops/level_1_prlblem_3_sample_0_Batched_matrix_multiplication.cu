@@ -3,9 +3,7 @@
 #include <vector>
 
 __global__ void batched_matrix_multiply_kernel(
-    const float *__restrict__ A,
-    const float *__restrict__ B,
-    float *__restrict__ C,
+    const float* A, const float* B, float* C,
     int batch_size,
     int M, int K, int N) {
 

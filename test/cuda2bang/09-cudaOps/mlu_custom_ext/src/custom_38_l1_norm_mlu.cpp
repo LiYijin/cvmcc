@@ -22,7 +22,7 @@ torch::Tensor l1_norm_mlu(torch::Tensor x) {
     auto out_contiguous = torch_mlu::cnnl_contiguous(out);
     auto out_impl = getMluTensorImpl(out_contiguous);
     auto out_ptr = out_impl->mlu_data_ptr();
-    int64_t blocks = x_contiguous.numel();
+    int64_t blocks = (x_contiguous.numel() + 255) / 256;
     LaunchMluKernel(l1_norm_kernel, 
     {blocks, 1, 1}, 
     reinterpret_cast<float*>(x_ptr), reinterpret_cast<float*>(out_ptr), dim, batch_size);

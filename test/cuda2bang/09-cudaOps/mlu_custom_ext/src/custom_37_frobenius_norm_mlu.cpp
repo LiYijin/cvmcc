@@ -29,7 +29,7 @@ torch::Tensor frobenius_norm_mlu(torch::Tensor input) {
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    int64_t blocks = input_contiguous.numel() / 256;
+    int64_t blocks = (input_contiguous.numel() + 255) / 256;
     LaunchMluKernel(square_sum_kernel, 
     {blocks, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),
