@@ -32,9 +32,7 @@ torch::Tensor kl_div_mlu(torch::Tensor log_predictions, torch::Tensor targets) {
     LaunchMluKernel(kl_div_kernel, 
     {num_blocks, 1, 1}, 
     reinterpret_cast<float*>(log_predictions_ptr), reinterpret_cast<float*>(targets_ptr), reinterpret_cast<float*>(out_ptr), batch_size, num_classes);
-    
-    return out.sum(1).mean(elem_num);
-    
+    return at::mean(out.sum(1));
 }
 
 

@@ -2,52 +2,38 @@
 #include <vector>
 
 __global__ void rms_norm_kernel(const float* __restrict__ x, float* __restrict__ out,
-                                int batch_size, int num_features, int dim1, int dim2, float eps) {
-    // Each block corresponds to one (b, i, j)
-    // Threads correspond to c
-    int idx = blockIdx.x; // block index
-    int c = threadIdx.x;  // thread index
+    int batch_size, int num_features, int dim1, int dim2, float eps) {
+    int idx = blockDim.x * blockIdx.x + threadIdx.x;
 
-    if (idx >= batch_size * dim1 * dim2 || c >= num_features)
-        return;
+    int total_elements = batch_size * num_features * dim1 * dim2;
+    if (idx >= total_elements)
+    return;
 
+    // Recover (b, c, i, j) from flat idx
     int j = idx % dim2;
-    int temp = idx / dim2;
-    int i = temp % dim1;
-    int b = temp / dim1;
+    int temp1 = idx / dim2;
+    int i = temp1 % dim1;
+    int temp2 = temp1 / dim1;
+    int c = temp2 % num_features;
+    int b = temp2 / num_features;
 
-    // Compute the index for x and out
-    int x_idx = ((b * num_features + c) * dim1 + i) * dim2 + j;
+    // Compute RMS over all c for fixed (b, i, j)
+    // That is: for fixed (b, i, j), loop over c from 0 to num_features - 1
+    // Each thread is responsible only for its own (b, c, i, j)
+    float val = x[idx];
 
-    // Each thread computes x[b, c, i, j]^2
-    float val = x[x_idx];
-    float val_sq = val * val;
+    // Use atomicAdd + two-pass strategy (one kernel would be inefficient here),
+    // or compute locally per-thread and let each thread compute norm independently.
 
-    // Use shared memory for reduction
-    extern __shared__ float sdata[];
-
-    sdata[c] = val_sq;
-    __syncthreads();
-
-    // Perform reduction to compute sum
-    // Assuming num_features is power of 2
-    for (unsigned int s = num_features / 2; s > 0; s >>= 1) {
-        if (c < s) {
-            sdata[c] += sdata[c + s];
-        }
-        __syncthreads();
+    // First, compute sum of squares for this (b, i, j) group
+    // All threads redundantly do the same thing for their (b, i, j)
+    float sum_sq = 0.0f;
+    for (int cc = 0; cc < num_features; ++cc) {
+    int idx2 = ((b * num_features + cc) * dim1 + i) * dim2 + j;
+    float v = x[idx2];
+    sum_sq += v * v;
     }
 
-    float rms = 0.0f;
-    if (c == 0) {
-        float mean = sdata[0] / num_features;
-        rms = sqrtf(mean + eps);
-        sdata[0] = rms;
-    }
-    __syncthreads();
-
-    rms = sdata[0];
-
-    // Each thread normalizes its own x[b, c, i, j]
-    out[x_idx] = val / rms;
+    float rms = sqrtf(sum_sq / num_features + eps);
+    out[idx] = val / rms;
 }

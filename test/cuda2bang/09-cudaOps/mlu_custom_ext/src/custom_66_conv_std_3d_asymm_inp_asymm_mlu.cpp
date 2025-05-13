@@ -14,12 +14,12 @@ torch::Tensor conv_std_3d_asymm_inp_asymm_mlu(
     torch::Tensor weight,
     torch::Tensor bias
 ) {
-    int stride_d = 1;
-    int stride_h = 1;
-    int stride_w = 1;
+    int stride_d = 2;
+    int stride_h = 2;
+    int stride_w = 2;
 
     int padding_d = 1;
-    int padding_h = 1;
+    int padding_h = 2;
     int padding_w = 1;
 
     int dilation_d = 1;

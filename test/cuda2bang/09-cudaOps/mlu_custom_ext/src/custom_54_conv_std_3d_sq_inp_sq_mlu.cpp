@@ -49,9 +49,9 @@ torch::Tensor conv_std_3d_sq_inp_sq_mlu(
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
-    int64_t blocks = input_contiguous.numel();
+    cnrtDim3_t blocks = {out_channels, batch_size, (out_depth * out_height * out_width + 1023) / 1024};
     LaunchMluKernel(conv_std_3d_sq_inp_sq_kernel, 
-    {blocks, 1, 1}, 
+    blocks, 
     reinterpret_cast<float*>(input_ptr),
     reinterpret_cast<float*>(weight_ptr),
     reinterpret_cast<float*>(output_ptr),

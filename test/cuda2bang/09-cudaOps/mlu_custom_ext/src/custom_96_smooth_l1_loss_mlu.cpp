@@ -31,9 +31,7 @@ torch::Tensor smooth_l1_loss_mlu(torch::Tensor predictions, torch::Tensor target
     LaunchMluKernel(smooth_l1_loss_kernel_launcher, 
     {num_blocks, 1, 1}, 
     reinterpret_cast<float*>(predictions_ptr), reinterpret_cast<float*>(targets_ptr), reinterpret_cast<float*>(output_ptr), size);
-    
-    return at::mean(output, elem_num);
-    
+    return at::mean(output);
 }
 
 

@@ -23,7 +23,7 @@ torch::Tensor sigmoid_mlu_forward(torch::Tensor input) {
     auto output_impl = getMluTensorImpl(output_contiguous);
     auto output_ptr = output_impl->mlu_data_ptr();
     
-    int64_t blocks = size;
+    int64_t blocks = (size + 255) / 256;
     LaunchMluKernel(sigmoid_kernel, 
     {blocks, 1, 1}, 
     reinterpret_cast<float*>(input_ptr),

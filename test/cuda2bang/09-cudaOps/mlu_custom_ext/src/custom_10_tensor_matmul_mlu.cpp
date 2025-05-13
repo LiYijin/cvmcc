@@ -32,14 +32,15 @@ torch::Tensor tensor_matmul_mlu(torch::Tensor A, torch::Tensor B) {
     // (M + BLOCK_SIZE - 1) / BLOCK_SIZE,
     // N
     // );
+
+    cnrtDim3_t blocks = {(L * M * N + 255) / 256, 1, 1};
     
     auto C_contiguous = torch_mlu::cnnl_contiguous(C);
     auto C_impl = getMluTensorImpl(C_contiguous);
     auto C_ptr = C_impl->mlu_data_ptr();
     auto elem_num = A_contiguous.numel();
-    int64_t blocks = N;
     LaunchMluKernel(tensor_matmul_kernel, 
-    {blocks, 1, 1}, 
+    blocks, 
     reinterpret_cast<float*>(A_ptr),
     reinterpret_cast<float*>(B_ptr),
     reinterpret_cast<float*>(C_ptr),

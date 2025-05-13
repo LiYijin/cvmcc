@@ -1,64 +1,31 @@
+#include <cuda.h>
 #include <cuda_runtime.h>
 
-// CUDA kernel for 3D tensor-matrix multiplication
 __global__ void tensor_matmul_kernel(
     const float* __restrict__ A,
-    const float* __restrict__ B, 
+    const float* __restrict__ B,
     float* __restrict__ C,
     const int N, const int M, const int K, const int L) {
+    
+    // One thread computes one (n, m, l) output
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = N * M * L;
 
-    // Block indices
-    const int bx = blockIdx.x;
-    const int by = blockIdx.y;
-    const int bz = blockIdx.z;
+    if (idx >= total) return;
 
-    // Thread indices
-    const int tx = threadIdx.x;
-    const int ty = threadIdx.y;
-
-    // Block size
-    const int BLOCK_SIZE = 16;
-
-    // Shared memory for tiling
-    __shared__ float As[BLOCK_SIZE][BLOCK_SIZE];
-    __shared__ float Bs[BLOCK_SIZE][BLOCK_SIZE];
-
-    // Global indices
-    const int row = by * BLOCK_SIZE + ty;
-    const int col = bx * BLOCK_SIZE + tx;
-    const int batch = bz;
+    // Recover (n, m, l) from flat idx
+    int l = idx % L;
+    int temp = idx / L;
+    int m = temp % M;
+    int n = temp / M;
 
     float sum = 0.0f;
-
-    // Loop over tiles
-    for (int t = 0; t < (K + BLOCK_SIZE - 1) / BLOCK_SIZE; ++t) {
-        // Load tile from A into shared memory
-        if (row < M && (t * BLOCK_SIZE + tx) < K && batch < N) {
-            As[ty][tx] = A[batch * M * K + row * K + t * BLOCK_SIZE + tx];
-        } else {
-            As[ty][tx] = 0.0f;
-        }
-
-        // Load tile from B into shared memory
-        if ((t * BLOCK_SIZE + ty) < K && col < L) {
-            Bs[ty][tx] = B[(t * BLOCK_SIZE + ty) * L + col];
-        } else {
-            Bs[ty][tx] = 0.0f;
-        }
-
-        __syncthreads();
-
-        // Compute partial dot product
-        #pragma unroll
-        for (int k = 0; k < BLOCK_SIZE; ++k) {
-            sum += As[ty][k] * Bs[k][tx];
-        }
-
-        __syncthreads();
+    for (int k = 0; k < K; ++k) {
+        float a_val = A[n * M * K + m * K + k];   // A[n, m, k]
+        float b_val = B[k * L + l];               // B[k, l]
+        sum += a_val * b_val;
     }
 
-    // Store result
-    if (row < M && col < L && batch < N) {
-        C[batch * M * L + row * L + col] = sum;
-    }
+    C[n * M * L + m * L + l] = sum; // C[n, m, l]
 }
+

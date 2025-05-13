@@ -33,7 +33,7 @@ torch::Tensor triplet_margin_loss_mlu(torch::Tensor anchor, torch::Tensor positi
     auto out_ptr = out_impl->mlu_data_ptr();
     LaunchMluKernel(triplet_margin_loss_kernel, {num_blocks, 1, 1}, reinterpret_cast<float*>(anchor_ptr), reinterpret_cast<float*>(positive_ptr), reinterpret_cast<float*>(negative_ptr), margin, reinterpret_cast<float*>(out_ptr), size);
     
-    return out.mean();
+    return at::mean(out);
     
 }
 
