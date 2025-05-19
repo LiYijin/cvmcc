@@ -503,35 +503,55 @@ static LogicalResult printOperation(CppEmitter &emitter, arith::CmpIOp &cmpOp) {
 
   if (!emitter.hasValueInScope(lhs) || !emitter.hasValueInScope(rhs))
     return failure();
+  
+  auto type = lhs.getType();
 
-  os << emitter.getOrCreateName(lhs);
+  std::string expr;
 
   switch (cmpOp.getPredicate()) {
   case arith::CmpIPredicate::eq:
-    os << " == ";
+    expr = "{0} == {1}";
     break;
   case arith::CmpIPredicate::ne:
-    os << " != ";
+    expr = "{0} != {1}";
     break;
   case arith::CmpIPredicate::sge:
+    if (isa<IndexType>(type)) {
+      expr = "(int64_t){0} >= (int64_t){1}";
+      break;
+    }
   case arith::CmpIPredicate::uge:
-    os << " >= ";
+    expr = "{0} >= {1}";
     break;
   case arith::CmpIPredicate::sgt:
+    if (isa<IndexType>(type)) {
+      expr = "(int64_t){0} > (int64_t){1}";
+      break;
+    }
   case arith::CmpIPredicate::ugt:
-    os << " > ";
+    expr = "{0} > {1}";
     break;
   case arith::CmpIPredicate::sle:
+    if (isa<IndexType>(type)) {
+      expr = "(int64_t){0} <= (int64_t){1}";
+      break;
+    }
   case arith::CmpIPredicate::ule:
-    os << " <= ";
+    expr = "{0} <= {1}";
     break;
   case arith::CmpIPredicate::slt:
+    if (isa<IndexType>(type)) {
+      expr = "(int64_t){0} < (int64_t){1}";
+      break;
+    }
   case arith::CmpIPredicate::ult:
-    os << " < ";
+    expr = "{0} < {1}";
     break;
   }
 
-  os << emitter.getOrCreateName(rhs);
+  os << llvm::formatv(expr.c_str(),
+                      emitter.getOrCreateName(lhs),
+                      emitter.getOrCreateName(rhs));
 
   return success();
 }

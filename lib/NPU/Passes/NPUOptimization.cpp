@@ -42,7 +42,7 @@ using namespace npu;
 namespace cl = llvm::cl;
 
 // The purpose of this file is using some pattern-driven algorithms after
-// vectorization, to raise a group basic opraitons into a group of more
+// vectorization, to raise a group of basic opraitons into a group of more
 // complicated and more effient operations with same semantics.
 
 namespace {

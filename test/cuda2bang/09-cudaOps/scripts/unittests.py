@@ -479,7 +479,7 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.layer_norm_mlu(x_mlu, weight_mlu, bias_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    @unittest.skip("Skip test_41_maxpool1d_mlu_forward before fixing kernel")
+    # @unittest.skip("Skip test_41_maxpool1d_mlu_forward before fixing kernel")
     def test_41_maxpool1d_mlu_forward(self):
 
         batch_size = 16

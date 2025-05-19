@@ -1,4 +1,4 @@
-//===- PreInliner.cpp - Pre/Post Inliner Transformations -----------------------===//
+//===- NPUInlineHelper.cpp - Pre/Post Inliner Transformations -----------------------===//
 //
 // This file implements transformations among running mlir inliner pass.
 //
