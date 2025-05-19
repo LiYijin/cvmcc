@@ -33,9 +33,7 @@ configs = {
     'level_1_prlblem_23_sample_0_Softmax': (1, 512),
     'level_1_prlblem_26_sample_0_GELU_': (256, 256),
     'level_1_prlblem_31_sample_0_ELU': (1, 1024),
-    'level_1_prlblem_34_sample_0_InstanceNorm': (1, 32),
     'level_1_prlblem_40_sample_0_LayerNorm': (1, 32),
-    'level_1_prlblem_41_sample_0_Max_Pooling_1D': (1, 1024),
     'level_1_prlblem_45_sample_0_Average_Pooling_2D': (1, 1024),
     'level_1_prlblem_54_sample_0_conv_standard_3D__square_input__square_kernel': (1, 1024),
     'level_1_prlblem_88_sample_0_MinGPTNewGelu': (256, 256),
@@ -43,6 +41,13 @@ configs = {
     'level_1_prlblem_94_sample_0_MSELoss': (256, 256),
     'level_1_prlblem_95_sample_0_CrossEntropyLoss': (1, 128),
 }
+
+paddings = [
+    'level_1_prlblem_41_sample_0_Max_Pooling_1D',
+    'level_1_prlblem_42_sample_0_Max_Pooling_2D',
+    'level_1_prlblem_43_sample_0_Max_Pooling_3D',
+    'level_1_prlblem_45_sample_0_Average_Pooling_2D',
+]
 
 def generate_op(cu_file):
     basename = cu_file.stem
@@ -66,6 +71,12 @@ def generate_op(cu_file):
     ]
 
     if subprocess.call(cmd, env=env) == 0:
+        if basename in paddings:
+            with open(bang_file, 'r', encoding='utf-8') as file:
+                content = file.read()
+            new_content = content.replace('size_t', 'int32_t')
+            with open(bang_file, 'w', encoding='utf-8') as file:
+                file.write(new_content)
         return 0
     else:
         print("Fail to generate: ", basename)
