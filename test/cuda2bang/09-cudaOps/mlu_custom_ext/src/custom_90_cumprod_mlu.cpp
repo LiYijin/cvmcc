@@ -10,7 +10,7 @@
 using namespace torch_mlu;
 
 torch::Tensor cumprod_mlu(torch::Tensor x) {
-    int64_t dim = 1;
+    int32_t dim = 1;
     const torch_mlu::mlu::MLUGuard device_guard(x.device());
     auto x_contiguous = torch_mlu::cnnl_contiguous(x);
     auto x_impl = getMluTensorImpl(x_contiguous);
@@ -21,8 +21,8 @@ torch::Tensor cumprod_mlu(torch::Tensor x) {
     //TORCH_CHECK(x_contiguous.is_contiguous(), "Input tensor must be contiguous");
     //TORCH_CHECK(x_contiguous.dim() == 2 && dim == 1, "Currently only supports 2D tensors with dim=1");
     
-    int64_t batch_size = x_contiguous.size(0);
-    int64_t length = x_contiguous.size(1);
+    int32_t batch_size = x_contiguous.size(0);
+    int32_t length = x_contiguous.size(1);
     constexpr int BLOCK_SIZE = 256;
     int grid = (batch_size * length + BLOCK_SIZE - 1) / BLOCK_SIZE;
     

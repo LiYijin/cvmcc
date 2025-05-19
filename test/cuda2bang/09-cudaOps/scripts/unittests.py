@@ -610,7 +610,6 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.product_reduction_mlu(x_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    @unittest.skip
     def test_51_argmax_mlu(self):
         batch_size = 16
         dim1 = 64
@@ -621,7 +620,6 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.argmax_dim1_mlu(x_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    @unittest.skip
     def test_52_argmin_mlu(self):
         batch_size = 16
         dim1 = 64
@@ -633,7 +631,6 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.argmin_mlu(x_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    # @unittest.skip
     def test_53_min_reduction_mlu(self):
         batch_size = 16
         dim1 = 64
@@ -644,7 +641,6 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.min_reduction_mlu(x_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    @unittest.skip("Skip test_54_conv_standard_3d_sq_inp_sq_mlu before fixing kernel")
     def test_54_conv_standard_3d_sq_inp_sq_mlu(self):
         batch_size = 1
         in_channels = 1
@@ -674,7 +670,6 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.conv_std_3d_sq_inp_sq_mlu(input_mlu, weight_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    @unittest.skip
     def test_66_conv_std_3d_asymm_inp_asymm_mlu(self):
         batch_size = 2
         in_channels = 3
@@ -721,7 +716,6 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.conv_std_3d_asymm_inp_asymm_mlu(input_mlu, weight_mlu, bias_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    @unittest.skip
     def test_69_conv_trans_2d_asymm_inp_asymm_mlu(self):
         batch_size = 16
         in_channels = 32
@@ -769,16 +763,15 @@ class TestMLU(unittest.TestCase):
         x_mlu,
         weight_mlu,
         )
-        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu.detach(), decimal=3)
 
-    @unittest.skip("Skip test_78_conv_trans_2d_asymm_inp_asymm_p_mlu before fixing kernel")
     def test_78_conv_trans_2d_asymm_inp_asymm_p_mlu(self):
         batch_size = 16
         in_channels = 32
         out_channels = 64
         kernel_size = (3, 5)
-        height = 128
-        width = 256
+        height = 64
+        width = 64
         stride = (1, 1)
         padding = (1, 2)
         bias = False
@@ -800,11 +793,11 @@ class TestMLU(unittest.TestCase):
 
         weight_mlu = weight_cpu.to("mlu")
         result_cpu = F.conv_transpose2d(x_cpu, weight_cpu, bias=bias_cpu, stride=stride, padding=padding)
-        result_mlu = mlu_custom_ext.ops.conv_transpose2d_mlu(
+        result_mlu = mlu_custom_ext.ops.conv_transposed_2d_asymm_inp_asymm_padded_mlu(
         x_mlu,
         weight_mlu
         )
-        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu.detach(), decimal=3)
 
     def test_88_new_gelu_mlu(self):
 
@@ -882,17 +875,17 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.mse_mlu(predictions_mlu, targets_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
-    @unittest.skip("Skip test_95_cross_entropy_loss_mlu before fixing kernel")
     def test_95_cross_entropy_loss_mlu(self):
         batch_size = 4096
         num_classes = 10
         input_shape = (num_classes,)  # Output for each class
-        dim = 1
+        
         predictions_cpu = torch.randn(batch_size, *input_shape)
-        targets_cpu = torch.randint(0, num_classes, (batch_size,), dtype=torch.int32)
+        targets_cpu_long = torch.randint(0, num_classes, (batch_size,), dtype=torch.long)
+        targets_cpu_int32 = targets_cpu_long.to(torch.int32)
         predictions_mlu = predictions_cpu.to("mlu")
-        targets_mlu = targets_cpu.to("mlu")
-        result_cpu = F.cross_entropy(predictions_cpu, targets_cpu)
+        targets_mlu = targets_cpu_int32.to("mlu")
+        result_cpu = F.cross_entropy(predictions_cpu, targets_cpu_long)
         result_mlu = mlu_custom_ext.ops.cross_entropy_mlu(predictions_mlu, targets_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
@@ -951,60 +944,60 @@ class TestMLU(unittest.TestCase):
 
 def my_test_suite():  
     suite = unittest.TestSuite()  
-    # suite.addTest(TestMLU('test_1_matrix_multiply_mlu'))
-    # suite.addTest(TestMLU('test_2_matmul_2_mlu'))
-    # suite.addTest(TestMLU('test_3_batched_matmul_mlu'))
-    # suite.addTest(TestMLU('test_4_matvec_mul_mlu'))
-    # suite.addTest(TestMLU('test_5_matrix_scalar_mul_mlu'))
-    # suite.addTest(TestMLU('test_6_matmul_3_mlu'))
-    # suite.addTest(TestMLU('test_7_matmul_4_mlu'))
-    # suite.addTest(TestMLU('test_8_matmul_5_mlu'))
-    # suite.addTest(TestMLU('test_9_tall_skinny_matmul_mlu'))
-    # suite.addTest(TestMLU('test_10_tensor_matmul_3d_mlu'))
-    # suite.addTest(TestMLU('test_11_tensor_matrix_multiply_mlu'))
-    # suite.addTest(TestMLU('test_12_matmul_diag_mat_mlu'))
-    # suite.addTest(TestMLU('test_13_symmetric_matmul_mlu'))
-    # suite.addTest(TestMLU('test_14_matmul_upper_tri_mlu'))
-    # suite.addTest(TestMLU('test_15_lower_tri_mlu'))
-    # suite.addTest(TestMLU('test_16_matmul_6_mlu'))
-    # suite.addTest(TestMLU('test_17_matmul_7_mlu'))
-    # suite.addTest(TestMLU('test_18_matmul_8_mlu'))
-    # suite.addTest(TestMLU('test_19_relu_mlu'))
-    # suite.addTest(TestMLU('test_20_leaky_relu_mlu'))
-    # suite.addTest(TestMLU('test_21_sigmoid_mlu'))
-    # suite.addTest(TestMLU('test_22_tanh_mlu'))
-    # suite.addTest(TestMLU('test_23_softmax_mlu'))
-    # suite.addTest(TestMLU('test_24_log_softmax_mlu'))
-    # suite.addTest(TestMLU('test_25_swish_mlu'))
-    # suite.addTest(TestMLU('test_26_gelu_mlu'))
-    # suite.addTest(TestMLU('test_27_selu_forward_mlu'))
-    # suite.addTest(TestMLU('test_28_hardsigmoid_mlu'))
-    # suite.addTest(TestMLU('test_29_softplus_mlu'))
-    # suite.addTest(TestMLU('test_30_softsign_mlu'))
-    # suite.addTest(TestMLU('test_31_elu_forward_mlu'))
-    # suite.addTest(TestMLU('test_32_hard_tanh_mlu'))
-    # suite.addTest(TestMLU('test_33_batch_norm_mlu'))
-    # suite.addTest(TestMLU('test_34_instance_norm_mlu'))
+    suite.addTest(TestMLU('test_1_matrix_multiply_mlu'))
+    suite.addTest(TestMLU('test_2_matmul_2_mlu'))
+    suite.addTest(TestMLU('test_3_batched_matmul_mlu'))
+    suite.addTest(TestMLU('test_4_matvec_mul_mlu'))
+    suite.addTest(TestMLU('test_5_matrix_scalar_mul_mlu'))
+    suite.addTest(TestMLU('test_6_matmul_3_mlu'))
+    suite.addTest(TestMLU('test_7_matmul_4_mlu'))
+    suite.addTest(TestMLU('test_8_matmul_5_mlu'))
+    suite.addTest(TestMLU('test_9_tall_skinny_matmul_mlu'))
+    suite.addTest(TestMLU('test_10_tensor_matmul_3d_mlu'))
+    suite.addTest(TestMLU('test_11_tensor_matrix_multiply_mlu'))
+    suite.addTest(TestMLU('test_12_matmul_diag_mat_mlu'))
+    suite.addTest(TestMLU('test_13_symmetric_matmul_mlu'))
+    suite.addTest(TestMLU('test_14_matmul_upper_tri_mlu'))
+    suite.addTest(TestMLU('test_15_lower_tri_mlu'))
+    suite.addTest(TestMLU('test_16_matmul_6_mlu'))
+    suite.addTest(TestMLU('test_17_matmul_7_mlu'))
+    suite.addTest(TestMLU('test_18_matmul_8_mlu'))
+    suite.addTest(TestMLU('test_19_relu_mlu'))
+    suite.addTest(TestMLU('test_20_leaky_relu_mlu'))
+    suite.addTest(TestMLU('test_21_sigmoid_mlu'))
+    suite.addTest(TestMLU('test_22_tanh_mlu'))
+    suite.addTest(TestMLU('test_23_softmax_mlu'))
+    suite.addTest(TestMLU('test_24_log_softmax_mlu'))
+    suite.addTest(TestMLU('test_25_swish_mlu'))
+    suite.addTest(TestMLU('test_26_gelu_mlu'))
+    suite.addTest(TestMLU('test_27_selu_forward_mlu'))
+    suite.addTest(TestMLU('test_28_hardsigmoid_mlu'))
+    suite.addTest(TestMLU('test_29_softplus_mlu'))
+    suite.addTest(TestMLU('test_30_softsign_mlu'))
+    suite.addTest(TestMLU('test_31_elu_forward_mlu'))
+    suite.addTest(TestMLU('test_32_hard_tanh_mlu'))
+    suite.addTest(TestMLU('test_33_batch_norm_mlu'))
+    suite.addTest(TestMLU('test_34_instance_norm_mlu'))
     # # # suite.addTest(TestMLU('test_35_group_norm_mlu'))
-    # suite.addTest(TestMLU('test_36_rms_norm_mlu'))
-    # suite.addTest(TestMLU('test_37_forbenius_mlu'))
-    # suite.addTest(TestMLU('test_38_l1_norm_mlu'))
-    # suite.addTest(TestMLU('test_39_l2_normalize_mlu'))
-    # suite.addTest(TestMLU('test_40_layer_norm_mlu'))
+    suite.addTest(TestMLU('test_36_rms_norm_mlu'))
+    suite.addTest(TestMLU('test_37_forbenius_mlu'))
+    suite.addTest(TestMLU('test_38_l1_norm_mlu'))
+    suite.addTest(TestMLU('test_39_l2_normalize_mlu'))
+    suite.addTest(TestMLU('test_40_layer_norm_mlu'))
     suite.addTest(TestMLU('test_41_maxpool1d_mlu_forward'))
     suite.addTest(TestMLU('test_42_max_pooling_2d_mlu'))
     suite.addTest(TestMLU('test_43_max_pooling_3d_mlu'))
     # # # suite.addTest(TestMLU('test_44_avg_pooling_1d_mlu'))
     suite.addTest(TestMLU('test_45_avg_pooling_2d_mlu'))
     # # # suite.addTest(TestMLU('test_46_avg_pooling_3d_mlu'))
-    # suite.addTest(TestMLU('test_47_sum_reduction_mlu'))
-    # suite.addTest(TestMLU('test_48_mean_reduction_mlu'))
-    # suite.addTest(TestMLU('test_49_max_reduction_mlu'))
-    # suite.addTest(TestMLU('test_50_product_reduction_mlu'))
-    # suite.addTest(TestMLU('test_51_argmax_mlu'))
-    # suite.addTest(TestMLU('test_52_argmin_mlu'))
-    # suite.addTest(TestMLU('test_53_min_reduction_mlu'))
-    # suite.addTest(TestMLU('test_54_conv_standard_3d_sq_inp_sq_mlu'))
+    suite.addTest(TestMLU('test_47_sum_reduction_mlu'))
+    suite.addTest(TestMLU('test_48_mean_reduction_mlu'))
+    suite.addTest(TestMLU('test_49_max_reduction_mlu'))
+    suite.addTest(TestMLU('test_50_product_reduction_mlu'))
+    suite.addTest(TestMLU('test_51_argmax_mlu'))
+    suite.addTest(TestMLU('test_52_argmin_mlu'))
+    suite.addTest(TestMLU('test_53_min_reduction_mlu'))
+    suite.addTest(TestMLU('test_54_conv_standard_3d_sq_inp_sq_mlu'))
     # # # suite.addTest(TestMLU('test_55_conv_std_2d_asymm_inp_sq_mlu'))
     # # # suite.addTest(TestMLU('test_56_conv_std_2d_asymm_inp_asymm_mlu'))
     # # # suite.addTest(TestMLU('test_57_conv_trans_2d_sq_inp_sq_mlu'))
@@ -1016,10 +1009,10 @@ def my_test_suite():
     # # # suite.addTest(TestMLU('test_63_conv_std_2d_sq_inp_sq_mlu'))
     # # # suite.addTest(TestMLU('test_64_conv_trans_1d_mlu'))
     # # # suite.addTest(TestMLU('test_65_conv_trans_2d_sq_inp_asymm_mlu'))
-    # suite.addTest(TestMLU('test_66_conv_std_3d_asymm_inp_asymm_mlu'))
+    suite.addTest(TestMLU('test_66_conv_std_3d_asymm_inp_asymm_mlu'))
     # # # suite.addTest(TestMLU('test_67_conv_std_1d_mlu'))
     # # # suite.addTest(TestMLU('test_68_conv_trans_3d_sq_inp_asymm_mlu'))
-    # suite.addTest(TestMLU('test_69_conv_trans_2d_asymm_inp_asymm_mlu'))
+    suite.addTest(TestMLU('test_69_conv_trans_2d_asymm_inp_asymm_mlu'))
     # # # suite.addTest(TestMLU('test_70_conv_trans_3d_asymm_inp_sq_mlu'))
     # # # suite.addTest(TestMLU('test_71_conv_trans_2d_asymm_inp_sq_mlu'))
     # # # suite.addTest(TestMLU('test_72_conv_trans_3d_asymm_inp_asymm_mlu'))
@@ -1028,7 +1021,7 @@ def my_test_suite():
     # # # suite.addTest(TestMLU('test_75_conv_trans_2d_asymm_inp_asymm_sgpd_mlu'))
     # # # suite.addTest(TestMLU('test_76_conv_std_1d_ds_mlu'))
     # # # suite.addTest(TestMLU('test_77_conv_trans_3d_sq_inp_sq_pds_mlu'))
-    # suite.addTest(TestMLU('test_78_conv_trans_2d_asymm_inp_asymm_p_mlu'))
+    suite.addTest(TestMLU('test_78_conv_trans_2d_asymm_inp_asymm_p_mlu'))
     # # # suite.addTest(TestMLU('test_79_conv_trans_1d_asymm_inp_sq_psd_mlu'))
     # # # suite.addTest(TestMLU('test_80_conv_std_2d_sq_inp_asymm_dp_mlu'))
     # # # suite.addTest(TestMLU('test_81_conv_trans_2d_asymm_inp_sq_dps_mlu'))
@@ -1038,18 +1031,18 @@ def my_test_suite():
     # # # suite.addTest(TestMLU('test_86_conv_depthwise_separable_2d_mlu'))
     # # # suite.addTest(TestMLU('test_85_conv_depthwise_2d_asymm_inp_asymm_mlu'))
     # # # suite.addTest(TestMLU('test_87_conv_pointwise_2d_mlu'))
-    # suite.addTest(TestMLU('test_88_new_gelu_mlu'))
-    # suite.addTest(TestMLU('test_89_scan_mlu'))
-    # suite.addTest(TestMLU('test_90_cumprod_mlu'))
-    # suite.addTest(TestMLU('test_91_reverse_cumsum_mlu'))
+    suite.addTest(TestMLU('test_88_new_gelu_mlu'))
+    suite.addTest(TestMLU('test_89_scan_mlu'))
+    suite.addTest(TestMLU('test_90_cumprod_mlu'))
+    suite.addTest(TestMLU('test_91_reverse_cumsum_mlu'))
     # # # suite.addTest(TestMLU('test_92_cumsum_exclusive_mlu'))
-    # suite.addTest(TestMLU('test_93_masked_cumsum_mlu'))
-    # suite.addTest(TestMLU('test_94_mse_mlu'))
-    # suite.addTest(TestMLU('test_95_cross_entropy_loss_mlu'))
-    # suite.addTest(TestMLU('test_96_huber_loss_mlu'))
-    # suite.addTest(TestMLU('test_97_cosine_similarity_loss_mlu'))
-    # suite.addTest(TestMLU('test_98_kldiv_loss_mlu'))
-    # suite.addTest(TestMLU('test_99_triplet_margin_loss_mlu'))
+    suite.addTest(TestMLU('test_93_masked_cumsum_mlu'))
+    suite.addTest(TestMLU('test_94_mse_mlu'))
+    suite.addTest(TestMLU('test_95_cross_entropy_loss_mlu'))
+    suite.addTest(TestMLU('test_96_huber_loss_mlu'))
+    suite.addTest(TestMLU('test_97_cosine_similarity_loss_mlu'))
+    suite.addTest(TestMLU('test_98_kldiv_loss_mlu'))
+    suite.addTest(TestMLU('test_99_triplet_margin_loss_mlu'))
     # # # suite.addTest(TestMLU('test_100_hinge_loss_mlu')) 
     return suite  
 

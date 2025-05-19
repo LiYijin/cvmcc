@@ -34,19 +34,27 @@ configs = {
     'level_1_prlblem_26_sample_0_GELU_': (256, 256),
     'level_1_prlblem_31_sample_0_ELU': (1, 1024),
     'level_1_prlblem_40_sample_0_LayerNorm': (1, 32),
-    'level_1_prlblem_45_sample_0_Average_Pooling_2D': (1, 1024),
+    'level_1_prlblem_51_sample_0_Argmax_over_a_dimension': (1, 1),
+    'level_1_prlblem_52_sample_0_Argmin_over_a_dimension': (1, 1),
     'level_1_prlblem_54_sample_0_conv_standard_3D__square_input__square_kernel': (1, 1024),
+    'level_1_prlblem_69_sample_0_conv_transposed_2D__asymmetric_input__asymmetric_kernel': (1, 1),
     'level_1_prlblem_88_sample_0_MinGPTNewGelu': (256, 256),
     'level_1_prlblem_91_sample_0_cumsum_reverse': (1, 1),
     'level_1_prlblem_94_sample_0_MSELoss': (256, 256),
     'level_1_prlblem_95_sample_0_CrossEntropyLoss': (1, 128),
 }
 
-paddings = [
+cast_types = [
     'level_1_prlblem_41_sample_0_Max_Pooling_1D',
     'level_1_prlblem_42_sample_0_Max_Pooling_2D',
     'level_1_prlblem_43_sample_0_Max_Pooling_3D',
     'level_1_prlblem_45_sample_0_Average_Pooling_2D',
+    'level_1_prlblem_51_sample_0_Argmax_over_a_dimension',
+    'level_1_prlblem_52_sample_0_Argmin_over_a_dimension',
+    'level_1_prlblem_54_sample_0_conv_standard_3D__square_input__square_kernel',
+    'level_1_prlblem_66_sample_0_conv_standard_3D__asymmetric_input__asymmetric_kernel',
+    'level_1_prlblem_69_sample_0_conv_transposed_2D__asymmetric_input__asymmetric_kernel',
+    'level_1_prlblem_78_sample_0_conv_transposed_2D_asymmetric_input_asymmetric_kernel___padded__',
 ]
 
 def generate_op(cu_file):
@@ -71,7 +79,7 @@ def generate_op(cu_file):
     ]
 
     if subprocess.call(cmd, env=env) == 0:
-        if basename in paddings:
+        if basename in cast_types:
             with open(bang_file, 'r', encoding='utf-8') as file:
                 content = file.read()
             new_content = content.replace('size_t', 'int32_t')
