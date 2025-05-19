@@ -60,6 +60,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "polygeist/Passes/Passes.h"
+#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -82,27 +83,27 @@ namespace {
 struct ConvertPolygeistToNPUPass
     : public ConvertPolygeistToNPUBase<ConvertPolygeistToNPUPass> {
   ConvertPolygeistToNPUPass(unsigned vectorizeSize) {this->vectorizeSize = vectorizeSize;}
+  void runOnOperation() override;
+
+private:
   DenseMap<Value, Value> valueVectorMap;
   std::vector<Operation *> toEraseOps;
-  void runOnOperation() override;
+  
   Operation *vectorizeMemrefLoad(memref::LoadOp loadOp);
   Operation *vectorizeLLVMLoad(LLVM::LoadOp loadOp);
   Operation *vectorizeMemrefStore(memref::StoreOp storeOp);
   Operation *vectorizeLLVMStore(LLVM::StoreOp storeOp);
-  Operation *vectorGeneralOp(Operation *op);
-  Operation *vectorFuncCallOp(func::CallOp funcCallOp);
+  Operation *vectorizeGeneralOp(Operation *op);
+  Operation *vectorizeFuncCallOp(func::CallOp funcCallOp);
   Operation *vectorizeScfForOp(scf::ForOp forOp);
   Operation *vectorizeScfYieldOp(scf::YieldOp yieldOp);
   Operation *vectorizeOneOperation(Operation *op);
   Value vectorizeOperand(Value operand);
   void mapValuesToVectorizedValues(Operation *op, Operation *newOp);
   void insertMap(Operation *op, Operation *newOp);
-  void wrapvectoriedBlockWithScfFor(gpu::GPUFuncOp gpuFunc);
   void convertScfParallelToScfFor(scf::ParallelOp parallelOp);
   void convertGPUToNPU(gpu::GPUFuncOp gpuFunc);
   scf::ForOp replaceOldScfForWithNewIterArgs(scf::ForOp oldForOp, ArrayRef<Value> newIterArgs);
-  void convertToLLVM();
-  void convertModule(ModuleOp m);
   bool shouldVectorize(Operation *op);
   bool shouldVectorizeMemrefLoadOp(memref::LoadOp loadOp);
   bool opARelatedWithValueB(Operation *opA, Value valueB) const;
@@ -309,7 +310,7 @@ Operation *ConvertPolygeistToNPUPass::vectorizeMemrefLoad(memref::LoadOp loadOp)
   }
 
   ICT_DEBUG("ConvertPolygeistToNPU:vectorizeMemrefLoad(): process loadOp: \n");
-  loadOp.dump();
+  ICT_DEBUG(*loadOp.getOperation());
   ICT_DEBUG(
       "ConvertPolygeistToNPU:vectorizeMemrefLoad(): process loadOp: end\n");
 
@@ -515,7 +516,7 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
 
           ICT_ERROR("ConvertPolygeistToNPUPass::vectorizeOperand(): "
                     "results of `scf.for` should be updated previously!\n");
-          scfForOp->dump();
+          ICT_ERROR(*scfForOp.getOperation());
           exit(-1);
         } else if(auto gpuFuncOp = dyn_cast<gpu::GPUFuncOp>(parentOp)) {
           // is gpu.func's block argument, i.e. is function argument.
@@ -526,7 +527,7 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
           ICT_DEBUG("ConvertPolygeistToNPUPass::vectorizeOperand(): "
                     "block argument in gpu.func\n");
           ICT_DEBUG("current operand: ");
-          operand.dump();
+          ICT_DEBUG(operand);
 
           OpBuilder builder(operand.getContext());
           // set insert pointer to the gpuFuncOp's entry block.
@@ -535,7 +536,6 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
           auto vectorType = VectorType::get({vectorizeSize}, operand.getType());
           auto broadCastOp = builder.create<vector::BroadcastOp>(loc, vectorType, operand);
           valueVectorMap[operand] = broadCastOp->getResults()[0];
-          broadCastOp.dump();
           return broadCastOp;
         } else {
           ICT_ERROR("ConvertPolygeistToNPUPass::vectorizeOperand(): "
@@ -585,12 +585,12 @@ Value ConvertPolygeistToNPUPass::vectorizeOperand(Value operand) {
   }
 }
 
-Operation *ConvertPolygeistToNPUPass::vectorGeneralOp(Operation *op) {
-  ICT_DEBUG("ConvertPolygeistToNPU:vectorGeneralOp(): current operation:\n");
-  op->dump();
-  ICT_DEBUG("ConvertPolygeistToNPU:vectorGeneralOp(): current operation: end\n");
+Operation *ConvertPolygeistToNPUPass::vectorizeGeneralOp(Operation *op) {
+  ICT_DEBUG("ConvertPolygeistToNPU:vectorizeGeneralOp(): current operation:\n");
+  ICT_DEBUG(*op);
+  ICT_DEBUG("ConvertPolygeistToNPU:vectorizeGeneralOp(): current operation: end\n");
   if(!shouldVectorize(op)) {
-    ICT_DEBUG("ConvertPolygeistToNPU:vectorGeneralOp(): op is in a "
+    ICT_DEBUG("ConvertPolygeistToNPU:vectorizeGeneralOp(): op is in a "
               "reduction pattern, should not vectorize.\n");
     return op;
   }
@@ -618,19 +618,19 @@ Operation *ConvertPolygeistToNPUPass::vectorGeneralOp(Operation *op) {
                            vectorOperands, vectorTypes, op->getAttrs());
   insertMap(op, vecOp);
   op->replaceAllUsesWith(vecOp);
-  ICT_DEBUG("ConvertPolygeistToNPU:vectorGeneralOp(): new operation:\n");
-  vecOp->dump();
-  ICT_DEBUG("ConvertPolygeistToNPU:vectorGeneralOp(): new operation: end\n");
+  ICT_DEBUG("ConvertPolygeistToNPU:vectorizeGeneralOp(): new operation:\n");
+  ICT_DEBUG(*vecOp);
+  ICT_DEBUG("ConvertPolygeistToNPU:vectorizeGeneralOp(): new operation: end\n");
   return vecOp;
 }
 
-Operation *ConvertPolygeistToNPUPass::vectorFuncCallOp(func::CallOp funcCallOp) {
+Operation *ConvertPolygeistToNPUPass::vectorizeFuncCallOp(func::CallOp funcCallOp) {
   llvm::StringRef funcName = funcCallOp.getCallee();
   // Now, here should have no func call. If there is, report error, check it.
   // (Most likely it's because of an CUDA math API call that hasn't been
   // processed yet.)
-  ICT_ERROR("ConvertPolygeistToNPU:vectorFuncCallOp(): there is a func call! Check it: \n");
-  funcCallOp.dump();
+  ICT_ERROR("ConvertPolygeistToNPU:vectorizeFuncCallOp(): there is a func call! Check it: \n");
+  ICT_ERROR(*funcCallOp.getOperation());
   exit(-1);
 }
 
@@ -691,7 +691,7 @@ Operation *ConvertPolygeistToNPUPass::vectorizeScfForOp(scf::ForOp forOp) {
   auto newForOp = replaceOldScfForWithNewIterArgs(forOp, vectorizedInits);
 
   ICT_DEBUG("ConvertPolygeistToNPU::vectorizeScfForOp: newForOp is:\n");
-  newForOp->dump();
+  ICT_DEBUG(*newForOp.getOperation());
   ICT_DEBUG("\n");
 
   return newForOp;
@@ -719,52 +719,33 @@ Operation *ConvertPolygeistToNPUPass::vectorizeScfYieldOp(scf::YieldOp yieldOp) 
 }
 
 Operation *ConvertPolygeistToNPUPass::vectorizeOneOperation(Operation *op) {
-  // assert(!isa<vector::TransferReadOp>(op) &&
-  //       "vector.transfer_read cannot be further vectorized");
-  // assert(!isa<vector::TransferWriteOp>(op) &&
-  //       "vector.transfer_write cannot be further vectorized");
+  // This op has been already vectorized, just return.
   if (isa<vector::TransferReadOp, vector::TransferWriteOp, vector::BroadcastOp>(op) ||
       isa<npu::VReduceF32Op>(op))
     return op;
 
-  // Now, only process vectorization of memref.load, memref.store, addf.
-  if (auto loadOp = llvm::dyn_cast<memref::LoadOp>(op)) 
-    return vectorizeMemrefLoad(loadOp);
-  if (auto storeOp = llvm::dyn_cast<memref::StoreOp>(op))
-    return vectorizeMemrefStore(storeOp);
-  if (auto loadOp = llvm::dyn_cast<LLVM::LoadOp>(op))
-    return vectorizeLLVMLoad(loadOp);
-  if (auto storeOp = llvm::dyn_cast<LLVM::StoreOp>(op))
-    return vectorizeLLVMStore(storeOp);
-  
-  if (isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
-          arith::MaxNumFOp, arith::MinNumFOp, arith::NegFOp, 
-          arith::CmpFOp>(op))
-    return vectorGeneralOp(op);
-  
-  if (isa<npu::SigmoidOp, npu::GeluOp>(op))
-    return vectorGeneralOp(op);
-  
-  if (auto selectOp = dyn_cast<arith::SelectOp>(op)) {
-    if (isSupportedType(selectOp.getType()))
-      return vectorGeneralOp(op);
-    return nullptr;
-  }
-  
-  if (isa<math::ExpOp, math::TanhOp, math::RsqrtOp, math::SqrtOp,
-          math::LogOp, math::AbsFOp>(op))
-    return vectorGeneralOp(op);
-  
-  if (isa<scf::ForOp>(op))
-    return vectorizeScfForOp(cast<scf::ForOp>(op));
+  // Now, only the following operations are supported.
+  return llvm::TypeSwitch<Operation*, Operation*>(op)
+    .Case([&](memref::LoadOp loadOp) { return vectorizeMemrefLoad(loadOp); })
+    .Case([&](memref::StoreOp storeOp) { return vectorizeMemrefStore(storeOp); })
+    .Case([&](LLVM::LoadOp loadOp) { return vectorizeLLVMLoad(loadOp); })
+    .Case([&](LLVM::StoreOp storeOp) { return vectorizeLLVMStore(storeOp); })
+    .Case([&](scf::ForOp forOp) { return vectorizeScfForOp(forOp); })
+    .Case([&](scf::YieldOp yieldOp) { return vectorizeScfYieldOp(yieldOp); })
+    .Case([&](func::CallOp callOp) { return vectorizeFuncCallOp(callOp); })
+    .Default([&](Operation *op) -> Operation* {
+      if (isa<arith::AddFOp, arith::SubFOp, arith::MulFOp, arith::DivFOp,
+              arith::MaxNumFOp, arith::MinNumFOp, arith::NegFOp, arith::CmpFOp>(op) ||
+          isa<math::ExpOp, math::TanhOp, math::RsqrtOp, math::SqrtOp,
+              math::LogOp, math::AbsFOp>(op) ||
+          isa<npu::SigmoidOp, npu::GeluOp>(op) ||
+          (isa<arith::SelectOp>(op) && isSupportedType(op->getResultTypes().front())))
+        return vectorizeGeneralOp(op);
 
-  if (isa<scf::YieldOp>(op))
-    return vectorizeScfYieldOp(cast<scf::YieldOp>(op));
-  
-  if (auto funcCallOp = dyn_cast<func::CallOp>(op))
-    return vectorFuncCallOp(funcCallOp);   // Now, should not reach here.
-
-  return nullptr;
+      ICT_DEBUG("vectorizeOneOperation(): unsupported op:\n");
+      ICT_DEBUG(*op);
+      return nullptr;
+    });
 }
 
 // Convert scf.parallel to scf.for.
@@ -857,81 +838,6 @@ void ConvertPolygeistToNPUPass::convertGPUToNPU(gpu::GPUFuncOp gpuFunc) {
   for (Operation *op : llvm::reverse(toErase)) {
     op->erase();
   }
-}
-
-// Convert block dim to scf.for loop wrapper.
-// WARNNING:: Here is hard coding now! onlu for the simple vecadd case.
-void ConvertPolygeistToNPUPass::wrapvectoriedBlockWithScfFor(gpu::GPUFuncOp gpuFunc) {
-  // Get kernel dim info: now mainly block dim.
-  // Now, for vecadd example, just consider blockDimX.
-  auto blockDimX = gpuFunc.getKnownBlockSize(gpu::Dimension::x);
-  if(!blockDimX.has_value()) {
-    ICT_ERROR("ConvertPolygeistToNPU:wrapvectoriedBlockWithScfFor(): blockDimX is not set!\n");
-    exit(-1);
-  }
-
-  // create a scf.for op to wrap the second block.
-  OpBuilder builder(gpuFunc);
-  Block *entryBlock = &gpuFunc.getBody().front();
-
-  auto terminator = entryBlock->getTerminator();
-  CHECK_NULLPTR(terminator);
-
-  // build scf.for op.
-  builder.setInsertionPointToEnd(entryBlock);
-  auto loc = entryBlock->front().getLoc();
-  Value lowerBound = builder.create<arith::ConstantIndexOp>(loc, 0);
-  Value upperBound = builder.create<arith::ConstantIndexOp>(loc, blockDimX.value());
-  Value step = builder.create<arith::ConstantIndexOp>(loc, vectorizeSize);
-  auto forOp = builder.create<scf::ForOp>(loc, lowerBound, upperBound, step);
-  builder.clone(*terminator);
-  builder.setInsertionPointToStart(forOp.getBody());
-
-  // Clone the operations in the entry block to the scf.for block.
-  std::vector<Operation *> toErase;
-  IRMapping mapping;
-  for(Operation &op : entryBlock->getOperations()) {
-    toErase.push_back(&op);
-    if(terminator == &op) {
-      break;
-    }
-    builder.clone(op, mapping);
-  }
-  // delete original operations.
-  for(Operation *op : llvm::reverse(toErase)) {
-    op->erase();
-  }
-
-  // Replace and delete gpu.thread_id x.
-  forOp->walk([&](gpu::ThreadIdOp gpuThreadIdOp) {
-    if(gpuThreadIdOp.getDimension() == gpu::Dimension::x) {
-      Value newOffset = forOp.getInductionVar();
-      gpuThreadIdOp.replaceAllUsesWith(newOffset);
-      gpuThreadIdOp.erase();
-    }
-  });
-
-  // delete other gpu.thread_id ops.
-  gpuFunc.walk([&](gpu::ThreadIdOp gpuThreadIdOp) {
-    ICT_DEBUG("ConvertPolygeistToNPU:wrapvectoriedBlockWithScfFor(): delete gpu.thread_id op\n");
-    gpuThreadIdOp.dump();
-    gpuThreadIdOp.erase();
-  });
-
-  // delete gpu.block_dim ops.
-  gpuFunc.walk([&](gpu::BlockDimOp gpuBlockDimOp) {
-    ICT_DEBUG("ConvertPolygeistToNPU:wrapvectoriedBlockWithScfFor(): delete gpu.block_dim op\n");
-    gpuBlockDimOp.dump();
-    gpuBlockDimOp.erase();
-  });
-
-  gpuFunc.walk([&](gpu::GridDimOp gpuGridDimOp) {
-    ICT_DEBUG("ConvertPolygeistToNPU:wrapvectoriedBlockWithScfFor(): delete gpu.grid_dim op\n");
-    gpuGridDimOp.dump();
-    gpuGridDimOp.erase();
-  });
-
-  // block_id op should be keeped.
 }
 
 Type myConvertMemrefElementTypeForLLVMPointer(
@@ -1139,154 +1045,15 @@ struct CAtomicRMWOpLowering : public CLoadStoreOpLowering<memref::AtomicRMWOp> {
 /// Appends the patterns lowering operations from the Memref dialect to the LLVM
 /// dialect using the C-style type conversion, i.e. converting memrefs to
 /// pointer to arrays of arrays.
-static void
-populateCStyleMemRefLoweringPatterns(RewritePatternSet &patterns,
-                                     LLVMTypeConverter &typeConverter) {
-  patterns.add<CLoadOpLowering, CStoreOpLowering,
-               CAtomicRMWOpLowering>(typeConverter);
-}
+// static void
+// populateCStyleMemRefLoweringPatterns(RewritePatternSet &patterns,
+//                                      LLVMTypeConverter &typeConverter) {
+//   patterns.add<CLoadOpLowering, CStoreOpLowering,
+//                CAtomicRMWOpLowering>(typeConverter);
+// }
 
 void populatePolygeistToLLVMConversionPatterns(LLVMTypeConverter &converter,
                                                RewritePatternSet &patterns);
-
-void ConvertPolygeistToNPUPass::convertModule(ModuleOp m) {
-  const auto &dataLayoutAnalysis = getAnalysis<DataLayoutAnalysis>();
-  LowerToLLVMOptions options(&getContext(),
-                               dataLayoutAnalysis.getAtOrAbove(m));
-  options.useBarePtrCallConv = false;
-  options.dataLayout = llvm::DataLayout("e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128");
-  options.useOpaquePointers = false;
-
-  LLVMTypeConverter converter(&getContext(), options, &dataLayoutAnalysis);
-  converter.addConversion([&](MemRefType type) -> std::optional<Type> {
-    auto elementType = myConvertMemrefElementTypeForLLVMPointer(type, converter);
-    if(!elementType) {
-      return Type();
-    }
-
-    // NPU func(Here represent as GPU func) ptr arguments' memory space is 1(i.e.__gm__)
-    // return LLVM::LLVMPointerType::get(type.getContext(), elementType, 1);
-    return LLVM::LLVMPointerType::get(type.getContext(), type.getMemorySpaceAsInt());
-  });
-
-  {
-    // Lowering scf to cf dialect.
-    RewritePatternSet patterns(&getContext());
-    populateSCFToControlFlowConversionPatterns(patterns);
-
-    LLVMConversionTarget target(getContext());
-    target.addLegalDialect<::mlir::cf::ControlFlowDialect>();
-    target.addLegalDialect<::mlir::gpu::GPUDialect>();
-    target.addLegalDialect<::mlir::arith::ArithDialect>();
-
-    target.addIllegalDialect<::mlir::scf::SCFDialect>();
-    if (failed(applyPartialConversion(m, target, std::move(patterns)))) {
-      ICT_ERROR("ConvertPolygeistToNPU:convertModule(): lowering scf to cf:: applyPartialConversion failed!\n");
-      exit(-1);
-    }
-  }
-
-  {
-    // Lowering GPUFuncOp, ControlFlow dialect and arith dialect to LLVM dialect.
-    RewritePatternSet patterns(&getContext());
-    LLVMTypeConverter gpuFuncConverter(&getContext());
-    gpuFuncConverter.addConversion([&](MemRefType type) -> std::optional<Type> {
-      auto elementType = myConvertMemrefElementTypeForLLVMPointer(type, gpuFuncConverter);
-      if(!elementType) {
-        return Type();
-      }
-
-      // addrspace: 
-      //    1 -> 1 (__gm__ -> __gm__)
-      //    5 -> 6 (__shared__ -> UB)
-      if(type.getMemorySpaceAsInt() == 5) {
-        return LLVM::LLVMPointerType::get(type.getContext(), 6);
-      }
-      else {
-        return LLVM::LLVMPointerType::get(type.getContext(), 1);
-      }
-    });
-
-    LLVMTypeConverter partPolygeistConverter(&getContext());
-    partPolygeistConverter.addConversion([&](MemRefType type) -> std::optional<Type> {
-      auto elementType = myConvertMemrefElementTypeForLLVMPointer(type, gpuFuncConverter);
-      if (!elementType) {
-        return Type();
-      }
-      if(type.getMemorySpaceAsInt() == 0)
-        return LLVM::LLVMPointerType::get(type.getContext(), 6);
-      if(type.getMemorySpaceAsInt() == 5)
-        return LLVM::LLVMPointerType::get(type.getContext(), 6);
-      else if(type.getMemorySpaceAsInt() == 6)
-        return LLVM::LLVMPointerType::get(type.getContext(), 6);
-      else {
-        ICT_ERROR("ConvertPolygeistToNPU:runOnOperation(): "
-                  "type.getMemorySpaceAsInt() != 0, 5 or 6\n");
-        ICT_ERROR("type.getMemorySpaceAsInt(): " << type.getMemorySpaceAsInt() << "\n");
-        exit(-1);
-      }
-    });
-
-    populateCStyleMemRefLoweringPatterns(patterns, gpuFuncConverter);
-    populatePartPolygeistToLLVMPatterns(patterns, partPolygeistConverter);
-    populateGPUFuncToLLVMPatterns(patterns, gpuFuncConverter, "cuda");
-    cf::populateControlFlowToLLVMConversionPatterns(gpuFuncConverter, patterns);
-    arith::populateArithToLLVMConversionPatterns(gpuFuncConverter, patterns);
-    
-    LLVMConversionTarget target(getContext());
-    target.addLegalDialect<::mlir::LLVM::LLVMDialect>();
-    target.addLegalDialect<::mlir::gpu::GPUDialect>();
-    
-    target.addIllegalDialect<::mlir::cf::ControlFlowDialect>();
-    target.addIllegalDialect<::mlir::arith::ArithDialect>();
-    target.addIllegalOp<gpu::GPUFuncOp>();
-    if (failed(applyPartialConversion(m, target, std::move(patterns)))) {
-      ICT_ERROR("ConvertPolygeistToNPU:convertModule(): lowering to llvm:: applyPartialConversion failed!\n");
-      exit(-1);
-    }
-  }
-
-  {
-    // Lowering other ops of GPU dialect to NVVM dialect.
-    RewritePatternSet patterns(&getContext());
-
-    populateGpuToNVVMConversionPatterns(converter, patterns);
-    
-    LLVMConversionTarget target(getContext());
-    target.addLegalDialect<::mlir::NVVM::NVVMDialect>();
-    
-    target.addIllegalDialect<gpu::GPUDialect>();
-    target.addLegalOp<gpu::YieldOp, gpu::GPUModuleOp, gpu::ModuleEndOp>();
-    if (failed(applyPartialConversion(m, target, std::move(patterns)))) {
-      ICT_ERROR("ConvertPolygeistToNPU:convertModule(): lowering gpu to nvvm:: "
-                "applyPartialConversion failed!\n");
-      exit(-1);
-    }
-  }
-}
-
-// This function first put the gpu module's region to a new temp MLIR module,
-// then proecss the new MLIR module, ensure that convertModule() process the 
-// `clean` new MLIR module.
-
-// Now: it is the same as the ConvertPolygeistToLLVM pass.
-void ConvertPolygeistToNPUPass::convertToLLVM() {
-  ModuleOp m = getOperation();
-  std::vector<mlir::gpu::GPUModuleOp> gpuModules;
-  m->walk([&](mlir::gpu::GPUModuleOp gpum) { gpuModules.push_back(gpum); });
-
-  for(auto gpuModule : gpuModules) {
-    mlir::ModuleOp tmpModule(
-        mlir::ModuleOp::create(mlir::OpBuilder(m->getContext()).getUnknownLoc()));
-
-    Block *block = &tmpModule->getRegion(0).front();
-    gpuModule->moveBefore(block, block->end());
-    convertModule(tmpModule);
-    block = &m->getRegion(0).front();
-    gpuModule->moveBefore(block, block->end());
-    tmpModule.erase();
-  }
-}
 
 static LogicalResult processBlockReduceOps(Operation *op) {
   SmallVector<Operation*> blockReduceOps;
@@ -1378,7 +1145,7 @@ static LogicalResult processBlockReduceOps(Operation *op) {
 
 void ConvertPolygeistToNPUPass::runOnOperation() {
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): Before execute:\n");
-  getOperation()->dump();
+  ICT_DEBUG(*getOperation());
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): Before execute: end\n");
 
   /// Processing the `polygeist.block_reduce_*` opearations.
@@ -1386,7 +1153,7 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
     return signalPassFailure();
   
   ICT_DEBUG("After processBlockReduceOps(): \n");
-  getOperation()->dump();
+  ICT_DEBUG(*getOperation());
   ICT_DEBUG("end dump\n");
 
   // FIXME(wcao): Work around to filter the unsupported cases for vectorization.
@@ -1437,7 +1204,7 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   toEraseOps.clear();
 
   ICT_DEBUG("Before processing scf.if with vectorized condition: \n");
-  getOperation()->dump();
+  ICT_DEBUG(*getOperation());
   ICT_DEBUG("end dump\n");
 
   /// Processing the scf.if with vectorized condition expr.
@@ -1530,7 +1297,7 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   toEraseOps.clear();
 
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After vectorize:\n");
-  getOperation()->dump();
+  ICT_DEBUG(*getOperation());
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After vectorize: end\n");
 
   // Replace memref.alloca with addrspace 0(default) with addrspace 6(UB).
@@ -1627,12 +1394,7 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
       target.addDynamicallyLegalDialect<mlir::arith::ArithDialect>([](auto op) {
         if (isa<arith::ConstantOp>(op))
           return true;
-  
-        for (auto type : op->getOperandTypes()) {
-          if (isa<VectorType>(type))
-            return false;
-        }
-        return true;
+        return llvm::all_of(op->getOperandTypes(), [](Type type) { return !isa<VectorType>(type); });
       });
 
       target.addIllegalOp<npu::GeluOp, npu::SigmoidOp>();
@@ -1668,7 +1430,7 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
   }
 
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to NPU:\n");
-  getOperation()->dump();
+  ICT_DEBUG(*getOperation());
   ICT_DEBUG("ConvertPolygeistToNPUPass::runOnOperation(): After convert to NPU: end\n");
 }
 

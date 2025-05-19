@@ -363,20 +363,6 @@ static LogicalResult printOperation(CppEmitter &emitter,
 //   %0 = "builtin.unrealized_conversion_cast"(%1) : (index) -> i32
 //   ->
 //   %0 = %1; (%1 has been converted to i32)
-// static LogicalResult
-// printBuiltinUnrealizedConversionOp(CppEmitter &emitter,
-//                                    UnrealizedConversionCastOp operation) {
-//   if (failed(emitter.emitAssignPrefix(*operation)))
-//     return failure();
-//   raw_ostream &os = emitter.ostream();
-//   os << "(";
-//   emitter.emitType(operation.getLoc(), operation->getResult(0).getType()); //
-//   require add type cast same to the operation's type os << ")"; if
-//   (failed(emitter.emitOperands(*operation)))
-//     return failure();
-//   return success();
-// }
-
 template <typename OpTy>
 LogicalResult printCStyleCastOp(CppEmitter &emitter, OpTy operation) {
   if (failed(emitter.emitAssignPrefix(*operation)))
@@ -832,17 +818,14 @@ static LogicalResult printLLVMGEPOp(CppEmitter &emitter,
     if (failed(emitter.emitType(llvmGEPOp.getLoc(), ptrType)))
       return failure();
 
-    os << " " << emitter.getOrCreateName(llvmGEPOp.getRes());
-    os << " = ";
-    // Here, has print: __gm__ float *%4 =
+    os << " " << emitter.getOrCreateName(llvmGEPOp.getRes()) << " = ";
 
     os << "(";
     if (failed(emitter.emitType(llvmGEPOp.getLoc(), ptrType)))
       return failure();
     os << ") ";
-    // Here, has print: __gm__ float *%4 = (__gm__ float *)
 
-    llvm::dbgs() << "\nICT_DEBUG(): " << llvmGEPOp << "\n";
+    LLVM_DEBUG(llvm::dbgs() << "\nICT_DEBUG(): " << llvmGEPOp << "\n");
     auto indices = llvmGEPOp.getRawConstantIndices();
 
     assert(llvmGEPOp.getElemType().has_value());
@@ -858,9 +841,9 @@ static LogicalResult printLLVMGEPOp(CppEmitter &emitter,
 
     for (auto index : indices) {
       assert(elemType != nullptr);
-      llvm::dbgs() << "\tindex is " << index << "\n"
-                   << "\telemType is " << elemType << "\n"
-                   << "\toffset is " << offset << "\n";
+      LLVM_DEBUG(llvm::dbgs() << "\tindex is " << index << "\n"
+                              << "\telemType is " << elemType << "\n"
+                              << "\toffset is " << offset << "\n");
 
       bool isDynamic = (index == LLVM::GEPOp::kDynamicIndex);
 
@@ -891,14 +874,10 @@ static LogicalResult printLLVMGEPOp(CppEmitter &emitter,
     }
 
     if (offset > 0) {
-      llvm::dbgs() << "\toffset = " << offset << "\n";
+      LLVM_DEBUG(llvm::dbgs() << "\toffset = " << offset << "\n");
       os << " + " << offset;
     }
     os << ")";
-
-    //   if (failed(emitter.emitAddLikeOperands(*(llvmGEPOp.getOperation()))))
-    //     return failure();
-    //   // Here, has print: __gm__ float *%4 = (__gm__ float *)%0 + %3;
 
     return success();
   }
@@ -1060,7 +1039,7 @@ static LogicalResult printNPUOp(CppEmitter &emitter,
         return failure();
     }
   }
-  // os << "copy_gm_to_ubuf((__ubuf__ ";   // callee name
+
   os << "__memcpy("; // callee name
 
   auto movType = movOutToUBOp.getRes().getType(); // Res type is vector<Nxf32>
@@ -1072,19 +1051,9 @@ static LogicalResult printNPUOp(CppEmitter &emitter,
 
   auto elemType =
       vecType.getElementType(); // vector's element type, such as float
-  // if(failed(emitter.emitType(movOutToUBOp.getLoc(), elemType)))
-  //   return failure();
-  // os << " *)";
-  os << emitter.getOrCreateName(movOutToUBOp.getRes());
-  // Here, has print: copy_gm_to_ubuf((__ubuf__ float *)i5,
 
-  // os << ", (__gm__ ";
-  os << ", ";
-  // if(failed(emitter.emitType(movOutToUBOp.getLoc(), elemType)))
-  //   return failure();
-  // os << " *)";
-  os << emitter.getOrCreateName(movOutToUBOp.getSrcAddr());
-  // Here, has print: copy_gm_to_ubuf((__ubuf__ float *)i5, (__gm__ float *)i4,
+  os << emitter.getOrCreateName(movOutToUBOp.getRes()) << ", "
+     << emitter.getOrCreateName(movOutToUBOp.getSrcAddr());
 
   if (vecType.getShape().size() != 1) {
     return emitError(movOutToUBOp.getLoc(),
@@ -1098,16 +1067,10 @@ static LogicalResult printNPUOp(CppEmitter &emitter,
                      "ICT_ERROR(): mov_out_to_ub's res type's numElems is not "
                      "multiple of 8!");
   }
-  // if(numElems > 256) {
-  //   return emitError(movOutToUBOp.getLoc(),
-  //                    "ICT_ERROR(): mov_out_to_ub's res type's numElems is
-  //                    larger " "than 256!");
-  // }
+
   auto burstLen = numElems * elemType.getIntOrFloatBitWidth() / 8;
-  // os << ", 0, 1, " << burstLen << ", 0, 0)";
   os << ", " << burstLen << ", GDRAM2NRAM)";
-  // Here has print:
-  //   copy_gm_to_ubuf((__ubuf__ float *)i5, (__gm__ float *)i4, 0, 1, 1, 0, 0);
+
   return success();
 }
 
@@ -1120,7 +1083,7 @@ static LogicalResult printNPUOp(CppEmitter &emitter,
 static LogicalResult printNPUOp(CppEmitter &emitter,
                                 npu::MovUBToOutOp movUBToOUTOp) {
   raw_ostream &os = emitter.ostream();
-  // os << "copy_ubuf_to_gm((__gm__ ";   // callee name
+
   os << "__memcpy("; // callee name
   // get mov_ub_to_out's element type.
   auto movType =
@@ -1132,19 +1095,9 @@ static LogicalResult printNPUOp(CppEmitter &emitter,
 
   auto elemType =
       vecType.getElementType(); // vector's element type, such as float
-  // if(failed(emitter.emitType(movUBToOUTOp.getLoc(), elemType)))
-  // return failure();
-  // os << " *)";
-  os << emitter.getOrCreateName(movUBToOUTOp.getDstAddr());
-  // Here, has print: copy_ubuf_to_gm((__gm__ float *)i9,
 
-  // os << ", (__ubuf__ ";
-  os << ", ";
-  // if(failed(emitter.emitType(movUBToOUTOp.getLoc(), elemType)))
-  //   return failure();
-  // os << " *)";
-  os << emitter.getOrCreateName(movUBToOUTOp.getValueToStore());
-  // Here, has print: copy_ubuf_to_gm((__gm__ float *)i9, (__ubuf__ float *)i8,
+  os << emitter.getOrCreateName(movUBToOUTOp.getDstAddr()) << ", "
+     << emitter.getOrCreateName(movUBToOUTOp.getValueToStore());
 
   if (vecType.getShape().size() != 1) {
     return emitError(movUBToOUTOp.getLoc(),
@@ -1158,16 +1111,11 @@ static LogicalResult printNPUOp(CppEmitter &emitter,
                      "ICT_ERROR(): mov_ub_to_out's res type's numElems is not "
                      "multiple of 8!");
   }
-  // if(numElems > 256) {
-  //   return emitError(movUBToOUTOp.getLoc(),
-  //                    "ICT_ERROR(): mov_ub_to_out's res type's numElems is
-  //                    larger " "than 256!");
-  // }
+
   auto burstLen = numElems * elemType.getIntOrFloatBitWidth() / 8;
-  // os << ", 0, 1, " << burstLen << ", 0, 0)";
+
   os << ", " << burstLen << ", NRAM2GDRAM)";
-  // Here has print:
-  //   copy_ubuf_to_gm((__gm__ float *)i9, (__ubuf__ float *)i8, 0, 1, 1, 0, 0);
+
   return success();
 }
 
@@ -1312,21 +1260,6 @@ static LogicalResult printNPUBinOp(CppEmitter &emitter, OpTy npuBinOp) {
   os << numElems << ")";
   return success();
 }
-
-// Process the npu.vadd operation:
-// %8 = "npu.vadd"(%5, %7) <{numElems = 8 : i32}> : (vector<8xf32>,
-// vector<8xf32>) -> vector<8xf32>
-// ->
-// vadd((__ubuf__ float *)i8, (__ubuf__ float *)i5, (__ubuf__ float *)i7, 1, 1,
-// 1, 1, 8, 8, 8);
-//    (add 8 elements from i5 and i7 to i8)
-// 1, 1, 1, 1, 8, 8, 8
-// uint8_t RepeatTime, uint8_t DstBlock, uint8_t SrcBlock0, uint8_t SrcBlock1,
-// uint8_t DstStride, uint8_t SrcStride0, uint8_t SrcStride1
-// repeat
-// 1次，每次有8个32B，111代表这8个32B之间是连续的，888表示大片段之间是连续的
-// vadd(dst, src1, src2, RepeatTime, DstBlock, SrcBlock0, SrcBlock1, DstStride,
-//      SrcStride0, SrcStride1)
 
 #define DEFINE_NPU_BINOP_EMITTER(OpTy)                                         \
   static LogicalResult printNPUOp(CppEmitter &emitter, npu::OpTy op) {         \
@@ -1953,8 +1886,6 @@ static LogicalResult printOperation(CppEmitter &emitter, scf::ForOp forOp) {
 
     if (auto vecType = dyn_cast<VectorType>(iterArg.getType())) {
       os << "\n";
-      // if (failed(genMoveNRam(result, iterArg)))
-      //   return failure();
     } else {
       os << "\n"
          << emitter.getOrCreateName(result) << " = "
@@ -2402,8 +2333,8 @@ CppEmitter::CppEmitter(raw_ostream &os, bool declareVariablesAtTop)
 
 void CppEmitter::createValueName(Value val, StringRef name) {
   assert(!valueMapper.count(val) && "The value already has a name!");
-  llvm::dbgs() << "\n[ICT-DEBUG]: Binding name '" << name << "' to value "
-               << val << "\n";
+  LLVM_DEBUG(llvm::dbgs() << "\n[ICT-DEBUG]: Binding name '" << name
+                          << "' to value " << val << "\n");
   valueMapper.insert(val, name.str());
 }
 
@@ -2710,7 +2641,6 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
               [&](auto op) { return printOperation(*this, op); })
           // Builtin.xx ops.
           .Case<UnrealizedConversionCastOp>([&](auto op) {
-            // return printBuiltinUnrealizedConversionOp(*this, op);
             return printCStyleCastOp(*this, op);
           })
           // LLVM ops.
@@ -2807,15 +2737,6 @@ LogicalResult CppEmitter::emitType(Location loc, Type type) {
     return success();
   }
   if (auto memrefType = dyn_cast<MemRefType>(type)) {
-    // Emit memory space.
-    // if (memrefType.getMemorySpaceAsInt() == 1) {
-    //   os << "__gm__ ";
-    // } else if (memrefType.getMemorySpaceAsInt() == 6) {
-    //   os << "__ubuf__ ";
-    // } else {
-    //   return emitError(loc, "ICT_ERROR(): cannot emit MemRef memory space: ")
-    //          << memrefType.getMemorySpaceAsInt();
-    // }
     // Emit element type.
     auto elemType = memrefType.getElementType();
     if (auto fType = dyn_cast<FloatType>(elemType)) {
@@ -2841,21 +2762,18 @@ LogicalResult CppEmitter::emitType(Location loc, Type type) {
     os << "*";
     return success();
   }
-  // Emit CCE code for llvm pointer type, example:
-  //  __gm__ float* or __ubuf__ float*
+  // Emit MLU code for llvm pointer type:
   if (auto llvmPtrType = dyn_cast<LLVM::LLVMPointerType>(type)) {
     Type elementType;
     auto addrspace = llvmPtrType.getAddressSpace();
 
-    if (addrspace == 0 || addrspace == 1) {
-      // os << "__gm__ ";
+    if (addrspace == 0) {
       if (llvmPtrType.isOpaque())
         elementType = IntegerType::get(llvmPtrType.getContext(), 8,
                                        IntegerType::Unsigned);
       else
         elementType = llvmPtrType.getElementType();
     } else if (addrspace == 6) {
-      // os << "__ubuf__ ";
       if (llvmPtrType.isOpaque())
         elementType = Float32Type::get(llvmPtrType.getContext());
       else

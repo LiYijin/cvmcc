@@ -40,6 +40,7 @@ configs = {
     'level_1_prlblem_69_sample_0_conv_transposed_2D__asymmetric_input__asymmetric_kernel': (1, 1),
     'level_1_prlblem_88_sample_0_MinGPTNewGelu': (256, 256),
     'level_1_prlblem_91_sample_0_cumsum_reverse': (1, 1),
+    'level_1_prlblem_93_sample_0_masked_cumsum': (1, 256),
     'level_1_prlblem_94_sample_0_MSELoss': (256, 256),
     'level_1_prlblem_95_sample_0_CrossEntropyLoss': (1, 128),
 }

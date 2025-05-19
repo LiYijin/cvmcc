@@ -503,8 +503,8 @@ struct SplitParallelOp : public OpRewritePattern<polygeist::GPUWrapperOp> {
       auto alternativesOp = rewriter.create<polygeist::AlternativesOp>(loc, 1);
       alternativesOp->setAttr("alternatives.type",
                               rewriter.getStringAttr("gpu_kernel"));
-      llvm::errs() << "Emitting kernel with " << atoi(blockSizeStr)
-                   << " threads\n";
+      LLVM_DEBUG(llvm::errs() << "Emitting kernel with " << atoi(blockSizeStr)
+                              << " threads\n");
       emitAlternative(atoi(blockSizeStr), alternativesOp);
       alternativesOp->setAttr("alternatives.descs",
                               rewriter.getArrayAttr(descs));
@@ -867,9 +867,11 @@ struct ParallelizeBlockOps : public OpRewritePattern<scf::ParallelOp> {
       LLVM_DEBUG(DBGS() << "ignoring non nested parallel op\n");
       return failure();
     }
-    llvm::errs() << "ParallelizeBlockOps: pop: \n";
-    pop.dump();
-    llvm::errs() << "ParallelizeBlockOps: pop: end\n";
+    
+    ICT_DEBUG("ParallelizeBlockOps: pop: \n");
+    ICT_DEBUG(pop);
+    ICT_DEBUG("ParallelizeBlockOps: pop: end\n");
+
     auto loc = pop->getLoc();
     Block *outerBlock = pop->getBlock();
     Block *innerBlock = pop.getBody();
@@ -1775,9 +1777,10 @@ struct ConvertParallelToGPU1Pass
           unrollFactors[i % gridDims] *= divisors[i];
         std::sort(unrollFactors.begin(), unrollFactors.end(),
                   [](auto a, auto b) { return a > b; });
-        for (unsigned i = 0; i < gridDims; i++)
-          llvm::errs() << unrollFactors[i] << " ";
-        llvm::errs() << "\n";
+        LLVM_DEBUG(
+          for (unsigned i = 0; i < gridDims; i++)
+            llvm::errs() << unrollFactors[i] << " ";
+          llvm::errs() << "\n");
         return unrollFactors;
       };
       auto getThreadUnrollFactors = [&](unsigned unrollFactor,
@@ -1862,19 +1865,20 @@ struct ConvertParallelToGPU1Pass
           
           threadUnrollFactors =  SmallVector<uint64_t, 1>({threadUnrollFactors[0]});
           // print block unroll factors and thread unroll factors
-          llvm::errs() << "block unroll factors: ";
-          for (unsigned i = 0; i < blockUnrollFactors.size(); i++)
-            llvm::errs() << blockUnrollFactors[i] << " ";
-          llvm::errs() << "\n";
-          llvm::errs() << "thread unroll factors: ";
-          for (unsigned i = 0; i < threadUnrollFactors.size(); i++)
-            llvm::errs() << threadUnrollFactors[i] << " ";
-          llvm::errs() << "\n";
+          LLVM_DEBUG(
+            llvm::errs() << "block unroll factors: ";
+            for (unsigned i = 0; i < blockUnrollFactors.size(); i++)
+              llvm::errs() << blockUnrollFactors[i] << " ";
+            llvm::errs() << "\n";
+            llvm::errs() << "thread unroll factors: ";
+            for (unsigned i = 0; i < threadUnrollFactors.size(); i++)
+              llvm::errs() << threadUnrollFactors[i] << " ";
+            llvm::errs() << "\n";
 
-          llvm::errs() << "dims: " << blockPop.getUpperBound().size() << "\n";
-          llvm::errs() << "ArrayRef.size(): "
-                       << ArrayRef<uint64_t>(threadUnrollFactors).size()
-                       << "\n";
+            llvm::errs() << "dims: " << blockPop.getUpperBound().size() << "\n";
+            llvm::errs() << "ArrayRef.size(): "
+                        << ArrayRef<uint64_t>(threadUnrollFactors).size()
+                        << "\n");
 
           if (threadUnrollFactors != noCoarsening &&
               isValid(threadUnrollFactors)) {
@@ -2072,7 +2076,7 @@ struct ConvertParallelToGPU1Pass
                     GPUKernelEnableCoalescingFriendlyUnroll, nullptr)
                     .failed()) {
               wrapper->emitRemark("Failed to coarsen threads");
-              llvm::errs() << "Failed to coarsen threads\n";
+              LLVM_DEBUG(llvm::errs() << "Failed to coarsen threads\n");
               succeeded = false;
             }
 
@@ -2307,7 +2311,7 @@ struct MergeGPUModulesPass
                      cloneIf(dyn_cast<LLVM::LLVMFuncOp>(&op)) ||
                      isa<gpu::ModuleEndOp>(&op))) {
           op.emitError("Unexpected global type in gpu module");
-          op.dump();
+          ICT_ERROR(op);
           assert(0);
         }
       }
@@ -2380,10 +2384,8 @@ func::FuncOp createLaunchFunc(func::FuncOp func) {
     // launchFunc.getNumArguments();
     builder.create<func::CallOp>(loc, func, ops);
     builder.create<gpu::TerminatorOp>(loc);
-    // builder.create<gpu::ReturnOp>(loc);
-    // builder.create<arith::ConstantIndexOp>(loc, 1);
-    // launchFunc->dump();
-    return launchFunc;      
+
+    return launchFunc;
 }
 
 struct GetGPUModulesPass
@@ -2400,7 +2402,6 @@ struct GetGPUModulesPass
         auto launchFunc = createLaunchFunc(func);
         symbolTable.insert(launchFunc, insertPt);
     });
-    // m->dump();
   }
 };
 
@@ -2409,9 +2410,10 @@ struct GetGPUModulesPass
 struct WrapAndReplaceBarrierPass
     : public WrapAndReplaceBarrierPassBase<WrapAndReplaceBarrierPass> {
   void runOnOperation() override {
-    llvm::errs() << "WrapAndReplaceBarrierPass::runOnOperation(): before execute: \n";
-    getOperation()->dump();
-    llvm::errs() << "WrapAndReplaceBarrierPass::runOnOperation(): before execute: end\n";
+    ICT_DEBUG("WrapAndReplaceBarrierPass::runOnOperation(): before execute: \n");
+    ICT_DEBUG(*getOperation());
+    ICT_DEBUG("WrapAndReplaceBarrierPass::runOnOperation(): before execute: end\n");
+    
     auto m = getOperation();
 
     // get kernel function.
@@ -2589,9 +2591,9 @@ struct WrapAndReplaceBarrierPass
       });
 
     }
-    llvm::errs() << "WrapAndReplaceBarrierPass::runOnOperation(): after execute: \n";
-    getOperation()->dump();
-    llvm::errs() << "WrapAndReplaceBarrierPass::runOnOperation(): after execute: end\n";
+    ICT_DEBUG("WrapAndReplaceBarrierPass::runOnOperation(): after execute: \n");
+    ICT_DEBUG(*getOperation());
+    ICT_DEBUG("WrapAndReplaceBarrierPass::runOnOperation(): after execute: end\n");
   }
 };
 
