@@ -68,3 +68,12 @@ from .custom_ops import matmul_lower_triu_mlu
 from .custom_ops import instance_norm_mlu
 from .custom_ops import avg_pool1d_mlu
 from .custom_ops import avg_pool3d_mlu
+from .custom_ops import group_norm_mlu
+from .custom_ops import conv_std_2d_asymm_inp_sq_mlu
+from .custom_ops import conv_std_2d_asymm_inp_asymm_mlu
+from .custom_ops import conv_std_2d_sq_inp_asymm_mlu
+from .custom_ops import conv_transposed_2d_sq_inp_sq_mlu
+from .custom_ops import conv_transposed_2d_asymm_inp_sq_mlu
+from .custom_ops import conv_std_2d_sq_inp_sq_mlu
+from .custom_ops import conv_transposed_2d_sq_inp_asymm_mlu
+from .custom_ops import conv_pointwise_2d_mlu

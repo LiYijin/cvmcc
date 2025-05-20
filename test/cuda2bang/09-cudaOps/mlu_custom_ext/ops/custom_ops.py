@@ -209,3 +209,30 @@ def avg_pool1d_mlu(x:Tensor):
 
 def avg_pool3d_mlu(input:Tensor):
     return torch.ops.mlu_custom_ext.avg_pool3d_mlu(input,)
+
+def group_norm_mlu(input:Tensor,gamma:Tensor,beta:Tensor,):
+    return torch.ops.mlu_custom_ext.group_norm_mlu(input,gamma,beta,)
+
+def conv_std_2d_asymm_inp_sq_mlu(input:Tensor,weight:Tensor,bias:Tensor,):
+    return torch.ops.mlu_custom_ext.conv_std_2d_asymm_inp_sq_mlu(input,weight,bias,)
+
+def conv_std_2d_asymm_inp_asymm_mlu(input:Tensor,weight:Tensor,bias:Tensor,):
+    return torch.ops.mlu_custom_ext.conv_std_2d_asymm_inp_asymm_mlu(input,weight,bias,)
+
+def conv_std_2d_sq_inp_asymm_mlu(input:Tensor,weight:Tensor,bias:Tensor,):
+    return torch.ops.mlu_custom_ext.conv_std_2d_sq_inp_asymm_mlu(input,weight,bias,)
+
+def conv_transposed_2d_sq_inp_sq_mlu(input:Tensor,weight:Tensor,):
+    return torch.ops.mlu_custom_ext.conv_transposed_2d_sq_inp_sq_mlu(input,weight,)
+
+def conv_transposed_2d_asymm_inp_sq_mlu(input:Tensor,weight:Tensor,):
+    return torch.ops.mlu_custom_ext.conv_transposed_2d_asymm_inp_sq_mlu(input,weight,)
+
+def conv_std_2d_sq_inp_sq_mlu(input:Tensor,weight:Tensor,bias:Tensor,):
+    return torch.ops.mlu_custom_ext.conv_std_2d_sq_inp_sq_mlu(input,weight,bias,)
+
+def conv_transposed_2d_sq_inp_asymm_mlu(input:Tensor,weight:Tensor,):
+    return torch.ops.mlu_custom_ext.conv_transposed_2d_sq_inp_asymm_mlu(input,weight,)
+
+def conv_pointwise_2d_mlu(x:Tensor,weight:Tensor,bias:Tensor,):
+    return torch.ops.mlu_custom_ext.conv_pointwise_2d_mlu(x,weight,bias,)

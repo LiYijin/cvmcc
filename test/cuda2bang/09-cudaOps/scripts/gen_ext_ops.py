@@ -41,7 +41,6 @@ configs = {
     'level_1_prlblem_69_sample_0_conv_transposed_2D__asymmetric_input__asymmetric_kernel': (1, 1),
     'level_1_prlblem_88_sample_0_MinGPTNewGelu': (256, 256),
     'level_1_prlblem_91_sample_0_cumsum_reverse': (1, 1),
-    'level_1_prlblem_93_sample_0_masked_cumsum': (1, 256),
     'level_1_prlblem_94_sample_0_MSELoss': (256, 256),
     'level_1_prlblem_95_sample_0_CrossEntropyLoss': (1, 128),
 }
@@ -55,10 +54,18 @@ cast_types = [
     'level_1_prlblem_46_sample_0_Average_Pooling_3D',
     'level_1_prlblem_51_sample_0_Argmax_over_a_dimension',
     'level_1_prlblem_52_sample_0_Argmin_over_a_dimension',
+    'level_1_prlblem_55_sample_0_conv_std_2d_asymm_inp_sq',
+    'level_1_prlblem_56_sample_0_conv_std_2d_asymm_inp_asymm',
+    'level_1_prlblem_62_sample_0_conv_std_2d_sq_inp_asymm',
+    'level_1_prlblem_63_sample_0_conv_std_2d_sq_inp_sq_kernel',
+    'level_1_prlblem_65_sample_0_conv_transposed_2D_sq_inp_asymmetric_kernel',
     'level_1_prlblem_54_sample_0_conv_standard_3D__square_input__square_kernel',
+    'level_1_prlblem_57_sample_0_conv_transposed_2D_sq_inp_sq_kernel',
     'level_1_prlblem_66_sample_0_conv_standard_3D__asymmetric_input__asymmetric_kernel',
     'level_1_prlblem_69_sample_0_conv_transposed_2D__asymmetric_input__asymmetric_kernel',
+    'level_1_prlblem_71_sample_0_conv_transposed_2D_asymmetric_inp_sq_kernel',
     'level_1_prlblem_78_sample_0_conv_transposed_2D_asymmetric_input_asymmetric_kernel___padded__',
+    'level_1_prlblem_87_sample_0_conv_pointwise_2D_kernel',
 ]
 
 def generate_op(cu_file):

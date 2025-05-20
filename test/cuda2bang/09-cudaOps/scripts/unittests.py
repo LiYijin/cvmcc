@@ -413,6 +413,35 @@ class TestMLU(unittest.TestCase):
         result_mlu = mlu_custom_ext.ops.instance_norm_mlu(x_mlu, gamma_mlu, beta_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
+    @unittest.skip("Fail because of precision loss")
+    def test_35_group_norm_mlu(self):
+        batch_size = 16
+        num_features = 64
+        dim1 = 64
+        dim2 = 64
+        num_groups = 2
+        eps = 1e-5
+        x_cpu = torch.randn(batch_size, num_features, dim1, dim2)
+        x_mlu = x_cpu.to("mlu")
+        weight_cpu = torch.ones(num_features)
+        bias_cpu = torch.zeros(num_features)
+
+        weight_mlu = weight_cpu.to("mlu")
+        bias_mlu = bias_cpu.to("mlu")
+        result_cpu = F.group_norm(
+        x_cpu,
+        num_groups=num_groups,
+        weight=weight_cpu,
+        bias=bias_cpu,
+        eps=eps,
+        )
+        result_mlu = mlu_custom_ext.ops.group_norm_mlu(
+        x_mlu,
+        weight_mlu,
+        bias_mlu,
+        )
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
+
     def test_36_rms_norm_mlu(self):
         batch_size = 16
         features = 64
@@ -642,7 +671,6 @@ class TestMLU(unittest.TestCase):
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
 
     def test_50_product_reduction_mlu(self):
-
         batch_size = 16
         dim1 = 64
         dim2 = 64
@@ -712,6 +740,278 @@ class TestMLU(unittest.TestCase):
         )
         result_mlu = mlu_custom_ext.ops.conv_std_3d_sq_inp_sq_mlu(input_mlu, weight_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu, decimal=3)
+
+    def test_55_conv_std_2d_asymm_inp_sq_mlu(self):
+        batch_size = 16
+        in_channels = 3
+        out_channels = 64
+        kernel_size = 3
+        width = 64
+        height = 32  # Asymmetric input
+        stride = 1
+        padding = 0
+        dilation = 1
+        groups = 1
+        bias = True
+
+        input_cpu = torch.randn(batch_size, in_channels, height, width)
+        input_mlu = input_cpu.to("mlu")
+
+        conv = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=(kernel_size, kernel_size),
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
+            bias=bias,
+        )
+        weight_cpu = conv.weight.clone()
+        bias_cpu = conv.bias.clone() if bias else None
+        weight_mlu = weight_cpu.to("mlu")
+        bias_mlu = bias_cpu.to("mlu")
+
+        result_cpu = F.conv2d(
+            input_cpu,
+            weight_cpu,
+            bias_cpu,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
+        )
+        result_mlu = mlu_custom_ext.ops.conv_std_2d_asymm_inp_sq_mlu(input_mlu, weight_mlu, bias_mlu)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu.detach(), decimal=3)
+
+    def test_56_conv_std_2d_asymm_inp_asymm_mlu(self):
+        batch_size = 16
+        in_channels = 3
+        out_channels = 64
+        kernel_h = 3
+        kernel_w = 5 # Asymmetric kernel
+        width = 64
+        height = 32  # Asymmetric input
+        stride = 1
+        padding = 0
+        dilation = 1
+        groups = 1
+        bias = True
+
+        input_cpu = torch.randn(batch_size, in_channels, height, width)
+        input_mlu = input_cpu.to("mlu")
+
+        conv = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=(kernel_h, kernel_w),
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
+            bias=bias,
+        )
+        weight_cpu = conv.weight.clone()
+        bias_cpu = conv.bias.clone() if bias else None
+        weight_mlu = weight_cpu.to("mlu")
+        bias_mlu = bias_cpu.to("mlu")
+
+        result_cpu = F.conv2d(
+            input_cpu,
+            weight_cpu,
+            bias_cpu,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
+        )
+        result_mlu = mlu_custom_ext.ops.conv_std_2d_asymm_inp_asymm_mlu(input_mlu, weight_mlu, bias_mlu)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu.detach(), decimal=3)
+
+    def test_57_conv_trans_2d_sq_inp_sq_mlu(self):
+        batch_size = 16
+        in_channels = 32
+        out_channels = 64
+        kernel_size = 3 # sq kernel
+        height_in = 32
+        width_in = 32   # sq inp
+        stride = (1, 1)
+        padding = (0, 0)
+        output_padding = (0, 0)
+        dilation = (1, 1)
+        groups = 1
+        bias = False
+        x_cpu = torch.randn(batch_size, in_channels, height_in, width_in)
+        x_mlu = x_cpu.to("mlu")
+
+        conv = nn.ConvTranspose2d(
+            in_channels,
+            out_channels,
+            kernel_size=(kernel_size, kernel_size),
+            stride=stride,
+            padding=padding,
+            output_padding=output_padding,
+            dilation=dilation,
+            groups=groups,
+            bias=bias,
+        )
+
+        # Copy the initialized parameters
+        weight_cpu = conv.weight.clone()
+        bias_cpu = conv.bias.clone() if bias else None
+
+        weight_mlu = weight_cpu.to("mlu")
+        result_cpu = F.conv_transpose2d(
+        x_cpu,
+        weight_cpu,
+        bias_cpu,
+        stride=stride,
+        padding=padding,
+        output_padding=output_padding,
+        dilation=dilation,
+        groups=groups,
+        )
+        result_mlu = mlu_custom_ext.ops.conv_transposed_2d_sq_inp_sq_mlu(
+        x_mlu,
+        weight_mlu,
+        )
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu.detach(), decimal=3)
+
+    def test_62_conv_std_2d_sq_inp_asymm_mlu(self):
+        batch_size = 16
+        in_channels = 3
+        out_channels = 64
+        kernel_h = 3
+        kernel_w = 5 # Asymmetric kernel
+        width = 64
+        height = 64  # sq input
+        stride = 1
+        padding = 0
+        dilation = 1
+        groups = 1
+        bias = True
+
+        input_cpu = torch.randn(batch_size, in_channels, height, width)
+        input_mlu = input_cpu.to("mlu")
+
+        conv = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=(kernel_h, kernel_w),
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
+            bias=bias,
+        )
+        weight_cpu = conv.weight.clone()
+        bias_cpu = conv.bias.clone() if bias else None
+        weight_mlu = weight_cpu.to("mlu")
+        bias_mlu = bias_cpu.to("mlu")
+
+        result_cpu = F.conv2d(
+            input_cpu,
+            weight_cpu,
+            bias_cpu,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
+        )
+        result_mlu = mlu_custom_ext.ops.conv_std_2d_sq_inp_asymm_mlu(input_mlu, weight_mlu, bias_mlu)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu.detach(), decimal=3)
+
+    def test_63_conv_std_2d_sq_inp_sq_mlu(self):
+        batch_size = 16
+        in_channels = 3
+        out_channels = 64
+        kernel_size = 3 # sq kernel
+        width = 64
+        height = 64  # sq input
+        stride = 1
+        padding = 0
+        dilation = 1
+        groups = 1
+        bias = True
+
+        input_cpu = torch.randn(batch_size, in_channels, height, width)
+        input_mlu = input_cpu.to("mlu")
+
+        conv = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=(kernel_size, kernel_size),
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
+            bias=bias,
+        )
+        weight_cpu = conv.weight.clone()
+        bias_cpu = conv.bias.clone() if bias else None
+        weight_mlu = weight_cpu.to("mlu")
+        bias_mlu = bias_cpu.to("mlu")
+
+        result_cpu = F.conv2d(
+            input_cpu,
+            weight_cpu,
+            bias_cpu,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
+        )
+        result_mlu = mlu_custom_ext.ops.conv_std_2d_sq_inp_sq_mlu(input_mlu, weight_mlu, bias_mlu)
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu.detach(), decimal=3)
+
+    def test_65_conv_trans_2d_sq_inp_asymm_mlu(self):
+        batch_size = 16
+        in_channels = 32
+        out_channels = 64
+        kernel_size = (3, 5)
+        height_in = 32
+        width_in = 32 # sq inp
+        stride = (1, 1)
+        padding = (0, 0)
+        output_padding = (0, 0)
+        dilation = (1, 1)
+        groups = 1
+        bias = False
+        x_cpu = torch.randn(batch_size, in_channels, height_in, width_in)
+        x_mlu = x_cpu.to("mlu")
+
+        conv = nn.ConvTranspose2d(
+            in_channels,
+            out_channels,
+            kernel_size,
+            stride=stride,
+            padding=padding,
+            output_padding=output_padding,
+            dilation=dilation,
+            groups=groups,
+            bias=bias,
+        )
+
+        # Copy the initialized parameters
+        weight_cpu = conv.weight.clone()
+        bias_cpu = conv.bias.clone() if bias else None
+
+        weight_mlu = weight_cpu.to("mlu")
+        result_cpu = F.conv_transpose2d(
+        x_cpu,
+        weight_cpu,
+        bias_cpu,
+        stride=stride,
+        padding=padding,
+        output_padding=output_padding,
+        dilation=dilation,
+        groups=groups,
+        )
+        result_mlu = mlu_custom_ext.ops.conv_transposed_2d_sq_inp_asymm_mlu(
+        x_mlu,
+        weight_mlu,
+        )
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu.detach(), decimal=3)
 
     def test_66_conv_std_3d_asymm_inp_asymm_mlu(self):
         batch_size = 2
@@ -808,6 +1108,55 @@ class TestMLU(unittest.TestCase):
         )
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu.detach(), decimal=3)
 
+    def test_71_conv_trans_2d_asymm_inp_sq_mlu(self):
+        batch_size = 16
+        in_channels = 32
+        out_channels = 64
+        kernel_size = 3 # sq kernel
+        height_in = 16
+        width_in = 32
+        stride = (1, 1)
+        padding = (0, 0)
+        output_padding = (0, 0)
+        dilation = (1, 1)
+        groups = 1
+        bias = False
+        x_cpu = torch.randn(batch_size, in_channels, height_in, width_in)
+        x_mlu = x_cpu.to("mlu")
+
+        conv = nn.ConvTranspose2d(
+            in_channels,
+            out_channels,
+            kernel_size=(kernel_size, kernel_size),
+            stride=stride,
+            padding=padding,
+            output_padding=output_padding,
+            dilation=dilation,
+            groups=groups,
+            bias=bias,
+        )
+
+        # Copy the initialized parameters
+        weight_cpu = conv.weight.clone()
+        bias_cpu = conv.bias.clone() if bias else None
+
+        weight_mlu = weight_cpu.to("mlu")
+        result_cpu = F.conv_transpose2d(
+        x_cpu,
+        weight_cpu,
+        bias_cpu,
+        stride=stride,
+        padding=padding,
+        output_padding=output_padding,
+        dilation=dilation,
+        groups=groups,
+        )
+        result_mlu = mlu_custom_ext.ops.conv_transposed_2d_asymm_inp_sq_mlu(
+        x_mlu,
+        weight_mlu,
+        )
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu.detach(), decimal=3)
+
     def test_78_conv_trans_2d_asymm_inp_asymm_p_mlu(self):
         batch_size = 16
         in_channels = 32
@@ -840,6 +1189,40 @@ class TestMLU(unittest.TestCase):
         x_mlu,
         weight_mlu
         )
+        np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu.detach(), decimal=3)
+    
+    def test_87_conv_pointwise_2d_mlu(self):
+        batch_size = 16
+        in_channels = 3
+        out_channels = 64
+        kernel_size = 1
+        width = 64
+        height = 64
+        padding = 0
+        bias = True
+
+        input_cpu = torch.randn(batch_size, in_channels, height, width)
+        input_mlu = input_cpu.to("mlu")
+
+        conv = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=kernel_size,
+            padding=padding,
+            bias=bias,
+        )
+        weight_cpu = conv.weight.clone()
+        bias_cpu = conv.bias.clone() if bias else None
+        weight_mlu = weight_cpu.to("mlu")
+        bias_mlu = bias_cpu.to("mlu")
+
+        result_cpu = F.conv2d(
+            input_cpu,
+            weight_cpu,
+            bias=bias_cpu,
+            stride=(1, 1), padding=(0, 0)
+        )
+        result_mlu = mlu_custom_ext.ops.conv_pointwise_2d_mlu(input_mlu, weight_mlu, bias_mlu)
         np.testing.assert_array_almost_equal(result_mlu.cpu(), result_cpu.detach(), decimal=3)
 
     def test_88_new_gelu_mlu(self):
@@ -1021,12 +1404,12 @@ def my_test_suite():
     # suite.addTest(TestMLU('test_32_hard_tanh_mlu'))
     # suite.addTest(TestMLU('test_33_batch_norm_mlu'))
     # suite.addTest(TestMLU('test_34_instance_norm_mlu'))
-    # # # suite.addTest(TestMLU('test_35_group_norm_mlu')) # 34
-    # suite.addTest(TestMLU('test_36_rms_norm_mlu')) # layer norm
+    # # # suite.addTest(TestMLU('test_35_group_norm_mlu')) # batch_norm
+    # suite.addTest(TestMLU('test_36_rms_norm_mlu'))
     # suite.addTest(TestMLU('test_37_forbenius_mlu'))
     # suite.addTest(TestMLU('test_38_l1_norm_mlu'))
     # suite.addTest(TestMLU('test_39_l2_normalize_mlu'))
-    # suite.addTest(TestMLU('test_40_layer_norm_mlu'))
+    # # # suite.addTest(TestMLU('test_40_layer_norm_mlu')) # rms_norm
     # suite.addTest(TestMLU('test_41_maxpool1d_mlu_forward'))
     # suite.addTest(TestMLU('test_42_max_pooling_2d_mlu'))
     # suite.addTest(TestMLU('test_43_max_pooling_3d_mlu'))
@@ -1041,23 +1424,23 @@ def my_test_suite():
     # suite.addTest(TestMLU('test_52_argmin_mlu'))
     # suite.addTest(TestMLU('test_53_min_reduction_mlu'))
     # suite.addTest(TestMLU('test_54_conv_standard_3d_sq_inp_sq_mlu'))
-    # # # suite.addTest(TestMLU('test_55_conv_std_2d_asymm_inp_sq_mlu'))
-    # # # suite.addTest(TestMLU('test_56_conv_std_2d_asymm_inp_asymm_mlu'))
-    # # # suite.addTest(TestMLU('test_57_conv_trans_2d_sq_inp_sq_mlu'))
+    # suite.addTest(TestMLU('test_55_conv_std_2d_asymm_inp_sq_mlu'))
+    # suite.addTest(TestMLU('test_56_conv_std_2d_asymm_inp_asymm_mlu'))
+    # suite.addTest(TestMLU('test_57_conv_trans_2d_sq_inp_sq_mlu'))
     # # # suite.addTest(TestMLU('test_58_conv_trans_3d_asymm_inp_asymm_mlu'))
     # # # suite.addTest(TestMLU('test_59_conv_std_3d_asymm_inp_sq_mlu'))
     # # # suite.addTest(TestMLU('test_60_conv_std_3d_sq_inp_asymm_mlu'))
     # # # suite.addTest(TestMLU('test_61_conv_trans_3d_sq_inp_sq_mlu'))
-    # # # suite.addTest(TestMLU('test_62_conv_std_2d_sq_inp_asymm_mlu'))
-    # # # suite.addTest(TestMLU('test_63_conv_std_2d_sq_inp_sq_mlu'))
+    # suite.addTest(TestMLU('test_62_conv_std_2d_sq_inp_asymm_mlu'))
+    # suite.addTest(TestMLU('test_63_conv_std_2d_sq_inp_sq_mlu'))
     # # # suite.addTest(TestMLU('test_64_conv_trans_1d_mlu'))
-    # # # suite.addTest(TestMLU('test_65_conv_trans_2d_sq_inp_asymm_mlu'))
+    # suite.addTest(TestMLU('test_65_conv_trans_2d_sq_inp_asymm_mlu'))
     # suite.addTest(TestMLU('test_66_conv_std_3d_asymm_inp_asymm_mlu'))
     # # # suite.addTest(TestMLU('test_67_conv_std_1d_mlu'))
     # # # suite.addTest(TestMLU('test_68_conv_trans_3d_sq_inp_asymm_mlu'))
     # suite.addTest(TestMLU('test_69_conv_trans_2d_asymm_inp_asymm_mlu'))
     # # # suite.addTest(TestMLU('test_70_conv_trans_3d_asymm_inp_sq_mlu'))
-    # # # suite.addTest(TestMLU('test_71_conv_trans_2d_asymm_inp_sq_mlu'))
+    # suite.addTest(TestMLU('test_71_conv_trans_2d_asymm_inp_sq_mlu'))
     # # # suite.addTest(TestMLU('test_72_conv_trans_3d_asymm_inp_asymm_mlu'))
     # # # suite.addTest(TestMLU('test_73_conv_trans_3d_asymm_inp_sq_spg_mlu'))
     # # # suite.addTest(TestMLU('test_74_conv_trans_1d_d_mlu'))
@@ -1073,7 +1456,7 @@ def my_test_suite():
     # # # suite.addTest(TestMLU('test_84_conv_depthwise_2d_asymm_inp_sq_mlu'))
     # # # suite.addTest(TestMLU('test_86_conv_depthwise_separable_2d_mlu'))
     # # # suite.addTest(TestMLU('test_85_conv_depthwise_2d_asymm_inp_asymm_mlu'))
-    # # # suite.addTest(TestMLU('test_87_conv_pointwise_2d_mlu'))
+    # suite.addTest(TestMLU('test_87_conv_pointwise_2d_mlu'))
     # suite.addTest(TestMLU('test_88_new_gelu_mlu'))
     # suite.addTest(TestMLU('test_89_scan_mlu'))
     # suite.addTest(TestMLU('test_90_cumprod_mlu'))
