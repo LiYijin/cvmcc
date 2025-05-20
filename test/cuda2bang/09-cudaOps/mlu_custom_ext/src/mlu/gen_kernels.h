@@ -72,7 +72,8 @@ void masked_cumsum_kernel(float* v1, int8_t* v2, float* v3, int32_t v4, int32_t 
 void cross_entropy_kernel(float* v1, int32_t* v2, float* v3, int32_t v4, int32_t v5);
 void smooth_l1_loss_kernel_launcher(float* v1, float* v2, float* v3, int32_t v4);
 void kl_div_kernel(float* v1, float* v2, float* v3, int32_t v4, int32_t v5);
-
+void avg_pool1d_kernel(float *v1, float *v2, int32_t v3, int32_t v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9);
+void avg_pool3d_forward_kernel(float* v1, float* v2, int32_t v3, int32_t v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10,int32_t v11, int32_t v12, int32_t v13);
 
 template<typename Func, typename... Args>
 inline void LaunchMluKernel(Func kernel_func, const cnrtDim3_t& dim, Args... args) {

@@ -203,3 +203,9 @@ def matmul_lower_triu_mlu(A:Tensor,B:Tensor,):
 
 def instance_norm_mlu(x:Tensor,gamma:Tensor,beta:Tensor):
     return torch.ops.mlu_custom_ext.instance_norm_mlu(x,gamma,beta,)
+
+def avg_pool1d_mlu(x:Tensor):
+    return torch.ops.mlu_custom_ext.avg_pool1d_mlu(x,)
+
+def avg_pool3d_mlu(input:Tensor):
+    return torch.ops.mlu_custom_ext.avg_pool3d_mlu(input,)
