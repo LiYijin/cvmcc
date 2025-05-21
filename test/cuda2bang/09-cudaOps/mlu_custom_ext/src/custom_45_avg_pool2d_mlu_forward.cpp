@@ -30,7 +30,7 @@ torch::Tensor avg_pool2d_mlu_forward(torch::Tensor input) {
     
     int total = N * C * H_out * W_out;
     
-    const int threads = 1024;
+    const int threads = 256;
     const int blocks = (total + threads - 1) / threads;
     
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);

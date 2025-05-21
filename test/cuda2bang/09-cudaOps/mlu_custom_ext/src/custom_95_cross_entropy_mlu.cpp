@@ -37,7 +37,7 @@ torch::Tensor cross_entropy_mlu(torch::Tensor predictions, torch::Tensor targets
     LaunchMluKernel(cross_entropy_kernel, 
     {blocks, 1, 1}, 
     reinterpret_cast<float*>(predictions_ptr),
-    targets_contiguous.data_ptr<int64_t>(),
+    targets_contiguous.data_ptr<int32_t>(),
     reinterpret_cast<float*>(losses_ptr),
     batch_size,
     num_classes);
@@ -46,7 +46,7 @@ torch::Tensor cross_entropy_mlu(torch::Tensor predictions, torch::Tensor targets
     //cudaDeviceSynchronize(elem_num);
     
     // Return mean loss
-    return losses.mean(elem_num);
+    return losses.mean();
     
 }
 

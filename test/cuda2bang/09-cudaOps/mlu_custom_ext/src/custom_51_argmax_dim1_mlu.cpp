@@ -20,7 +20,7 @@ torch::Tensor argmax_dim1_mlu(torch::Tensor input) {
     const auto dim2 = input_contiguous.size(2);
     
     // Allocate output tensor
-    auto output = at::zeros({batch_size, dim2}, at::dtype(torch::kInt64).device(input_contiguous.device()));
+    auto output = at::zeros({batch_size, dim2}, at::dtype(torch::kInt).device(input_contiguous.device()));
     auto output_impl = getMluTensorImpl(output);
     auto output_ptr = output_impl->mlu_data_ptr();
     
@@ -28,11 +28,10 @@ torch::Tensor argmax_dim1_mlu(torch::Tensor input) {
     //dim3 block(256);
     //dim3 grid(batch_size, (dim2 + block.x - 1) / block.x);
     
-    int64_t blocks = input_contiguous.numel() / 256;
     LaunchMluKernel(argmax_dim1_kernel, 
-    {blocks, 1, 1}, 
+    {batch_size, dim2, 1}, 
     reinterpret_cast<float*>(input_ptr),
-    reinterpret_cast<int64_t*>(output_ptr),
+    reinterpret_cast<int32_t*>(output_ptr),
     batch_size,
     dim1,
     dim2);

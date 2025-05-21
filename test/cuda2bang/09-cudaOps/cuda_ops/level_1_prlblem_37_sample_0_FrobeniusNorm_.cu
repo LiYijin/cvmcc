@@ -1,36 +1,22 @@
 #include <cuda_runtime.h>
+#include <cuda.h>
 
-__global__ void frobenius_norm_kernel(const float* input, float* output, float norm, int size) {
+__global__ void square_sum_kernel(const float* input, float* output, int size) {
+    float norm = 0.0f;
+    for (int i = 0; i < size; ++i) {
+        float val = input[i];
+        norm += val * val;
+    }
+    norm = sqrtf(norm);
+
+    output[0] = norm;
+}
+
+__global__ void frobenius_norm_kernel(const float* input, float* output, int size) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < size) {
-        output[idx] = input[idx] / norm;
+    if (idx < size && idx != 0) {
+        float norm_val = output[0]; 
+        output[idx] = input[idx] / norm_val;
     }
 }
 
-__global__ void square_sum_kernel(const float* input, float* partial_sums, int size) {
-    extern __shared__ float shared_mem[];
-    
-    int tid = threadIdx.x;
-    int gid = blockIdx.x * blockDim.x + threadIdx.x;
-    
-    float sum = 0.0f;
-    while (gid < size) {
-        float val = input[gid];
-        sum += val * val;
-        gid += blockDim.x * gridDim.x;
-    }
-    
-    shared_mem[tid] = sum;
-    __syncthreads();
-    
-    for (int s = blockDim.x/2; s > 0; s /= 2) {
-        if (tid < s) {
-            shared_mem[tid] += shared_mem[tid + s];
-        }
-        __syncthreads();
-    }
-    
-    if (tid == 0) {
-        partial_sums[blockIdx.x] = shared_mem[0];
-    }
-}

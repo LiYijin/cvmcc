@@ -4,7 +4,7 @@
 
 __global__ void argmin_dim1_kernel(
     const float* __restrict__ input,
-    int64_t* __restrict__ output,
+    int32_t* __restrict__ output,
     const int batch_size,
     const int dim1,
     const int dim2
@@ -16,7 +16,7 @@ __global__ void argmin_dim1_kernel(
 
     // Initialize min value and index
     float min_val = FLT_MAX;
-    int64_t min_idx = 0;
+    int32_t min_idx = 0;
 
     for (int d = 0; d < dim1; d++) {
         int idx = n * dim1 * dim2 + d * dim2 + k;

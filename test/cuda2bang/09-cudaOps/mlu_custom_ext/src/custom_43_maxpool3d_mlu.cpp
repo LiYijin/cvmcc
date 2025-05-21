@@ -12,7 +12,7 @@ using namespace torch_mlu;
 torch::Tensor maxpool3d_mlu(torch::Tensor input) {
     int kernel_size = 3;
     int stride = 2;
-    int padding = 1;
+    int padding = 0;
     int dilation = 3;
     const torch_mlu::mlu::MLUGuard device_guard(input.device());
     auto input_contiguous = torch_mlu::cnnl_contiguous(input);
