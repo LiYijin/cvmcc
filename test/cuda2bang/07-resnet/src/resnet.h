@@ -5,7 +5,7 @@
 namespace resnet {
 class ResNet {
 public:
-  ResNet(int batch_size, int dataset_length, const float *src_model);
+  ResNet(int batch_size, const float *src_model);
   ~ResNet();
 
   bool Initialize(const float *input);
@@ -20,13 +20,11 @@ public:
   Layer *MakeLayer(Layer *lastLayer, int planes, int stride);
 
 private:
-  int dataset_length;
   int batch_size;
   int imagenet_classes;
   size_t length_weights{}, length_biases{}, length_features{};
   LayerGraph layerGraph;
   const float *src_model;
-  const float *input;
 
   d_ptr d_features;
   d_ptr d_weights;

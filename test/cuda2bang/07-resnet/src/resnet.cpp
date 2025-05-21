@@ -1,20 +1,18 @@
 #include "resnet.h"
 
-#include <cnrt.h>
 #include <cmath>
+#include <cnrt.h>
 #include <fstream>
 #include <iostream>
 #include <limits>
 
 using namespace resnet;
 
-ResNet::ResNet(int batch_size_, int dataset_length_,
-               const float *src_model_) {
+ResNet::ResNet(int batch_size_, const float *src_model_) {
   int inplanes = 64;
   this->imagenet_classes = 1000;
 
   this->batch_size = batch_size_;
-  this->dataset_length = dataset_length_;
   this->src_model = src_model_;
 
   Layer *conv1 = new Conv2d(inplanes, 7, false, 2, 3);
@@ -40,6 +38,49 @@ ResNet::ResNet(int batch_size_, int dataset_length_,
   layerGraph.AddEdge(fc, softmax);
 
   layerGraph.TopoSort();
+
+  shape4_t shape;
+  shape[0] = batch_size;
+  shape[1] = 3;
+  shape[2] = 224;
+  shape[3] = 224;
+
+  length_features = shape4_size(shape);
+
+  layerGraph.layers_[0]->in_shape = shape;
+
+  for (auto layer : layerGraph.layers_) {
+    layer->InitFeatureShape();
+    for (auto nextLayer : layerGraph.edgeGraph_[layer]) {
+      nextLayer->in_shape = layer->out_shape;
+    }
+    int layer_length_feature = shape4_size(layer->out_shape);
+    length_features += layer_length_feature;
+  }
+
+  d_ptr d_features;
+  CNRT_CHECK(
+      cnrtMalloc((void **)&d_features, length_features * sizeof(d_type)));
+
+  d_ptr d_ptr_feature = d_features;
+
+  layerGraph.layers_[0]->input = d_ptr_feature;
+  int in_length = shape4_size(layerGraph.layers_[0]->in_shape);
+  d_ptr_feature += in_length;
+
+  for (auto layer : layerGraph.layers_) {
+    int out_length = shape4_size(layer->out_shape);
+
+    layer->output = d_ptr_feature;
+
+    for (auto nextLayer : layerGraph.edgeGraph_[layer]) {
+      nextLayer->input = d_ptr_feature;
+    }
+
+    d_ptr_feature += out_length;
+  }
+
+  this->LoadWeights();
 }
 
 ResNet::~ResNet() {}
@@ -99,49 +140,8 @@ Layer *ResNet::AddBasicBlock(Layer *lastLayer, int planes, int stride,
 }
 
 bool ResNet::Initialize(const float *input_) {
-  input = input_;
-  shape4_t shape;
-  shape[0] = batch_size;
-  shape[1] = 3;
-  shape[2] = 224;
-  shape[3] = 224;
-
-  length_features = shape4_size(shape);
-
-  layerGraph.layers_[0]->in_shape = shape;
-
-  for (auto layer : layerGraph.layers_) {
-    layer->InitFeatureShape();
-    for (auto nextLayer : layerGraph.edgeGraph_[layer]) {
-      nextLayer->in_shape = layer->out_shape;
-    }
-    int layer_length_feature = shape4_size(layer->out_shape);
-    length_features += layer_length_feature;
-  }
-
-  d_ptr d_features;
-  CNRT_CHECK(
-      cnrtMalloc((void **)&d_features, length_features * sizeof(d_type)));
-
-  d_ptr d_ptr_feature = d_features;
-
-  layerGraph.layers_[0]->input = d_ptr_feature;
-  int in_length = shape4_size(layerGraph.layers_[0]->in_shape);
-  d_ptr_feature += in_length;
-
-  for (auto layer : layerGraph.layers_) {
-    int out_length = shape4_size(layer->out_shape);
-
-    layer->output = d_ptr_feature;
-
-    for (auto nextLayer : layerGraph.edgeGraph_[layer]) {
-      nextLayer->input = d_ptr_feature;
-    }
-
-    d_ptr_feature += out_length;
-  }
-
-  this->LoadWeights();
+  CNRT_CHECK(cnrtMemcpy(this->layerGraph.layers_[0]->input, (void *)input_,
+                        length_features * sizeof(d_type), cnrtMemcpyHostToDev));
   return true;
 }
 
@@ -170,8 +170,7 @@ void ResNet::LoadWeights() {
   CNRT_CHECK(cnrtMalloc((void **)&d_biases, length_biases * sizeof(d_type)));
 
   CNRT_CHECK(cnrtMemcpy(d_weights, (void *)src_model,
-                        length_weights * sizeof(d_type),
-                        cnrtMemcpyHostToDev));
+                        length_weights * sizeof(d_type), cnrtMemcpyHostToDev));
   CNRT_CHECK(cnrtMemcpy(d_biases, (void *)(src_model + length_weights),
                         length_biases * sizeof(d_type), cnrtMemcpyHostToDev));
 
@@ -191,15 +190,8 @@ void ResNet::LoadWeights() {
 }
 
 void ResNet::Solve() {
-  int batch_count_train = dataset_length / batch_size;
-  int input_size = 224 * 224 * 3;
-
-  for (int step = 0; step < batch_count_train; step++) {
-    CNRT_CHECK(cnrtMemcpy(this->layerGraph.layers_[0]->input, (void *)input,
-                          input_size * sizeof(d_type), cnrtMemcpyHostToDev));
-    for (auto layer : layerGraph.layers_) {
-      layer->Forward();
-    }
+  for (auto layer : layerGraph.layers_) {
+    layer->Forward();
   }
 }
 
@@ -207,8 +199,7 @@ bool ResNet::Fetch(float *output) {
   auto last_layer = *layerGraph.layers_.rbegin();
   d_ptr output_ = last_layer->output;
   CNRT_CHECK(cnrtQueueSync(nullptr));
-  CNRT_CHECK(cnrtMemcpy(output, output_,
-                        imagenet_classes * sizeof(d_type),
+  CNRT_CHECK(cnrtMemcpy(output, output_, imagenet_classes * sizeof(d_type),
                         cnrtMemcpyDevToHost));
   return true;
 }

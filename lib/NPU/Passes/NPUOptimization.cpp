@@ -296,20 +296,6 @@ struct NPUMlpPattern : public RewritePattern {
     auto filterVec = rewriter.create<npu::MovOutToUBOp>(
         loc, filterType, baseV, rewriter.getI32IntegerAttr(rows * cols));
 
-    // Transpose and reshape the filter vector, aka the input matrix.
-    // This step is very important, because the filter of mlp and matmul
-    // intrinsics on cambricon arch need a special memory layout.
-    // Since we use 1D vector, the result and input should have the same type.
-    auto transposedVec = rewriter.create<npu::TransposeOp>(
-        loc, filterType, filterVec, rows, cols);
-
-    auto reshapedVec =
-        rewriter.create<npu::ReshapeFilterOp>(loc, filterType, transposedVec,
-                                              /*N=*/rows,
-                                              /*C=*/1,
-                                              /*H=*/1,
-                                              /*W=*/cols);
-
     // Load the input vector from a pointer to global memory.
     auto inputType =
         VectorType::get(ArrayRef<int64_t>{rows}, resType.getElementType());
@@ -317,7 +303,7 @@ struct NPUMlpPattern : public RewritePattern {
         loc, inputType, baseS, rewriter.getI32IntegerAttr(rows));
 
     auto mlpOp = rewriter.create<npu::MlpOp>(loc, resType, inputVec,
-                                             reshapedVec, rows, cols);
+                                             filterVec, rows, cols);
 
     // If initialized value is non-zero vector, add it onto the result of mlp.
     // TODO(wcao): Provide an optional `bias` operand for `npu.mlp`.

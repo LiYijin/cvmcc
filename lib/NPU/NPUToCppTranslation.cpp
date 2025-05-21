@@ -1182,7 +1182,7 @@ static LogicalResult printNPUUnaryOp(CppEmitter &emitter, OpTy npuUOp) {
           .Case("vrsqrt_f32", "__bang_active_rsqrthp")
           .Case("vabs_f32", "__bang_active_abs")
           .Case("vlog_f32", "__bang_active_loghp")
-          .Case("vgelu_f32", "__bang_active_gelup")
+          .Case("vgelu_f32", "__bang_active_gelu")
           .Default("");                     // TODO
 
   if (intrinsic.empty())

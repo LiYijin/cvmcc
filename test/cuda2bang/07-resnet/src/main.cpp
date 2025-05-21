@@ -31,7 +31,7 @@ int main(int argc, const char *argv[]) {
       ReadFloatFromBinaryFile("data/expect_result.bin");
   std::vector<d_type> output(expect_result);
 
-  auto network = new resnet::ResNet(1, 1, model.data());
+  auto network = new resnet::ResNet(1, model.data());
 
   network->Initialize(input.data());
   network->Solve();

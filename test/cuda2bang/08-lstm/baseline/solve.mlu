@@ -1,133 +1,52 @@
+#include "lstm_kernel.h"
 #include <bang.h>
-__mlu_global__ void solve(lstm::CellState* v1, lstm::CellState* v2, lstm::CellTemp* v3, lstm::CellTemp* v4, lstm::CellModel* v5) {
-  int32_t c0_6 = 0;
-  size_t c0_7 = 0;
-  size_t c4096_8 = 4096;
-  size_t c2101248_9 = 2101248;
-  size_t c1024_10 = 1024;
-  __nram__ float v11[256];
-  __bang_write_value(v11, 256, (float)1.000000e+00);
-  int32_t c101_12 = 101;
-  uint8_t* v13 = (uint8_t*)v1;
-  uint8_t* v14 = (uint8_t*)v3;
-  uint8_t* v15 = (uint8_t*)v4;
-  uint8_t* v16 = (uint8_t*)v5;
-  uint8_t* v17 = (uint8_t*)v2;
-  int64_t v18 = taskId;
-  size_t v19 = (size_t)v18;
-  int32_t v20 = (int32_t)v19;
-  int32_t v21 = (v20) * (c101_12);
-  size_t v22 = (size_t)v21;
-  size_t v23 = (v22) * (c1024_10);
-  int64_t v24 = (int64_t)v23;
-  int8_t* v25 = (int8_t*) ((int8_t*)v13 + v24 * 1);
-  int32_t v26 = (c0_6) - (v20);
-  lstm::CellState* v27 = (lstm::CellState*) ((int8_t*)v25 + v26 * 1024);
-  size_t v28 = (v19) * (c4096_8);
-  int64_t v29 = (int64_t)v28;
-  int8_t* v30 = (int8_t*) ((int8_t*)v14 + v29 * 1);
-  int8_t* v31 = (int8_t*) ((int8_t*)v15 + v29 * 1);
-  size_t v32 = (v19) * (c2101248_9);
-  int64_t v33 = (int64_t)v32;
-  int8_t* v34 = (int8_t*) ((int8_t*)v16 + v33 * 1);
-  lstm::CellModel* v35 = (lstm::CellModel*) ((int8_t*)v34 + 2097152);
-  size_t v36 = (v19) * (c1024_10);
-  int64_t v37 = (int64_t)v36;
-  int8_t* v38 = (int8_t*) ((int8_t*)v17 + v37 * 1);
-  int64_t v39 = (int64_t)c0_7;
-  float* v40 = (float*) ((int8_t*)v30 + v39 * 4);
-  __nram__ float v41[256];
-  __memcpy(v41, v40, 1024, GDRAM2NRAM);
-  float* v42 = (float*) ((int8_t*)v31 + v39 * 4);
-  __nram__ float v43[256];
-  __memcpy(v43, v42, 1024, GDRAM2NRAM);
-  __nram__ float v44[256];
-  __bang_add(v44, v41, v43, 256);
-  float* v45 = (float*) ((int8_t*)v35 + v39 * 4);
-  __nram__ float v46[256];
-  __memcpy(v46, v45, 1024, GDRAM2NRAM);
-  __nram__ float v47[256];
-  __bang_add(v47, v44, v46, 256);
-  float* v48 = (float*) ((int8_t*)v30 + 1024);
-  float* v49 = (float*) ((int8_t*)v48 + v39 * 4);
-  __nram__ float v50[256];
-  __memcpy(v50, v49, 1024, GDRAM2NRAM);
-  float* v51 = (float*) ((int8_t*)v31 + 1024);
-  float* v52 = (float*) ((int8_t*)v51 + v39 * 4);
-  __nram__ float v53[256];
-  __memcpy(v53, v52, 1024, GDRAM2NRAM);
-  __nram__ float v54[256];
-  __bang_add(v54, v50, v53, 256);
-  float* v55 = (float*) ((int8_t*)v35 + 1024);
-  float* v56 = (float*) ((int8_t*)v55 + v39 * 4);
-  __nram__ float v57[256];
-  __memcpy(v57, v56, 1024, GDRAM2NRAM);
-  __nram__ float v58[256];
-  __bang_add(v58, v54, v57, 256);
-  float* v59 = (float*) ((int8_t*)v30 + 2048);
-  float* v60 = (float*) ((int8_t*)v59 + v39 * 4);
-  __nram__ float v61[256];
-  __memcpy(v61, v60, 1024, GDRAM2NRAM);
-  float* v62 = (float*) ((int8_t*)v31 + 2048);
-  float* v63 = (float*) ((int8_t*)v62 + v39 * 4);
-  __nram__ float v64[256];
-  __memcpy(v64, v63, 1024, GDRAM2NRAM);
-  __nram__ float v65[256];
-  __bang_add(v65, v61, v64, 256);
-  float* v66 = (float*) ((int8_t*)v35 + 2048);
-  float* v67 = (float*) ((int8_t*)v66 + v39 * 4);
-  __nram__ float v68[256];
-  __memcpy(v68, v67, 1024, GDRAM2NRAM);
-  __nram__ float v69[256];
-  __bang_add(v69, v65, v68, 256);
-  float* v70 = (float*) ((int8_t*)v30 + 3072);
-  float* v71 = (float*) ((int8_t*)v70 + v39 * 4);
-  __nram__ float v72[256];
-  __memcpy(v72, v71, 1024, GDRAM2NRAM);
-  float* v73 = (float*) ((int8_t*)v31 + 3072);
-  float* v74 = (float*) ((int8_t*)v73 + v39 * 4);
-  __nram__ float v75[256];
-  __memcpy(v75, v74, 1024, GDRAM2NRAM);
-  __nram__ float v76[256];
-  __bang_add(v76, v72, v75, 256);
-  float* v77 = (float*) ((int8_t*)v35 + 3072);
-  float* v78 = (float*) ((int8_t*)v77 + v39 * 4);
-  __nram__ float v79[256];
-  __memcpy(v79, v78, 1024, GDRAM2NRAM);
-  __nram__ float v80[256];
-  __bang_add(v80, v76, v79, 256);
-  __nram__ float v81[256];
-  __bang_active_sigmoid(v81, v47, 256);
-  __nram__ float v82[256];
-  __bang_active_tanh(v82, v58, 256);
-  __nram__ float v83[256];
-  __bang_active_sigmoid(v83, v80, 256);
-  __nram__ float v84[256];
-  __bang_add(v84, v69, v11, 256);
-  __nram__ float v85[256];
-  __bang_active_sigmoid(v85, v84, 256);
-  float* v86 = (float*) ((int8_t*)v38 + v39 * 4);
-  __nram__ float v87[256];
-  __memcpy(v87, v86, 1024, GDRAM2NRAM);
-  __nram__ float v88[256];
-  __bang_mul(v88, v85, v87, 256);
-  __nram__ float v89[256];
-  __bang_mul(v89, v81, v82, 256);
-  __nram__ float v90[256];
-  __bang_add(v90, v89, v88, 256);
-  float** v91 = (float**) ((int8_t*)v38 + v39 * 1024);
-  __memcpy(v91, v90, 1024, NRAM2GDRAM);
-  __nram__ float v92[256];
-  __memcpy(v92, v86, 1024, GDRAM2NRAM);
-  __nram__ float v93[256];
-  __bang_active_tanh(v93, v92, 256);
-  __nram__ float v94[256];
-  __bang_mul(v94, v93, v83, 256);
-  float** v95 = (float**) ((int8_t*)v27 + v39 * 1024);
-  __memcpy(v95, v94, 1024, NRAM2GDRAM);
-  return;
+using namespace lstm;
+
+__mlu_device__ void __solve(float *d_output, float *d_state_c, float *d_temp1,
+                            float *d_temp2, float *d_bias) {
+  __nram__ float input_gate_x_nram[kLstmGateNumber * kHiddenSize],
+      bias_nram[kLstmGateNumber * kHiddenSize];
+  __nram__ float d_state_c_nram[kHiddenSize], d_output_nram[kHiddenSize];
+  float *input_gate_y_nram = input_gate_x_nram + kHiddenSize;
+  float *forget_gate_nram = input_gate_x_nram + 2 * kHiddenSize;
+  float *output_gate_nram = input_gate_x_nram + 3 * kHiddenSize;
+
+  __memcpy(input_gate_x_nram, d_temp1,
+           kLstmGateNumber * kHiddenSize * sizeof(float), GDRAM2NRAM);
+  __memcpy(bias_nram, d_bias, kLstmGateNumber * kHiddenSize * sizeof(float),
+           GDRAM2NRAM);
+  __bang_add(input_gate_x_nram, input_gate_x_nram, bias_nram,
+             kLstmGateNumber * kHiddenSize);
+  __memcpy(bias_nram, d_temp2, kLstmGateNumber * kHiddenSize * sizeof(float),
+           GDRAM2NRAM);
+  __bang_add(input_gate_x_nram, input_gate_x_nram, bias_nram,
+             kLstmGateNumber * kHiddenSize);
+  __memcpy(d_state_c_nram, d_state_c, kHiddenSize * sizeof(float), GDRAM2NRAM);
+
+  __bang_active_sigmoid(input_gate_x_nram, input_gate_x_nram, kHiddenSize);
+  __bang_active_tanh(input_gate_y_nram, input_gate_y_nram, kHiddenSize);
+  __bang_active_sigmoid(output_gate_nram, output_gate_nram, kHiddenSize);
+  __bang_add_scalar(forget_gate_nram, forget_gate_nram, 1.0f, kHiddenSize);
+  __bang_active_sigmoid(forget_gate_nram, forget_gate_nram, kHiddenSize);
+
+  __bang_mul(d_state_c_nram, forget_gate_nram, d_state_c_nram, kHiddenSize);
+  __bang_fusion(FUSION_FMA, d_state_c_nram, input_gate_x_nram,
+                input_gate_y_nram, d_state_c_nram, kHiddenSize, kHiddenSize);
+
+  __bang_active_tanh(d_output_nram, d_state_c_nram, kHiddenSize);
+  __bang_mul(d_output_nram, d_output_nram, output_gate_nram, kHiddenSize);
+  __memcpy(d_state_c, d_state_c_nram, kHiddenSize * sizeof(float), NRAM2GDRAM);
+  __memcpy(d_output, d_output_nram, kHiddenSize * sizeof(float), NRAM2GDRAM);
 }
 
-
-
-
+__mlu_global__ void solve(CellState *d_output1, CellState *d_state_c1,
+                          CellTemp *d_gevmw_temp1, CellTemp *d_gevmu_temp1,
+                          CellModel *d_model1) {
+  CellState *d_output = d_output1 + taskId * (kLstmTimestep + 1) - taskId;
+  CellState *d_state_c = d_state_c1 + taskId;
+  CellTemp *d_gevmw_temp = d_gevmw_temp1 + taskId;
+  CellTemp *d_gevmu_temp = d_gevmu_temp1 + taskId;
+  CellModel *d_model = d_model1 + taskId;
+  __solve(d_output->data, d_state_c->data, d_gevmw_temp->data[0],
+          d_gevmu_temp->data[0], d_model->bias[0]);
+}

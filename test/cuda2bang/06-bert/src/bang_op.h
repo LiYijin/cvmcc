@@ -87,14 +87,7 @@ private:
   float *d_query_buf_;     // [kSeqLength, kHiddenDim]
   float *d_key_buf_;       // [kSeqLength, kHiddenDim]
   float *d_value_buf_;     // [kSeqLength, kHiddenDim]
-  float *d_q_bias_buf_;    // [kSeqLength, kHiddenDim]
-  float *d_k_bias_buf_;    // [kSeqLength, kHiddenDim]
-  float *d_v_bias_buf_;    // [kSeqLength, kHiddenDim]
-  float *d_q_reshape_buf_; // [kHeadNum, kSeqLength, kHeadSize]
-  float *d_k_reshape_buf_; // [kHeadNum, kSeqLength, kHeadSize]
-  float *d_v_reshape_buf_; // [kHeadNum, kSeqLength, kHeadSize]
   float *d_qk_buf_;        // [kHeadNum, kSeqLength, kSeqLength]
-  float *d_transpose_dst_; // [kHeadNum, kSeqLength, kHeadSize]
 };
 
 class Bert {
@@ -112,7 +105,6 @@ private:
   float *d_attr_out_buf_;             // [kSeqLength, kHiddenDim]
   float *d_attr_matmul_buf_;          // [kSeqLength, kHiddenDim]
   float *d_inter_matmul_buf_;         // [kSeqLength, kHiddenSize*kHiddenDim]
-  float *d_attr_matmul_unnormed_buf_; // BertInput
 };
 
 extern void layernorm(float *inout, float *gamma,
@@ -123,8 +115,5 @@ extern void add_bias(float *input, float *bias,
 extern void add_bias_large(float *input, float *bias,
                            float *output);
 extern void add_input(float *output, float *input);
-extern void softmax(float *qk_buffer, float *attr_mask, float scalar);
-extern void reshape_384768_1238464(float *input, float *output);
-extern void transpose(float *input, float *output);
 
 #endif // BANG_OP_H

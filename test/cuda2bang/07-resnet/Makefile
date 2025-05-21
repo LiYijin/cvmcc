@@ -33,7 +33,7 @@ $(CXX_OBJ): $(OBJ_DIR)/%.o: $(SRC_DIR)/%.cpp
 	$(CC) -c $< -o $@ $(CXX_FLAG)
 
 $(MLU_FILE): $(MLU_DIR)/%.mlu: $(CU_DIR)/%.cu
-	POLYGEIST_VECTORIZE_SIZE=256 POLYGEIST_GPU_KERNEL_BLOCK_SIZE=256 ../gen_bang_code.sh $<
+	POLYGEIST_VECTORIZE_SIZE=1024 POLYGEIST_GPU_KERNEL_BLOCK_SIZE=1024 ../gen_bang_code.sh $<
 
 $(OBJ_DIR) $(BIN_DIR) $(MLU_DIR):
 	mkdir -p $@

@@ -62,32 +62,35 @@ private:
 
 // A: [B, M, K], B: [B, K, N], C: [B, M, N]
 void cnnlBatchMat_v2(int B, int M, int N, int K, const float *a, const float *b,
-                     float *c, bool trans_a = false, bool trans_b = false) {
+                     float *c, bool trans_a = false, bool trans_b = false,
+                     float scale = 1.0f, int lda = 0, int ldb = 0, int ldc = 0,
+                     int stridea = 0, int strideb = 0, int stridec = 0) {
   auto &wrapper = CnnlWrapper::GetInstance();
   cnnlHandle_t handle = wrapper.handle_;
-  const float alpha = 1.0f, beta = 0.0f;
+  const float alpha = scale, beta = 0.0f;
 
   cnnlTensorDescriptor_t a_desc = wrapper.tensor_desc_[0];
   cnnlTensorDescriptor_t b_desc = wrapper.tensor_desc_[1];
   cnnlTensorDescriptor_t c_desc = wrapper.tensor_desc_[2];
   int a_dim[3] = {B, M, K}, b_dim[3] = {B, K, N}, c_dim[3] = {B, M, N};
+  int a_stride[3] = {stridea ? stridea : M * K, lda ? lda : K, 1};
+  int b_stride[3] = {strideb ? strideb : K * N, ldb ? ldb : N, 1};
+  int c_stride[3] = {stridec ? stridec : M * N, ldc ? ldc : N, 1};
   if (trans_a)
-    std::swap(a_dim[1], a_dim[2]);
+    std::swap(a_stride[1], a_stride[2]);
   if (trans_b)
-    std::swap(b_dim[1], b_dim[2]);
-  cnnlSetTensorDescriptor(a_desc, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 3,
-                          a_dim);
-  cnnlSetTensorDescriptor(b_desc, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 3,
-                          b_dim);
-  cnnlSetTensorDescriptor(c_desc, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 3,
-                          c_dim);
+    std::swap(b_stride[1], b_stride[2]);
+  cnnlSetTensorDescriptorEx(a_desc, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 3,
+                            a_dim, a_stride);
+  cnnlSetTensorDescriptorEx(b_desc, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 3,
+                            b_dim, b_stride);
+  cnnlSetTensorDescriptorEx(c_desc, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 3,
+                            c_dim, c_stride);
 
   cnnlMatMulDescriptor_t matmul_desc = wrapper.matmul_desc_;
-  int transA = trans_a, transB = trans_b;
-  cnnlSetMatMulDescAttr(matmul_desc, CNNL_MATMUL_DESC_TRANSA, &transA,
-                        sizeof(transA));
-  cnnlSetMatMulDescAttr(matmul_desc, CNNL_MATMUL_DESC_TRANSB, &transB,
-                        sizeof(transB));
+  int use_stride = 1;
+  cnnlSetMatMulDescAttr(matmul_desc, CNNL_MATMUL_USE_STRIDE, &use_stride,
+                        sizeof(use_stride));
 
   size_t workspace_size = 0;
   void *workspace = nullptr;
@@ -150,21 +153,25 @@ void cnnlMat_v2(int M, int N, int K, const float *a, const float *b, float *c,
                 c_desc, c, workspace, workspace_size, c_desc, c);
 }
 
+void cnnlSoftmax_v2(int rows, int cols, const float *x, float *y) {
+  auto &wrapper = CnnlWrapper::GetInstance();
+  cnnlHandle_t handle = wrapper.handle_;
+
+  cnnlTensorDescriptor_t desc = wrapper.tensor_desc_[0];
+  int dim[3] = {1, rows, cols};
+  cnnlSetTensorDescriptor(desc, CNNL_LAYOUT_ARRAY, CNNL_DTYPE_FLOAT, 3, dim);
+  cnnlSoftmaxForward_v2(
+      handle, CNNL_SOFTMAX_ACCURATE, CNNL_SOFTMAX_MODE_LOW_DIMENSION,
+      CNNL_COMPUTATION_HIGH_PRECISION, nullptr, desc, x, nullptr, desc, y);
+}
+
 void Attention::Initialize(AttentionParam param) {
   cnrtMalloc((void **)&d_query_buf_,
-             sizeof(BertInput) * 10 + sizeof(BertAttrMask) * kHeadNum);
+             sizeof(BertInput) * 3 + sizeof(BertAttrMask) * kHeadNum);
 
   d_key_buf_ = d_query_buf_ + sizeof(BertInput) / sizeof(float);
   d_value_buf_ = d_key_buf_ + sizeof(BertInput) / sizeof(float);
-  d_q_bias_buf_ = d_value_buf_ + sizeof(BertInput) / sizeof(float);
-  d_k_bias_buf_ = d_q_bias_buf_ + sizeof(BertInput) / sizeof(float);
-  d_v_bias_buf_ = d_k_bias_buf_ + sizeof(BertInput) / sizeof(float);
-  d_q_reshape_buf_ = d_v_bias_buf_ + sizeof(BertInput) / sizeof(float);
-  d_k_reshape_buf_ = d_q_reshape_buf_ + sizeof(BertInput) / sizeof(float);
-  d_v_reshape_buf_ = d_k_reshape_buf_ + sizeof(BertInput) / sizeof(float);
-  d_qk_buf_ = d_v_reshape_buf_ + sizeof(BertInput) / sizeof(float);
-  d_transpose_dst_ =
-      d_qk_buf_ + sizeof(BertAttrMask) * kHeadNum / sizeof(float);
+  d_qk_buf_ = d_value_buf_ + sizeof(BertInput) / sizeof(float);
   param_ = param;
 }
 
@@ -179,46 +186,35 @@ void Attention::Solve() {
              param_.d_self_attention.d_value_weight, d_value_buf_);
 
   void *k1_args_1[] = {&d_query_buf_, &param_.d_self_attention.d_query_bias,
-                       &d_q_bias_buf_};
+                       &d_query_buf_};
   cnrtInvokeKernel(reinterpret_cast<const void *>(add_bias), {kSeqLength, 1, 1},
                    cnrtFuncTypeBlock, (void **)k1_args_1, 0, nullptr);
   void *k1_args_2[] = {&d_key_buf_, &param_.d_self_attention.d_key_bias,
-                       &d_k_bias_buf_};
+                       &d_key_buf_};
   cnrtInvokeKernel(reinterpret_cast<const void *>(add_bias), {kSeqLength, 1, 1},
                    cnrtFuncTypeBlock, (void **)k1_args_2, 0, nullptr);
   void *k1_args_3[] = {&d_value_buf_, &param_.d_self_attention.d_value_bias,
-                       &d_v_bias_buf_};
+                       &d_value_buf_};
   cnrtInvokeKernel(reinterpret_cast<const void *>(add_bias), {kSeqLength, 1, 1},
                    cnrtFuncTypeBlock, (void **)k1_args_3, 0, nullptr);
 
-  void *reshape_args_1[] = {&d_q_bias_buf_, &d_q_reshape_buf_};
-  cnrtInvokeKernel(reinterpret_cast<const void *>(reshape_384768_1238464),
-                   {96, 1, 1}, cnrtFuncTypeBlock, (void **)reshape_args_1, 0,
-                   nullptr);
-  void *reshape_args_2[] = {&d_k_bias_buf_, &d_k_reshape_buf_};
-  cnrtInvokeKernel(reinterpret_cast<const void *>(reshape_384768_1238464),
-                   {96, 1, 1}, cnrtFuncTypeBlock, (void **)reshape_args_2, 0,
-                   nullptr);
-  void *reshape_args_3[] = {&d_v_bias_buf_, &d_v_reshape_buf_};
-  cnrtInvokeKernel(reinterpret_cast<const void *>(reshape_384768_1238464),
-                   {96, 1, 1}, cnrtFuncTypeBlock, (void **)reshape_args_3, 0,
-                   nullptr);
-
+  // [kSeqLength, kHeadNum, kHeadSize] * [kSeqLength, kHeadNum, kHeadSize] ->
+  // [kHeadNum, kSeqLength, kSeqLength]
   cnnlBatchMat_v2(kBatchSize * kHeadNum, kSeqLength, kSeqLength, kHeadSize,
-                  d_q_reshape_buf_, d_k_reshape_buf_, d_qk_buf_,
-                  /*trans_a*/ false, /*trans_b*/ true);
+                  d_query_buf_, d_key_buf_, d_qk_buf_,
+                  /*trans_a*/ false, /*trans_b*/ true, /*scale*/ scalar,
+                  kHiddenDim, kHiddenDim, kSeqLength, kHeadSize, kHeadSize,
+                  kSeqLength * kSeqLength);
 
-  void *softmax_args[] = {&d_qk_buf_, &param_.d_attr_mask, (void *)&scalar};
-  cnrtInvokeKernel(reinterpret_cast<const void *>(softmax), 
-                   {kBatchSize * kHeadNum * kSeqLength, 1, 1},
-                   cnrtFuncTypeBlock, (void **)softmax_args, 0, nullptr);
+  cnnlSoftmax_v2(kBatchSize * kHeadNum * kSeqLength, kSeqLength, d_qk_buf_,
+                 d_qk_buf_);
 
+  // [kHeadNum, kSeqLength, kSeqLength] * [kSeqLength, kHeadNum, kHeadSize] ->
+  // [kSeqLength, kHeadNum, kHeadSize]
   cnnlBatchMat_v2(kHeadNum, kSeqLength, kHeadSize, kSeqLength, d_qk_buf_,
-                  d_v_reshape_buf_, d_transpose_dst_);
-
-  void *transpose_args[] = {&d_transpose_dst_, &param_.d_attr_out};
-  cnrtInvokeKernel(reinterpret_cast<const void *>(transpose), {72, 1, 1},
-                   cnrtFuncTypeBlock, (void **)transpose_args, 0, nullptr);
+                  d_value_buf_, param_.d_attr_out, false, false, 1.0f,
+                  kSeqLength, kHiddenDim, kHiddenDim, kSeqLength * kSeqLength,
+                  kHeadSize, kHeadSize);
 }
 
 void Attention::Finalize() { cnrtFree(d_query_buf_); }
@@ -270,11 +266,9 @@ Bert::Bert(float *src_model) {
   param_.d_ffn_layernorm.d_beta =
       param_.d_ffn_layernorm.d_gamma + sizeof(BertWordVec) / sizeof(float);
 
-  cnrtMalloc((void **)&d_attr_out_buf_, sizeof(BertInput) * 7);
+  cnrtMalloc((void **)&d_attr_out_buf_, sizeof(BertInput) * 6);
   d_attr_matmul_buf_ = d_attr_out_buf_ + sizeof(BertInput) / sizeof(float);
   d_inter_matmul_buf_ = d_attr_matmul_buf_ + sizeof(BertInput) / sizeof(float);
-  d_attr_matmul_unnormed_buf_ =
-      d_inter_matmul_buf_ + sizeof(BertInput) * kHiddenSize / sizeof(float);
 
   attention_.Initialize({param_.d_from_tensor, param_.d_attr_mask,
                          d_attr_out_buf_, param_.d_self_attention});
