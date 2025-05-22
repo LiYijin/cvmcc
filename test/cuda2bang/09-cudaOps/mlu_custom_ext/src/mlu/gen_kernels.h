@@ -55,7 +55,7 @@ void square_sum_kernel(float* v1, float* v2, int32_t v3);
 void l1_norm_kernel(float* v1, float* v2, int32_t v3, int32_t v4);
 void compute_mean_kernel(float* v1, float* v2, int32_t v3, int32_t v4, int32_t v5, int32_t v6);
 void compute_inv_var_kernel(float* v1, float* v2, float* v3, int32_t v4, int32_t v5, int32_t v6, int32_t v7);
-void layer_norm_kernel(float* v1, float* v2, float* v3, float* v4, float* v5, float* v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10);
+void layer_norm_kernel(float* v1, float* v2, float* v3, float* v4, float* v5, float* v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, float v12);
 void max_pool2d_cuda_kernel(float* v1, float* v2, int32_t v3, int32_t v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12);
 void maxpool3d_kernel(float* v1, float* v2, int32_t v3, int32_t v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13, int32_t v14);
 void avg_pool2d_kernel(float* v1, float* v2, int32_t v3, int32_t v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11);
@@ -84,6 +84,31 @@ void conv_transposed_2d_asymm_inp_sq_kernel(float* v1, float* v2, float* v3, int
 void conv_std_2d_sq_inp_sq_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13, int32_t v14, int32_t v15, int32_t v16, int32_t v17);
 void conv_transposed_2d_sq_inp_asymm_kernel(float* v1, float* v2, float* v3, int32_t v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13, int32_t v14, int32_t v15, int32_t v16, int32_t v17, int32_t v18, int32_t v19, int32_t v20, int32_t v21);
 void conv_pointwise_2d_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9);
+void conv_transposed_3d_asymm_inp_asymm_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v_11, int32_t v_12, int32_t v_13, int32_t v_14, int32_t v_15, int32_t v_16, int32_t v_17, int32_t v_18, int32_t v_19, int32_t v_20, int32_t v_21, int32_t v_22, int32_t v_23, int32_t v_24);
+void conv_transposed_3d_asymm_inp_sq_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v_11, int32_t v_12, int32_t v_13, int32_t v_14, int32_t v_15, int32_t v_16, int32_t v_17, int32_t v_18, int32_t v_19, int32_t v_20, int32_t v_21, int32_t v_22, int32_t v_23, int32_t v_24);
+void conv_transposed_3d_asymm_inp_asymm_spg_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v_11, int32_t v_12, int32_t v_13, int32_t v_14, int32_t v_15, int32_t v_16, int32_t v_17, int32_t v_18, int32_t v_19, int32_t v_20, int32_t v_21, int32_t v_22, int32_t v_23, int32_t v_24);
+void conv_transposed_3d_asymm_inp_sq_spg_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v_11, int32_t v_12, int32_t v_13, int32_t v_14, int32_t v_15, int32_t v_16, int32_t v_17, int32_t v_18, int32_t v_19, int32_t v_20, int32_t v_21, int32_t v_22, int32_t v_23, int32_t v_24);
+void conv_depthwise_2d_sq_inp_sq_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13);
+void conv_depthwise_2d_sq_inp_asymm_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13, int32_t v14);
+void conv_depthwise_2d_asymm_inp_sq_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13);
+void conv_depthwise_2d_asymm_inp_asymm_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13, int32_t v14);
+void conv_depthwise_separable_2d_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13, int32_t v14);
+void conv_std_1d_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13, int32_t v14, int32_t v15, int32_t v16);
+void conv_trans_1d_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13);
+void conv_std_3d_asymm_inp_sq_kernel(float* v1, float* v2, float* v3, int32_t v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13, int32_t v14, int32_t v15, int32_t v16, int32_t v17, int32_t v18, int32_t v19, int32_t v20, int32_t v21);
+void conv_std_3d_sq_inp_asymm_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13, int32_t v14, int32_t v15, int32_t v16, int32_t v17, int32_t v18, int32_t v19, int32_t v20, int32_t v21, int32_t v22, int32_t v23, int32_t v24, int32_t v25, int32_t v26);
+void conv_transposed_3d_sq_inp_sq_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v_11, int32_t v_12, int32_t v_13, int32_t v_14, int32_t v_15, int32_t v_16, int32_t v_17, int32_t v_18, int32_t v_19, int32_t v_20, int32_t v_21, int32_t v_22, int32_t v_23, int32_t v_24);
+void conv_transposed_3d_sq_inp_asymm_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v_11, int32_t v_12, int32_t v_13, int32_t v_14, int32_t v_15, int32_t v_16, int32_t v_17, int32_t v_18, int32_t v_19, int32_t v_20, int32_t v_21, int32_t v_22, int32_t v_23, int32_t v_24);
+void conv_trans_1d_d_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int v6, int v7, int32_t v8, int32_t v9, int32_t v10, int32_t v_11, int32_t v_12, int32_t v_13);
+void conv_std_1d_ds_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int v6, int v7, int32_t v8, int32_t v9, int32_t v10, int32_t v_11, int32_t v_12);
+void cumsum_exclusive_kernel(float* v1, float* v2, int32_t v3, int32_t v4);
+void hinge_loss_unroll_kernel(float* v1, float* v2, float* v3, int32_t v4);
+void conv_trans_2d_asymm_in_sq_dps_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13, int32_t v14, int32_t v15);
+void conv_trans_2d_asymm_inp_asymm_sgpd_kernel(float* v1, float* v2, float* v3, int32_t v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13, int32_t v14, int32_t v15, int32_t v16);
+void conv_transposed_3d_sq_inp_sq_pds_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v_11, int32_t v_12, int32_t v_13, int32_t v_14, int32_t v_15, int32_t v_16, int32_t v_17, int32_t v_18, int32_t v_19, int32_t v_20, int32_t v_21, int32_t v_22, int32_t v_23, int32_t v_24);
+void conv_trans_1d_asymm_inp_sq_psd_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v_11, int32_t v_12, int32_t v_13);
+void conv_std_2d_sq_inp_asymm_dp_kernel(float* v1, float* v2, float* v3, float* v4, int32_t v5, int32_t v6, int32_t v7, int32_t v8, int32_t v9, int32_t v10, int32_t v11, int32_t v12, int32_t v13, int32_t v14, int32_t v15, int32_t v16, int32_t v17);
+
 
 template<typename Func, typename... Args>
 inline void LaunchMluKernel(Func kernel_func, const cnrtDim3_t& dim, Args... args) {

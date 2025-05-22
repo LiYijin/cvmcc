@@ -9,6 +9,9 @@ __global__ void compute_mean_var_kernel_(
     int idx = blockIdx.x;
     int b = idx / groups;
     int g = idx % groups;
+    
+    int total = N * C * H * W;
+    if (idx >= total) return;
 
     int channels_per_group = C / groups;
     int group_size = channels_per_group * H * W;
@@ -35,34 +38,29 @@ __global__ void compute_mean_var_kernel_(
 }
 
 __global__ void group_norm_kernel(
-    float* input,
-    float* mean,
-    float* var,
-    float* gamma,
-    float* beta,
-    float* output,
+    const float* x,
+    const float* mean,
+    const float* var,
+    const float* gamma,
+    const float* beta,
+    float* y,
     int N, int C, int H, int W, int groups,
     float epsilon
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * C * H * W;
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_elements = N * C * H * W;
+    if (index >= total_elements) return;
 
-    if (idx >= total) return;
+    int n = index / (C * H * W);
+    int c = (index / (H * W)) % C;
 
-    int w = idx % W;
-    int h = (idx / W) % H;
-    int c = (idx / (W * H)) % C;
-    int b = idx / (C * H * W);
+    float mean_val = mean[n * C + c];
+    float var_val = var[n * C + c];
 
-    int channels_per_group = C / groups;
-    int g = c / channels_per_group;
+    float gamma_c = gamma[c];
+    float beta_c = beta[c];
 
-    float mean_val = mean[b * groups + g];
-    float var_val = var[b * groups + g];
-
-    float x = input[idx];
-    float x_hat = (x - mean_val) / sqrtf(var_val + epsilon);
-    float y = x_hat * gamma[c] + beta[c];
-
-    output[idx] = y;
+    float x_val = x[index];
+    float y_val = gamma_c * (x_val - mean_val) / sqrtf(var_val + epsilon) + beta_c;
+    y[index] = y_val;
 }

@@ -42,7 +42,7 @@ torch::Tensor conv_std_2d_sq_inp_sq_mlu(
     int H_out = (H_in + 2 * padding - dilation * (kernel_h - 1) - 1) / stride + 1;
     int W_out = (W_in + 2 * padding - dilation * (kernel_w - 1) - 1) / stride + 1;
 
-    auto output = torch::zeros({N, C_out, H_out, W_out}, input_contiguous.options());
+    auto output = at::zeros({N, C_out, H_out, W_out}, input_contiguous.options());
 
     auto output_contiguous = torch_mlu::cnnl_contiguous(output);
     auto output_impl = getMluTensorImpl(output_contiguous);
