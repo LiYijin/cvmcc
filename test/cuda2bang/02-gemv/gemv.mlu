@@ -1,76 +1,23 @@
 #include <bang.h>
 __mlu_global__ void gemv(float* v1, float* v2, float* v3) {
-  size_t v4 = 8;
-  size_t v5 = 512;
-  size_t v6 = 1;
-  size_t v7 = 0;
-  size_t v8 = 256;
-  size_t v9 = 32;
-  float v10 = (float)0.0e+00;
-  int32_t v11 = 0;
-  int32_t v12 = 8;
-  int32_t v13 = 32;
-  uint8_t* v14 = (uint8_t*)v2;
-  uint8_t* v15 = (uint8_t*)v1;
-  uint8_t* v16 = (uint8_t*)v3;
-  __nram__ float v17[8];
-  __bang_write_zero(v17, 8);
-  __bang_add_scalar(v17, v17, v10, 8);
-  int64_t v18 = taskId;
-  size_t v19 = (size_t)v18;
-  int32_t v20 = (int32_t)v19;
-  int32_t v21 = (v20) % (v12);
-  int32_t v22 = (v21) * (v13);
-  for (size_t v23 = v7; v23 < v5; v23 += v4) {
-    int32_t v24 = (int32_t)v23;
-    int32_t v25 = (v24) / (v13);
-    bool v26 = v25 == v11;
-    if (v26) {
-      int32_t v27 = (v24) % (v13);
-      int32_t v28 = (v22) + (v27);
-      size_t v29 = (size_t)v28;
-      int64_t v30 = (int64_t)v29;
-      float* v31 = (float*) v14 + v30;
-      __memcpy(v31, v17, 32, NRAM2GDRAM);
-    };
-  }
-  for (size_t v32 = v7; v32 < v5; v32 += v4) {
-    int32_t v33 = (int32_t)v32;
-    int32_t v34 = (v33) % (v13);
-    int32_t v35 = (v22) + (v34);
-    size_t v36 = (size_t)v35;
-    int64_t v37 = (int64_t)v36;
-    int32_t v38 = (v33) / (v13);
-    size_t v39 = (size_t)v38;
-    size_t v40 = (v39) * (v9);
-    size_t v41 = (v40) + (v9);
-    __nram__ float v42[8];
-    float* v43 = v17;
-    for (size_t v44 = v40; v44 < v41; v44 += v6) {
-      int64_t v45 = (int64_t)v44;
-      float* v46 = (float*) v15 + v45;
-      __nram__ float v47[8];
-      __memcpy(v47, v46, 32, GDRAM2NRAM);
-      float v48 = v47[0];
-      __nram__ float v49[8];
-      __bang_write_zero(v49, 8);
-      __bang_add_scalar(v49, v49, v48, 8);
-      size_t v50 = (v44) * (v8);
-      size_t v51 = (v50) + (v36);
-      int64_t v52 = (int64_t)v51;
-      float* v53 = (float*) v16 + v52;
-      __nram__ float v54[8];
-      __memcpy(v54, v53, 32, GDRAM2NRAM);
-      __nram__ float v55[8];
-      __bang_mul(v55, v54, v49, 8);
-      __nram__ float v56[8];
-      __bang_add(v56, v55, v43, 8);
-      __memcpy(v43, v56, 8 * sizeof(float), NRAM2NRAM);
-    }__memcpy(v42, v43, 8 * sizeof(float), NRAM2NRAM);
-    ;
-    float* v57 = (float*) v14 + v37;
-    __bang_atomic_add(v42, v57, v42, 8);
-  }
+  size_t c0_4 = 0;
+  __nram__ float v5[256];
+  __bang_write_value(v5, 256, (float)0.0e+00);
+  uint8_t* v6 = (uint8_t*)v2;
+  uint8_t* v7 = (uint8_t*)v3;
+  int64_t v8 = (int64_t)c0_4;
+  float* v9 = (float*) ((int8_t*)v6 + v8 * 4);
+  __memcpy(v9, v5, 1024, NRAM2GDRAM);
+  uint8_t* v10 = (uint8_t*)v1;
+  __nram__ float v11[65536];
+  __memcpy(v11, v7, 262144, GDRAM2NRAM);
+  __nram__ float v12[256];
+  __memcpy(v12, v10, 1024, GDRAM2NRAM);
+  __nram__ float v13[256];
+  __wram__ float v11_wram[65536];
+  __memcpy(v11_wram, v11, 262144, NRAM2WRAM);
+  __bang_mlp(v13, v12, v11_wram, 256, 256);
+  __bang_atomic_add(v13, v9, v13, 256);
   return;
 }
 

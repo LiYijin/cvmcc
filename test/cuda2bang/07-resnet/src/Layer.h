@@ -182,6 +182,7 @@ private:
   cnnlConvolutionForwardAlgo_t algo;
   cnnlTransposeDescriptor_t trans_in_desc, trans_out_desc;
   float *input_trans{nullptr}, *filter_trans{nullptr}, *output_trans{nullptr};
+  bool init = false;
 };
 
 class BatchNorm2d : public Layer {
@@ -283,6 +284,7 @@ private:
   cnnlPoolingDescriptor_t pool_desc;
   cnnlPoolingMode_t pool_mode;
   void *extra_input{nullptr};
+  bool init = false;
 };
 
 class Residual : public Layer {
@@ -368,6 +370,7 @@ private:
   cnnlTensorDescriptor_t input_desc, output_desc, weights_desc;
   cnnlMatMulDescriptor_t matmul_desc;
   cnnlMatMulAlgo_t algo;
+  bool init = false;
 };
 
 class Softmax : public Layer {

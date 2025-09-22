@@ -97,7 +97,7 @@ void LayerGraph::TopoSort() {
 // Layer
 void Conv2d::Forward() {
   auto &cnnl = CnnlWrapper::GetInstance();
-  static bool init = [&] {
+  if (!init) {
     // workspace
     size_t workspace_size = 0;
     cnnlGetTransposeWorkspaceSize(cnnl.handle_, input_desc, trans_in_desc,
@@ -131,8 +131,8 @@ void Conv2d::Forward() {
     cnnlTranspose_v2(cnnl.handle_, trans_in_desc, weights_desc, weights,
                      weights_trans_desc, filter_trans, cnnl.workspace_,
                      cnnl.workspace_size_);
-    return true;
-  }();
+    init = true;
+  }
 
   cnnlTranspose_v2(cnnl.handle_, trans_in_desc, input_desc, input,
                    input_trans_desc, input_trans, cnnl.workspace_,
@@ -173,7 +173,7 @@ void InplaceRelu::Forward() {
 
 void Pool2d::Forward() {
   auto &cnnl = CnnlWrapper::GetInstance();
-  static bool init = [&] {
+  if (!init) {
     // workspace
     size_t workspace_size = 0;
     cnnlGetPoolingWorkspaceSize(cnnl.handle_, pool_mode, out_shape[3],
@@ -193,8 +193,8 @@ void Pool2d::Forward() {
       cnrtMemcpy(extra_input, extra_input_host.data(), extra_input_size,
                  cnrtMemcpyHostToDev);
     }
-    return true;
-  }();
+    init = true;
+  }
 
   cnnlPoolingForward_v2(cnnl.handle_, pool_desc, nullptr, input_desc, input,
                         nullptr, extra_input, output_desc, output,
@@ -216,7 +216,7 @@ void Residual::Forward() {
 void Linear::Forward() {
   // 1. Matmul
   auto &cnnl = CnnlWrapper::GetInstance();
-  static bool init = [&] {
+  if (!init) {
     // workspace and algo
     size_t workspace_size = 0;
     cnnlMatMulHeuristicResult_t heuristic_result;
@@ -230,8 +230,8 @@ void Linear::Forward() {
     cnnlDestroyMatMulHeuristicResult(heuristic_result);
     if (workspace_size > 0)
       cnnl.AllocateWorkspace(workspace_size);
-    return true;
-  }();
+    init = true;
+  }
 
   const float alpha = 1.0f, beta = 0.0f;
   cnnlMatMul_v2(cnnl.handle_, matmul_desc, algo, &alpha, input_desc, input,
