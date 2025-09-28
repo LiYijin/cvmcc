@@ -1,4 +1,3 @@
-#include <cuda_runtime.h>
 
 enum LSTMScaleParams {
   kHiddenSize = 256,

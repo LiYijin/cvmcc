@@ -38,6 +38,22 @@ build:
       - mlir-build
       - build
 
+test-ops:
+  stage: test
+  dependencies:
+    - build
+  script:
+    - cd test/cuda2bang/01-vecadd
+    - ./test.sh
+    - cd ../02-gemv
+    - ./test.sh
+    - cd ../03-solve
+    - ./test.sh
+    - cd ../04-transpose
+    - ./test.sh
+    - cd ../05-vecmul
+    - ./test.sh
+
 test-bert:
   stage: test
   dependencies:

@@ -10,7 +10,7 @@ void gemv(float *d_input, float *d_temp, float *weights);
 unsigned checkResult(const float *result, const float *expect, int size) {
     unsigned int err_cnt = 0;
     for (int i = 0; i < size; i++) {
-        if (abs(result[i] - expect[i]) / expect[i] > 0.001) {
+        if (fabs(result[i] - expect[i]) / expect[i] > 0.001) {
             err_cnt++;
         }
     }
@@ -82,16 +82,18 @@ int main() {
     float latency = 0.0;
     CNRT_CHECK(cnrtNotifierDuration(notifier_start, notifier_end, &latency));
 
-    // 将结果向量从GPU复制回主机内存
+    // 将结果向量从MLU复制回主机内存
     CNRT_CHECK(cnrtMemcpy(output, d_output, cols * sizeof(float), cnrtMemcpyDevToHost));
 
     printf("[MLU Hardware Time ]: %.3f ms\n", latency / 1000);
 
+    int ret = 0;
     unsigned output_wrong_cnt = checkResult(output, expect_output, cols);
     if (output_wrong_cnt == 0) {
         printf("PASS!\n");
     } else {
         printf("FAIL!\n");
+        ret = 1;
     }
     printf("output wrong cnt = %u / %d\n", output_wrong_cnt, cols);
 
@@ -112,6 +114,8 @@ int main() {
     CNRT_CHECK(cnrtFree(d_output));
     CNRT_CHECK(cnrtFree(d_vector));
     CNRT_CHECK(cnrtFree(d_matrix));
+    CNRT_CHECK(cnrtNotifierDestroy(notifier_start));
+    CNRT_CHECK(cnrtNotifierDestroy(notifier_end));
     CNRT_CHECK(cnrtQueueDestroy(queue));
 
     // 释放在主机上分配的内存
@@ -120,5 +124,5 @@ int main() {
     free(vector);
     free(matrix);
 
-    return 0;
+    return ret;
 }

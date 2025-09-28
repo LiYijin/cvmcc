@@ -53,7 +53,7 @@ int main() {
     cnrtDim3_t dim = {numBlocks, 1, 1};
     cnrtFunctionType_t func_type = cnrtFuncTypeBlock;
 
-    // 调用MLU核函数gemv
+    // 调用MLU核函数vecadd
     void *args[] = { &d_output, &d_in0, &d_in1 };
     CNRT_CHECK(cnrtInvokeKernel((void*)&vecadd, dim, func_type, args, 0, queue));
     CNRT_CHECK(cnrtQueueSync(queue));
@@ -61,11 +61,13 @@ int main() {
     // 将结果向量从MLU复制回主机内存
     CNRT_CHECK(cnrtMemcpy(output, d_output, nums * sizeof(float), cnrtMemcpyDevToHost));
 
+    int ret = 0;
     unsigned output_wrong_cnt = checkResult(output, expect_output, nums);
     if (output_wrong_cnt == 0) {
         printf("PASS!\n");
     } else {
         printf("FAIL!\n");
+        ret = 1;
     }
     printf("output wrong cnt = %u / %d\n", output_wrong_cnt, nums);
 
@@ -83,7 +85,7 @@ int main() {
     printf("\n");
 
 
-    // 释放在GPU上分配的内存
+    // 释放在MLU上分配的内存
     CNRT_CHECK(cnrtFree(d_output));
     CNRT_CHECK(cnrtFree(d_in0));
     CNRT_CHECK(cnrtFree(d_in1));
@@ -95,5 +97,5 @@ int main() {
     free(in0);
     free(in1);
 
-    return 0;
+    return ret;
 }

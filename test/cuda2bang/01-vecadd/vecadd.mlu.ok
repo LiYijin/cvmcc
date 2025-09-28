@@ -1,9 +1,9 @@
 #include <bang.h>
 #define ELEM_NUM 512
-__mlu_global__ void kernel(float *out, const float *in1, const float *in2) {
-  float in1_nram[ELEM_NUM];
-  float in2_nram[ELEM_NUM];
-  float out_nram[ELEM_NUM];
+__mlu_global__ void vecadd(float *out, float *in1, float *in2) {
+  __nram__ float in1_nram[ELEM_NUM];
+  __nram__ float in2_nram[ELEM_NUM];
+  __nram__ float out_nram[ELEM_NUM];
   __memcpy(in1_nram, in1, ELEM_NUM * sizeof(float), GDRAM2NRAM);
   __memcpy(in2_nram, in2, ELEM_NUM * sizeof(float), GDRAM2NRAM);
   __bang_add(out_nram, in1_nram, in2_nram, ELEM_NUM);

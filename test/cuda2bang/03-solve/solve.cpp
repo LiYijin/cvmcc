@@ -111,7 +111,7 @@ int main(int argc, const char** argv) {
     cnrtDim3_t dim = {blockDim, 1, 1};
     cnrtFunctionType_t func_type = cnrtFuncTypeBlock;
 
-    // Note:: The solve kernel cannot warmup! It can only execute once! Because the state_c is readed and writed in the kernel.
+    // Note: The solve kernel cannot warmup! It can only execute once! Because the state_c is readed and writed in the kernel.
 
     CNRT_CHECK(cnrtInvokeKernel((void*)&solve, dim, func_type, args, 0, queue));
 
@@ -120,12 +120,14 @@ int main(int argc, const char** argv) {
     CNRT_CHECK(cnrtMemcpy(output, d_output, sizeof(float) * HIDDEN_SIZE, cnrtMemcpyDevToHost));
     CNRT_CHECK(cnrtMemcpy(state_c, d_state_c, sizeof(float) * HIDDEN_SIZE, cnrtMemcpyDevToHost));
 
+    int ret = 0;
     unsigned output_err_cnt = checkResult(output, expect_output, HIDDEN_SIZE);
     unsigned state_c_err_cnt = checkResult(state_c, expect_state_c, HIDDEN_SIZE);
     if (output_err_cnt == 0 && state_c_err_cnt == 0) {
         std::cout << "PASS!" << std::endl;
     } else {
         std::cout << "FAIL!" << std::endl;
+        ret = 1;
     }
 
     std::cout << "output wrong count: " << output_err_cnt << " / " << HIDDEN_SIZE << std::endl;
@@ -143,5 +145,5 @@ int main(int argc, const char** argv) {
     delete[] whole_input;
     delete[] whole_expect;
 
-    return 0;
+    return ret;
 }

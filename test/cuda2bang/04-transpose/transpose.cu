@@ -1,4 +1,3 @@
-#include <cuda_runtime.h>
 
 __global__ void transpose(float* out, const float* in) {
     int i = threadIdx.x;
