@@ -96,8 +96,8 @@ cmake -G Ninja \
   -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
   -DCMAKE_BUILD_TYPE=Release \
   -DLLVM_ENABLE_ASSERTIONS=ON \
-  -DMLIR_DIR=../mlir-build/lib/cmake/mlir \
-  -DCLANG_DIR=../mlir-build/lib/cmake/clang \
+  -DMLIR_DIR=mlir-build/lib/cmake/mlir \
+  -DCLANG_DIR=mlir-build/lib/cmake/clang \
   ..
 
 ninja
