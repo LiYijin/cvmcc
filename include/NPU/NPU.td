@@ -465,6 +465,97 @@ def VReduceF32Op : NPU_Op<"vreduce_f32", [Pure]> {
   let results = (outs F32:$res);
 }
 
+
+// BANG intrinsic wrapper for prefix integral / prefix sum.
+//
+// This op corresponds to __bang_integral for float32 inclusive prefix sum.
+// The fixed 4096-byte WRAM kernel required by BANG C is a backend
+// implementation detail and is not exposed as an NPU IR operand.
+def VIntegralF32Op : NPU_Op<"vintegral_f32", [Pure]> {
+  let summary = "Perform float32 inclusive prefix sum";
+
+  let description = [{
+    Wraps the BANG C __bang_integral intrinsic for float32 inclusive
+    prefix sum.
+
+    The source and destination vectors reside in NRAM. The fixed lower
+    triangular integral kernel required by BANG C is an implementation
+    detail and is materialized by the backend in NRAM/WRAM.
+
+    The result must not alias the input, matching the requirements of
+    __bang_integral.
+  }];
+
+  let arguments = (ins
+    AnyVector:$input,
+    I32Attr:$numElems
+  );
+
+  let results = (outs AnyVector:$res);
+}
+
+
+// Reverse cumulative sum implemented using the BANG integral primitive.
+//
+// For an input vector x:
+//   prefix[i] = x[0] + ... + x[i]
+//   total     = prefix[N - 1]
+//   suffix[i] = total - prefix[i] + x[i]
+//
+// The fixed lower-triangular integral kernel is a backend implementation
+// detail, as in VIntegralF32Op.
+def VReverseIntegralF32Op
+    : NPU_Op<"vreverse_integral_f32", [Pure]> {
+  let summary = "Perform float32 reverse cumulative sum";
+
+  let description = [{
+    Computes an inclusive reverse cumulative sum for a float32 vector
+    using __bang_integral followed by vector broadcast, subtraction and
+    addition.
+
+    The input and result reside in NRAM. The BANG integral kernel and
+    intermediate vectors are materialized internally by the backend.
+  }];
+
+  let arguments = (ins
+    AnyVector:$input,
+    I32Attr:$numElems
+  );
+
+  let results = (outs AnyVector:$res);
+}
+
+
+// Inclusive prefix product implemented as a parallel NRAM scan.
+//
+// For a fixed 128-element float32 input, the backend performs the
+// Hillis-Steele scan stages with offsets:
+//
+//   1, 2, 4, 8, 16, 32, 64
+//
+// using NRAM-to-NRAM copies and the native BANG vector multiply.
+def VCumprodF32Op
+    : NPU_Op<"vcumprod_f32", [Pure]> {
+  let summary = "Perform float32 inclusive prefix product";
+
+  let description = [{
+    Computes an inclusive cumulative product for a float32 vector.
+
+    This is a compiler-level composite NPU operation. It is lowered by
+    the BANG backend to a sequence of NRAM-to-NRAM copies and native
+    __bang_mul operations implementing a parallel prefix-product scan.
+
+    The operation currently targets the fixed 128-element fast path.
+  }];
+
+  let arguments = (ins
+    AnyVector:$input,
+    I32Attr:$numElems
+  );
+
+  let results = (outs AnyVector:$res);
+}
+
 def VFusionF32Op : NPU_Op<"vfusion_f32", [Pure]> {
   let summary = "Perform fused arithmetic calculation on vectors according to `op_code`.";
   
