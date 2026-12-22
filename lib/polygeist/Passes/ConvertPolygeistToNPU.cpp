@@ -1055,6 +1055,747 @@ struct CAtomicRMWOpLowering : public CLoadStoreOpLowering<memref::AtomicRMWOp> {
 void populatePolygeistToLLVMConversionPatterns(LLVMTypeConverter &converter,
                                                RewritePatternSet &patterns);
 
+
+// Recognize a canonical fixed-length inclusive prefix-sum loop:
+//
+//   acc = 0
+//   for i = 0 .. 127:
+//     idx = base + i
+//     acc = acc + input[idx]
+//     output[idx] = acc
+//
+// and replace it with:
+//
+//   vector.transfer_read  input[base] : vector<128xf32>
+//   npu.vintegral_f32
+//   vector.transfer_write result, output[base]
+//
+// The matcher is intentionally strict. Dynamic-length loops and loops with
+// any additional computation are left unchanged.
+static LogicalResult processIntegralScanOps(Operation *op) {
+  struct IntegralScanMatch {
+    scf::ForOp loop;
+    Value input;
+    Value output;
+    Value base;
+  };
+
+  SmallVector<IntegralScanMatch> matches;
+
+  op->walk([&](scf::ForOp forOp) {
+    llvm::APInt lowerBound;
+    llvm::APInt upperBound;
+    llvm::APInt step;
+
+    if (!matchPattern(forOp.getLowerBound(),
+                      m_ConstantInt(&lowerBound)) ||
+        !matchPattern(forOp.getUpperBound(),
+                      m_ConstantInt(&upperBound)) ||
+        !matchPattern(forOp.getStep(),
+                      m_ConstantInt(&step)))
+      return;
+
+    // __bang_integral fast path currently targets exactly 128 float values.
+    if (!lowerBound.isZero() ||
+        upperBound.getSExtValue() != 128 ||
+        step.getSExtValue() != 1)
+      return;
+
+    if (forOp.getInitArgs().size() != 1 ||
+        forOp.getNumResults() != 1)
+      return;
+
+    // The source CUDA loop does not use the final accumulator outside
+    // the loop. Reject anything with an externally used loop result.
+    if (!forOp.getResult(0).use_empty())
+      return;
+
+    Value init = forOp.getInitArgs()[0];
+
+    if (!init.getType().isF32())
+      return;
+
+    auto initConst = init.getDefiningOp<arith::ConstantOp>();
+    if (!initConst)
+      return;
+
+    auto initFloat = dyn_cast<FloatAttr>(initConst.getValue());
+    if (!initFloat || !initFloat.getValue().isZero())
+      return;
+
+    Block &body = forOp.getRegion().front();
+
+    // induction variable + one accumulator block argument.
+    if (body.getNumArguments() != 2)
+      return;
+
+    Value inductionVar = body.getArgument(0);
+    Value accumulator = body.getArgument(1);
+
+    // Require exactly:
+    //   arith.addi
+    //   memref.load
+    //   arith.addf
+    //   memref.store
+    //   scf.yield
+    auto it = body.begin();
+
+    if (it == body.end())
+      return;
+    auto indexOp = dyn_cast<arith::AddIOp>(&*it++);
+
+    if (it == body.end())
+      return;
+    auto loadOp = dyn_cast<memref::LoadOp>(&*it++);
+
+    if (it == body.end())
+      return;
+    auto addOp = dyn_cast<arith::AddFOp>(&*it++);
+
+    if (it == body.end())
+      return;
+    auto storeOp = dyn_cast<memref::StoreOp>(&*it++);
+
+    if (it == body.end())
+      return;
+    auto yieldOp = dyn_cast<scf::YieldOp>(&*it++);
+
+    if (it != body.end())
+      return;
+
+    if (!indexOp || !loadOp || !addOp || !storeOp || !yieldOp)
+      return;
+
+    Value base;
+
+    if (indexOp.getLhs() == inductionVar) {
+      base = indexOp.getRhs();
+    } else if (indexOp.getRhs() == inductionVar) {
+      base = indexOp.getLhs();
+    } else {
+      return;
+    }
+
+    if (loadOp.getIndices().size() != 1 ||
+        loadOp.getIndices()[0] != indexOp.getResult())
+      return;
+
+    if (storeOp.getIndices().size() != 1 ||
+        storeOp.getIndices()[0] != indexOp.getResult())
+      return;
+
+    bool matchesAccumulator =
+        (addOp.getLhs() == accumulator &&
+         addOp.getRhs() == loadOp.getResult()) ||
+        (addOp.getRhs() == accumulator &&
+         addOp.getLhs() == loadOp.getResult());
+
+    if (!matchesAccumulator)
+      return;
+
+    if (storeOp.getValue() != addOp.getResult())
+      return;
+
+    if (yieldOp.getNumOperands() != 1 ||
+        yieldOp.getOperand(0) != addOp.getResult())
+      return;
+
+    auto inputType =
+        dyn_cast<MemRefType>(loadOp.getMemref().getType());
+    auto outputType =
+        dyn_cast<MemRefType>(storeOp.getMemref().getType());
+
+    if (!inputType || !outputType ||
+        inputType.getRank() != 1 ||
+        outputType.getRank() != 1 ||
+        !inputType.getElementType().isF32() ||
+        !outputType.getElementType().isF32())
+      return;
+
+    matches.push_back({
+        forOp,
+        loadOp.getMemref(),
+        storeOp.getMemref(),
+        base
+    });
+  });
+
+  for (auto &match : matches) {
+    auto forOp = match.loop;
+    auto loc = forOp.getLoc();
+
+    OpBuilder builder(forOp);
+
+    auto vecType =
+        VectorType::get({128}, builder.getF32Type());
+
+    auto identityMap =
+        AffineMap::getMultiDimIdentityMap(
+            1, op->getContext());
+
+    SmallVector<Value, 1> indices;
+    indices.push_back(match.base);
+
+    auto inputVec =
+        builder.create<vector::TransferReadOp>(
+            loc,
+            vecType,
+            match.input,
+            indices,
+            identityMap);
+
+    auto integral =
+        builder.create<npu::VIntegralF32Op>(
+            loc,
+            vecType,
+            inputVec,
+            builder.getI32IntegerAttr(128));
+
+    builder.create<vector::TransferWriteOp>(
+        loc,
+        integral.getResult(),
+        match.output,
+        indices,
+        identityMap);
+
+    forOp.erase();
+  }
+
+  return success();
+}
+
+
+// Recognize a canonical fixed-length reverse inclusive prefix/suffix loop:
+//
+//   acc = 0
+//   for i = 0 .. 127:
+//     idx = base + 127 - i
+//     acc = acc + input[idx]
+//     output[idx] = acc
+//
+// and replace it with:
+//
+//   vector.transfer_read input[base] : vector<128xf32>
+//   npu.vreverse_integral_f32
+//   vector.transfer_write result, output[base]
+//
+// The backend implements reverse cumulative sum as:
+//
+//   prefix = integral(input)
+//   total  = prefix[127]
+//   result = total - prefix + input
+//
+// The matcher is intentionally strict. Dynamic-length loops and any loop
+// whose indexing or accumulation differs from the canonical form are left
+// unchanged.
+static LogicalResult processReverseIntegralScanOps(Operation *op) {
+  struct ReverseIntegralScanMatch {
+    scf::ForOp loop;
+    Value input;
+    Value output;
+    Value base;
+  };
+
+  SmallVector<ReverseIntegralScanMatch> matches;
+
+  op->walk([&](scf::ForOp forOp) {
+    llvm::APInt lowerBound;
+    llvm::APInt upperBound;
+    llvm::APInt step;
+
+    if (!matchPattern(forOp.getLowerBound(),
+                      m_ConstantInt(&lowerBound)) ||
+        !matchPattern(forOp.getUpperBound(),
+                      m_ConstantInt(&upperBound)) ||
+        !matchPattern(forOp.getStep(),
+                      m_ConstantInt(&step)))
+      return;
+
+    // Only the fixed 128-element fast path is eligible.
+    if (!lowerBound.isZero() ||
+        upperBound.getSExtValue() != 128 ||
+        step.getSExtValue() != 1)
+      return;
+
+    if (forOp.getInitArgs().size() != 1 ||
+        forOp.getNumResults() != 1)
+      return;
+
+    // The final scalar accumulator is not used outside the source loop.
+    if (!forOp.getResult(0).use_empty())
+      return;
+
+    Value init = forOp.getInitArgs()[0];
+
+    if (!init.getType().isF32())
+      return;
+
+    auto initConst =
+        init.getDefiningOp<arith::ConstantOp>();
+
+    if (!initConst)
+      return;
+
+    auto initFloat =
+        dyn_cast<FloatAttr>(initConst.getValue());
+
+    if (!initFloat ||
+        !initFloat.getValue().isZero())
+      return;
+
+    Block &body = forOp.getRegion().front();
+
+    // induction variable + one accumulator block argument.
+    if (body.getNumArguments() != 2)
+      return;
+
+    Value inductionVar = body.getArgument(0);
+    Value accumulator = body.getArgument(1);
+
+    // Require exactly:
+    //
+    //   %sub   = arith.subi %base, %iv
+    //   %idx   = arith.addi %sub, %c127
+    //   %value = memref.load ...
+    //   %acc   = arith.addf ...
+    //            memref.store ...
+    //            scf.yield ...
+    auto it = body.begin();
+
+    if (it == body.end())
+      return;
+    auto subOp =
+        dyn_cast<arith::SubIOp>(&*it++);
+
+    if (it == body.end())
+      return;
+    auto indexOp =
+        dyn_cast<arith::AddIOp>(&*it++);
+
+    if (it == body.end())
+      return;
+    auto loadOp =
+        dyn_cast<memref::LoadOp>(&*it++);
+
+    if (it == body.end())
+      return;
+    auto addOp =
+        dyn_cast<arith::AddFOp>(&*it++);
+
+    if (it == body.end())
+      return;
+    auto storeOp =
+        dyn_cast<memref::StoreOp>(&*it++);
+
+    if (it == body.end())
+      return;
+    auto yieldOp =
+        dyn_cast<scf::YieldOp>(&*it++);
+
+    if (it != body.end())
+      return;
+
+    if (!subOp ||
+        !indexOp ||
+        !loadOp ||
+        !addOp ||
+        !storeOp ||
+        !yieldOp)
+      return;
+
+    // Canonical reverse index must begin as:
+    //
+    //   base - inductionVar
+    if (subOp.getRhs() != inductionVar)
+      return;
+
+    Value base = subOp.getLhs();
+
+    if (!base.getType().isIndex())
+      return;
+
+    // Then require:
+    //
+    //   (base - inductionVar) + 127
+    Value offsetValue;
+
+    if (indexOp.getLhs() == subOp.getResult()) {
+      offsetValue = indexOp.getRhs();
+    } else if (indexOp.getRhs() == subOp.getResult()) {
+      offsetValue = indexOp.getLhs();
+    } else {
+      return;
+    }
+
+    llvm::APInt offset;
+
+    if (!matchPattern(offsetValue,
+                      m_ConstantInt(&offset)))
+      return;
+
+    if (offset.getSExtValue() != 127)
+      return;
+
+    // Load and store must use exactly the same reverse index.
+    if (loadOp.getIndices().size() != 1 ||
+        loadOp.getIndices()[0] != indexOp.getResult())
+      return;
+
+    if (storeOp.getIndices().size() != 1 ||
+        storeOp.getIndices()[0] != indexOp.getResult())
+      return;
+
+    // Require:
+    //
+    //   nextAcc = accumulator + loadedValue
+    bool matchesAccumulator =
+        (addOp.getLhs() == accumulator &&
+         addOp.getRhs() == loadOp.getResult()) ||
+        (addOp.getRhs() == accumulator &&
+         addOp.getLhs() == loadOp.getResult());
+
+    if (!matchesAccumulator)
+      return;
+
+    if (storeOp.getValue() != addOp.getResult())
+      return;
+
+    if (yieldOp.getNumOperands() != 1 ||
+        yieldOp.getOperand(0) != addOp.getResult())
+      return;
+
+    auto inputType =
+        dyn_cast<MemRefType>(
+            loadOp.getMemref().getType());
+
+    auto outputType =
+        dyn_cast<MemRefType>(
+            storeOp.getMemref().getType());
+
+    if (!inputType ||
+        !outputType ||
+        inputType.getRank() != 1 ||
+        outputType.getRank() != 1 ||
+        !inputType.getElementType().isF32() ||
+        !outputType.getElementType().isF32())
+      return;
+
+    matches.push_back({
+        forOp,
+        loadOp.getMemref(),
+        storeOp.getMemref(),
+        base
+    });
+  });
+
+  for (auto &match : matches) {
+    auto forOp = match.loop;
+    auto loc = forOp.getLoc();
+
+    OpBuilder builder(forOp);
+
+    auto vecType =
+        VectorType::get(
+            {128},
+            builder.getF32Type());
+
+    auto identityMap =
+        AffineMap::getMultiDimIdentityMap(
+            1,
+            op->getContext());
+
+    SmallVector<Value, 1> indices;
+    indices.push_back(match.base);
+
+    // Read the row in normal forward memory order.
+    auto inputVec =
+        builder.create<vector::TransferReadOp>(
+            loc,
+            vecType,
+            match.input,
+            indices,
+            identityMap);
+
+    auto reverseIntegral =
+        builder.create<npu::VReverseIntegralF32Op>(
+            loc,
+            vecType,
+            inputVec,
+            builder.getI32IntegerAttr(128));
+
+    // Write the result in normal forward memory order.
+    builder.create<vector::TransferWriteOp>(
+        loc,
+        reverseIntegral.getResult(),
+        match.output,
+        indices,
+        identityMap);
+
+    forOp.erase();
+  }
+
+  return success();
+}
+
+
+// Recognize a canonical fixed-length inclusive cumulative-product loop:
+//
+//   acc = 1
+//   for i = 0 .. 127:
+//     idx = base + i
+//     acc = acc * input[idx]
+//     output[idx] = acc
+//
+// and replace it with:
+//
+//   vector.transfer_read input[base] : vector<128xf32>
+//   npu.vcumprod_f32
+//   vector.transfer_write result, output[base]
+//
+// The dynamic-length fallback is intentionally left unchanged.
+static LogicalResult processCumprodScanOps(Operation *op) {
+  struct CumprodScanMatch {
+    scf::ForOp loop;
+    Value input;
+    Value output;
+    Value base;
+  };
+
+  SmallVector<CumprodScanMatch> matches;
+
+  op->walk([&](scf::ForOp forOp) {
+    llvm::APInt lowerBound;
+    llvm::APInt upperBound;
+    llvm::APInt step;
+
+    if (!matchPattern(
+            forOp.getLowerBound(),
+            m_ConstantInt(&lowerBound)) ||
+        !matchPattern(
+            forOp.getUpperBound(),
+            m_ConstantInt(&upperBound)) ||
+        !matchPattern(
+            forOp.getStep(),
+            m_ConstantInt(&step)))
+      return;
+
+    if (!lowerBound.isZero() ||
+        upperBound.getSExtValue() != 128 ||
+        step.getSExtValue() != 1)
+      return;
+
+    if (forOp.getInitArgs().size() != 1 ||
+        forOp.getNumResults() != 1)
+      return;
+
+    // Source code does not use the final scalar accumulator.
+    if (!forOp.getResult(0).use_empty())
+      return;
+
+    Value init =
+        forOp.getInitArgs()[0];
+
+    if (!init.getType().isF32())
+      return;
+
+    auto initConst =
+        init.getDefiningOp<arith::ConstantOp>();
+
+    if (!initConst)
+      return;
+
+    auto initFloat =
+        dyn_cast<FloatAttr>(
+            initConst.getValue());
+
+    if (!initFloat ||
+        initFloat.getValueAsDouble() != 1.0)
+      return;
+
+    Block &body =
+        forOp.getRegion().front();
+
+    // induction variable + cumulative product accumulator.
+    if (body.getNumArguments() != 2)
+      return;
+
+    Value inductionVar =
+        body.getArgument(0);
+
+    Value accumulator =
+        body.getArgument(1);
+
+    // Require exactly:
+    //
+    //   addi
+    //   load
+    //   mulf
+    //   store
+    //   yield
+    auto it = body.begin();
+
+    if (it == body.end())
+      return;
+
+    auto indexOp =
+        dyn_cast<arith::AddIOp>(&*it++);
+
+    if (it == body.end())
+      return;
+
+    auto loadOp =
+        dyn_cast<memref::LoadOp>(&*it++);
+
+    if (it == body.end())
+      return;
+
+    auto mulOp =
+        dyn_cast<arith::MulFOp>(&*it++);
+
+    if (it == body.end())
+      return;
+
+    auto storeOp =
+        dyn_cast<memref::StoreOp>(&*it++);
+
+    if (it == body.end())
+      return;
+
+    auto yieldOp =
+        dyn_cast<scf::YieldOp>(&*it++);
+
+    if (it != body.end())
+      return;
+
+    if (!indexOp ||
+        !loadOp ||
+        !mulOp ||
+        !storeOp ||
+        !yieldOp)
+      return;
+
+    // idx = base + inductionVar
+    Value base;
+
+    if (indexOp.getLhs() == inductionVar) {
+      base = indexOp.getRhs();
+    } else if (
+        indexOp.getRhs() == inductionVar) {
+      base = indexOp.getLhs();
+    } else {
+      return;
+    }
+
+    if (!base.getType().isIndex())
+      return;
+
+    if (loadOp.getIndices().size() != 1 ||
+        loadOp.getIndices()[0] !=
+            indexOp.getResult())
+      return;
+
+    if (storeOp.getIndices().size() != 1 ||
+        storeOp.getIndices()[0] !=
+            indexOp.getResult())
+      return;
+
+    // next = accumulator * loadedValue
+    bool matchesAccumulator =
+        (mulOp.getLhs() == accumulator &&
+         mulOp.getRhs() == loadOp.getResult()) ||
+        (mulOp.getRhs() == accumulator &&
+         mulOp.getLhs() == loadOp.getResult());
+
+    if (!matchesAccumulator)
+      return;
+
+    if (storeOp.getValue() !=
+        mulOp.getResult())
+      return;
+
+    if (yieldOp.getNumOperands() != 1 ||
+        yieldOp.getOperand(0) !=
+            mulOp.getResult())
+      return;
+
+    auto inputType =
+        dyn_cast<MemRefType>(
+            loadOp.getMemref().getType());
+
+    auto outputType =
+        dyn_cast<MemRefType>(
+            storeOp.getMemref().getType());
+
+    if (!inputType ||
+        !outputType ||
+        inputType.getRank() != 1 ||
+        outputType.getRank() != 1 ||
+        !inputType.getElementType().isF32() ||
+        !outputType.getElementType().isF32())
+      return;
+
+    matches.push_back({
+        forOp,
+        loadOp.getMemref(),
+        storeOp.getMemref(),
+        base
+    });
+  });
+
+  for (auto &match : matches) {
+    auto forOp =
+        match.loop;
+
+    auto loc =
+        forOp.getLoc();
+
+    OpBuilder builder(forOp);
+
+    auto vecType =
+        VectorType::get(
+            {128},
+            builder.getF32Type());
+
+    auto identityMap =
+        AffineMap::getMultiDimIdentityMap(
+            1,
+            op->getContext());
+
+    SmallVector<Value, 1> indices{
+        match.base
+    };
+
+    auto inputVec =
+        builder.create<
+            vector::TransferReadOp>(
+            loc,
+            vecType,
+            match.input,
+            indices,
+            identityMap);
+
+    auto cumprod =
+        builder.create<
+            npu::VCumprodF32Op>(
+            loc,
+            vecType,
+            inputVec,
+            builder.getI32IntegerAttr(128));
+
+    builder.create<
+        vector::TransferWriteOp>(
+        loc,
+        cumprod.getResult(),
+        match.output,
+        indices,
+        identityMap);
+
+    forOp.erase();
+  }
+
+  return success();
+}
+
 static LogicalResult processBlockReduceOps(Operation *op) {
   SmallVector<Operation*> blockReduceOps;
 
@@ -1153,6 +1894,30 @@ void ConvertPolygeistToNPUPass::runOnOperation() {
     return signalPassFailure();
   
   ICT_DEBUG("After processBlockReduceOps(): \n");
+  ICT_DEBUG(*getOperation());
+  ICT_DEBUG("end dump\n");
+
+  /// Processing canonical fixed-length inclusive prefix-sum loops.
+  if (failed(processIntegralScanOps(getOperation())))
+    return signalPassFailure();
+
+  ICT_DEBUG("After processIntegralScanOps(): \n");
+  ICT_DEBUG(*getOperation());
+  ICT_DEBUG("end dump\n");
+
+  /// Processing canonical fixed-length reverse cumulative-sum loops.
+  if (failed(processReverseIntegralScanOps(getOperation())))
+    return signalPassFailure();
+
+  ICT_DEBUG("After processReverseIntegralScanOps(): \n");
+  ICT_DEBUG(*getOperation());
+  ICT_DEBUG("end dump\n");
+
+  /// Processing canonical fixed-length cumulative-product loops.
+  if (failed(processCumprodScanOps(getOperation())))
+    return signalPassFailure();
+
+  ICT_DEBUG("After processCumprodScanOps(): \n");
   ICT_DEBUG(*getOperation());
   ICT_DEBUG("end dump\n");
 

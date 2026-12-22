@@ -1433,6 +1433,389 @@ static LogicalResult printNPUOp(CppEmitter &emitter, npu::VReduceF32Op op) {
   return success();
 }
 
+
+// Emit the BANG C float32 integral intrinsic.
+//
+// For prefix sum, BANG requires a 16x16 float lower-triangular matrix
+// in a 4096-byte WRAM region. The matrix is a hardware implementation
+// detail of this NPU op and is materialized locally by the backend.
+//
+// Layout:
+//   row 0 : 1 0 0 ... 0
+//   row 1 : 1 1 0 ... 0
+//   ...
+//   row 15: 1 1 1 ... 1
+//
+// The remaining elements of the 4096-byte kernel buffer are zero.
+static LogicalResult printNPUOp(CppEmitter &emitter,
+                                npu::VIntegralF32Op op) {
+  auto &os = emitter.ostream();
+
+  auto result = op->getResult(0);
+  auto input = op.getInput();
+
+  if (!emitter.hasValueInScope(input)) {
+    return op->emitOpError(
+        "ICT_ERROR(): integral input was not defined!");
+  }
+
+  auto inputType = dyn_cast<VectorType>(input.getType());
+  auto resultType = dyn_cast<VectorType>(result.getType());
+
+  if (!inputType || !resultType) {
+    return op->emitOpError(
+        "ICT_ERROR(): integral input and result must be vectors!");
+  }
+
+  if (!inputType.getElementType().isF32() ||
+      !resultType.getElementType().isF32()) {
+    return op->emitOpError(
+        "ICT_ERROR(): integral currently supports float32 only!");
+  }
+
+  if (inputType.getRank() != 1 || resultType.getRank() != 1) {
+    return op->emitOpError(
+        "ICT_ERROR(): integral currently supports 1D vectors only!");
+  }
+
+  auto numElems = op.getNumElems();
+
+  // BANG float integral requires size * sizeof(float) to be 64-byte aligned.
+  if (numElems <= 0 || numElems % 16 != 0) {
+    return op->emitOpError(
+        "ICT_ERROR(): integral float32 numElems must be "
+        "a positive multiple of 16!");
+  }
+
+  if (numElems * sizeof(float) > 65472) {
+    return op->emitOpError(
+        "ICT_ERROR(): integral input exceeds BANG size limit!");
+  }
+
+  if (inputType.getNumElements() != numElems ||
+      resultType.getNumElements() != numElems) {
+    return op->emitOpError(
+        "ICT_ERROR(): integral vector size does not match numElems!");
+  }
+
+  // __bang_integral forbids dst/src overlap.
+  if (!emitter.shouldDeclareVariablesAtTop()) {
+    if (failed(emitter.emitVariableDeclaration(result, true)))
+      return failure();
+  }
+
+  auto resultName = emitter.getOrCreateName(result);
+
+  std::string kernelNram =
+      "__integral_kernel_nram_" + resultName.str();
+  std::string kernelWram =
+      "__integral_kernel_wram_" + resultName.str();
+
+  // BANG requires exactly 4096 bytes of kernel storage.
+  os << "__nram__ float " << kernelNram << "[1024];\n";
+  os << "__wram__ float " << kernelWram << "[1024];\n";
+
+  // Initialize the whole kernel buffer to zero.
+  os << "__bang_write_value(" << kernelNram
+     << ", 1024, (float)0.0f);\n";
+
+  // Materialize the 16x16 lower-triangular matrix.
+  //
+  // Every row begins at a 64-byte boundary because:
+  //   16 floats * 4 bytes = 64 bytes.
+  for (int row = 0; row < 16; ++row) {
+    os << "__bang_write_value(" << kernelNram
+       << " + " << row * 16
+       << ", " << row + 1
+       << ", (float)1.0f);\n";
+  }
+
+  os << "__memcpy("
+     << kernelWram << ", "
+     << kernelNram
+     << ", 4096, NRAM2WRAM);\n";
+
+  os << "__bang_integral("
+     << resultName << ", "
+     << emitter.getOrCreateName(input) << ", "
+     << kernelWram << ", "
+     << numElems << ")";
+
+  return success();
+}
+
+
+// Emit reverse cumulative sum using the already-supported BANG integral:
+//
+//   prefix[i] = sum(input[0:i])
+//   total     = prefix[numElems - 1]
+//   result[i] = total - prefix[i] + input[i]
+//
+// This intentionally keeps VIntegralF32Op unchanged so the already-validated
+// forward cumsum path is unaffected.
+static LogicalResult printNPUOp(
+    CppEmitter &emitter,
+    npu::VReverseIntegralF32Op op) {
+  auto &os = emitter.ostream();
+
+  auto result = op->getResult(0);
+  auto input = op.getInput();
+
+  if (!emitter.hasValueInScope(input)) {
+    return op->emitOpError(
+        "ICT_ERROR(): reverse integral input was not defined!");
+  }
+
+  auto inputType = dyn_cast<VectorType>(input.getType());
+  auto resultType = dyn_cast<VectorType>(result.getType());
+
+  if (!inputType || !resultType) {
+    return op->emitOpError(
+        "ICT_ERROR(): reverse integral input and result must be vectors!");
+  }
+
+  if (!inputType.getElementType().isF32() ||
+      !resultType.getElementType().isF32()) {
+    return op->emitOpError(
+        "ICT_ERROR(): reverse integral currently supports float32 only!");
+  }
+
+  if (inputType.getRank() != 1 ||
+      resultType.getRank() != 1) {
+    return op->emitOpError(
+        "ICT_ERROR(): reverse integral currently supports 1D vectors only!");
+  }
+
+  auto numElems = op.getNumElems();
+
+  if (numElems <= 0 || numElems % 16 != 0) {
+    return op->emitOpError(
+        "ICT_ERROR(): reverse integral float32 numElems must be "
+        "a positive multiple of 16!");
+  }
+
+  if (numElems * sizeof(float) > 65472) {
+    return op->emitOpError(
+        "ICT_ERROR(): reverse integral input exceeds BANG size limit!");
+  }
+
+  if (inputType.getNumElements() != numElems ||
+      resultType.getNumElements() != numElems) {
+    return op->emitOpError(
+        "ICT_ERROR(): reverse integral vector size does not match numElems!");
+  }
+
+  if (!emitter.shouldDeclareVariablesAtTop()) {
+    if (failed(emitter.emitVariableDeclaration(result, true)))
+      return failure();
+  }
+
+  auto resultName = emitter.getOrCreateName(result);
+  auto inputName = emitter.getOrCreateName(input);
+
+  std::string prefixName =
+      "__reverse_integral_prefix_" + resultName.str();
+
+  std::string totalVecName =
+      "__reverse_integral_total_vec_" + resultName.str();
+
+  std::string tempName =
+      "__reverse_integral_temp_" + resultName.str();
+
+  std::string kernelNram =
+      "__reverse_integral_kernel_nram_" + resultName.str();
+
+  std::string kernelWram =
+      "__reverse_integral_kernel_wram_" + resultName.str();
+
+  os << "__nram__ float "
+     << prefixName << "[" << numElems << "];\n";
+
+  os << "__nram__ float "
+     << totalVecName << "[" << numElems << "];\n";
+
+  os << "__nram__ float "
+     << tempName << "[" << numElems << "];\n";
+
+  os << "__nram__ float "
+     << kernelNram << "[1024];\n";
+
+  os << "__wram__ float "
+     << kernelWram << "[1024];\n";
+
+  // Same valid 16x16 lower-triangular kernel used by VIntegralF32Op.
+  os << "__bang_write_value("
+     << kernelNram
+     << ", 1024, (float)0.0f);\n";
+
+  for (int row = 0; row < 16; ++row) {
+    os << "__bang_write_value("
+       << kernelNram
+       << " + " << row * 16
+       << ", " << row + 1
+       << ", (float)1.0f);\n";
+  }
+
+  os << "__memcpy("
+     << kernelWram << ", "
+     << kernelNram
+     << ", 4096, NRAM2WRAM);\n";
+
+  // Inclusive forward prefix sum.
+  os << "__bang_integral("
+     << prefixName << ", "
+     << inputName << ", "
+     << kernelWram << ", "
+     << numElems << ");\n";
+
+  // Broadcast the final prefix value (= total sum).
+  //
+  // __bang_write_value accepts a runtime float scalar value.
+  os << "__bang_write_value("
+     << totalVecName << ", "
+     << numElems << ", "
+     << prefixName << "[" << (numElems - 1) << "]);\n";
+
+  // temp = total - prefix
+  os << "__bang_sub("
+     << tempName << ", "
+     << totalVecName << ", "
+     << prefixName << ", "
+     << numElems << ");\n";
+
+  // result = temp + input
+  os << "__bang_add("
+     << resultName << ", "
+     << tempName << ", "
+     << inputName << ", "
+     << numElems << ")";
+
+  return success();
+}
+
+
+// Emit a fixed-length float32 inclusive prefix product.
+//
+// The scalar cumulative-product recurrence has a loop-carried dependency,
+// so it cannot be converted directly into one vector multiply.
+//
+// Instead, perform a seven-stage Hillis-Steele parallel scan in NRAM:
+//
+//   offset = 1, 2, 4, 8, 16, 32, 64
+//
+// At each stage:
+//
+//   snapshot = result
+//   result[i] = snapshot[i] * snapshot[i - offset]
+//
+// for i >= offset. Elements below offset remain unchanged.
+//
+// All arithmetic is performed with the native BANG __bang_mul primitive.
+static LogicalResult printNPUOp(
+    CppEmitter &emitter,
+    npu::VCumprodF32Op op) {
+  auto &os = emitter.ostream();
+
+  auto result = op->getResult(0);
+  auto input = op.getInput();
+
+  if (!emitter.hasValueInScope(input)) {
+    return op->emitOpError(
+        "ICT_ERROR(): cumprod input was not defined!");
+  }
+
+  auto inputType =
+      dyn_cast<VectorType>(input.getType());
+
+  auto resultType =
+      dyn_cast<VectorType>(result.getType());
+
+  if (!inputType || !resultType) {
+    return op->emitOpError(
+        "ICT_ERROR(): cumprod input and result must be vectors!");
+  }
+
+  if (!inputType.getElementType().isF32() ||
+      !resultType.getElementType().isF32()) {
+    return op->emitOpError(
+        "ICT_ERROR(): cumprod currently supports float32 only!");
+  }
+
+  if (inputType.getRank() != 1 ||
+      resultType.getRank() != 1) {
+    return op->emitOpError(
+        "ICT_ERROR(): cumprod currently supports 1D vectors only!");
+  }
+
+  auto numElems = op.getNumElems();
+
+  if (numElems != 128) {
+    return op->emitOpError(
+        "ICT_ERROR(): cumprod currently supports exactly 128 elements!");
+  }
+
+  if (inputType.getNumElements() != numElems ||
+      resultType.getNumElements() != numElems) {
+    return op->emitOpError(
+        "ICT_ERROR(): cumprod vector size does not match numElems!");
+  }
+
+  if (!emitter.shouldDeclareVariablesAtTop()) {
+    if (failed(
+            emitter.emitVariableDeclaration(
+                result,
+                true)))
+      return failure();
+  }
+
+  auto resultName =
+      emitter.getOrCreateName(result);
+
+  auto inputName =
+      emitter.getOrCreateName(input);
+
+  std::string tempName =
+      "__cumprod_scan_tmp_" +
+      resultName.str();
+
+  os << "__nram__ float "
+     << tempName
+     << "[128];\n";
+
+  // Initial scan state.
+  os << "__memcpy("
+     << resultName << ", "
+     << inputName
+     << ", 128 * sizeof(float), NRAM2NRAM);\n";
+
+  const int offsets[] = {
+      1, 2, 4, 8, 16, 32, 64
+  };
+
+  for (int stage = 0; stage < 7; ++stage) {
+    int offset = offsets[stage];
+    int count = 128 - offset;
+
+    // Snapshot the previous scan stage because every element in this
+    // stage must read values from the same previous stage.
+    os << "__memcpy("
+       << tempName << ", "
+       << resultName
+       << ", 128 * sizeof(float), NRAM2NRAM);\n";
+
+    os << "__bang_mul("
+       << resultName << " + " << offset << ", "
+       << tempName << " + " << offset << ", "
+       << tempName << ", "
+       << count << ")";
+
+    if (stage != 6)
+      os << ";\n";
+  }
+
+  return success();
+}
+
 static LogicalResult printNPUOp(CppEmitter &emitter, npu::VFusionF32Op op) {
   auto &os = emitter.ostream();
   auto result = op->getResult(0);
@@ -2661,7 +3044,8 @@ LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
                 npu::MOVEVF32Op, npu::BlockIdOp, npu::BlockNumOp,
                 npu::LoadF32Op, npu::AtomicAddF32Op, npu::MlpOp,
                 npu::TransposeOp, npu::ReshapeFilterOp, npu::AllocaOp,
-                npu::VReduceF32Op, npu::VFusionF32Op,
+                npu::VReduceF32Op, npu::VIntegralF32Op,
+                npu::VReverseIntegralF32Op, npu::VCumprodF32Op, npu::VFusionF32Op,
                 npu::VAbsF32Op, npu::VLogF32Op,
                 npu::VCmpF32Op, npu::VFilterF32Op, npu::VCmpFilterF32Op>(
               [&](auto op) { return printNPUOp(*this, op); })
