@@ -17,7 +17,7 @@ MLU_CC = $(NEUWARE_HOME)/bin/cncc
 CC = g++
 LINKER = $(NEUWARE_HOME)/bin/cncc
 
-MLU_FLAG = -I$(INC_DIR) --bang-mlu-arch=mtp_372 -std=c++17 -fPIC -O3
+MLU_FLAG = -I$(INC_DIR) --bang-arch=compute_60 -std=c++17 -fPIC -O3
 CXX_FLAG = -I$(INC_DIR) -I$(NEUWARE_HOME)/include -std=c++17 -fPIC -O3
 LINK_FLAG = -L$(NEUWARE_HOME)/lib64 -lstdc++ -lm -lcnrt -lcnnl
 
