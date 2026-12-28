@@ -78,8 +78,10 @@ void ValueCategory::store(mlir::Location loc, mlir::OpBuilder &builder,
               builder.create<polygeist::Memref2PointerOp>(loc, spt, toStore);
         }
       }
-    } else { // toStore.getType() == pt.getElementType()
-      assert(toStore.getType() == pt.getElementType() && "expect same type");
+    }
+    // Converting a memref initializer to an LLVM pointer still requires
+    // storing that pointer in the destination aggregate.
+    if (toStore.getType() == pt.getElementType()) {
       builder.create<mlir::LLVM::StoreOp>(loc, toStore, val);
     }
     return;

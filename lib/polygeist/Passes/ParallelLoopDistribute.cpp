@@ -2702,12 +2702,65 @@ struct CPUifyPass : public SCFCPUifyBase<CPUifyPass> {
         DistributeAroundBarrier<affine::AffineParallelOp, UseMinCut>>(
         &getContext());
   }
+  // After distributing block-wide barriers, isolate each logical warp.
+  // Loop bounds and predicates at shuffle sites need only be uniform
+  // within a warp. Distributing them over the block reads lane zero's
+  // predicate for every warp, even for inactive rows.
+  LogicalResult splitWarpPhases(bool &changed) {
+    SmallVector<scf::ParallelOp> phases;
+    getOperation()->walk([&](scf::ParallelOp par) {
+      auto found = par.walk([](Operation *op) {
+        return op->hasAttr("cvmcc.warp") ? WalkResult::interrupt()
+                                         : WalkResult::advance();
+      });
+      if (found.wasInterrupted()) phases.push_back(par);
+    });
+    changed = !phases.empty();
+    for (auto par : phases) {
+      if (par.getNumLoops() != 1 || par.getNumResults() ||
+          !matchPattern(par.getLowerBound()[0], m_Zero()) ||
+          !matchPattern(par.getStep()[0], m_One()))
+        return par.emitError("expected a normalized CUDA thread loop");
+      OpBuilder b(par);
+      auto loc = par.getLoc();
+      Value width = b.create<arith::ConstantIndexOp>(loc, 32);
+      Value zero = par.getLowerBound()[0], one = par.getStep()[0];
+      auto warp = b.create<scf::ForOp>(loc, zero, par.getUpperBound()[0], width);
+      b.setInsertionPointToStart(warp.getBody());
+      auto lanes = b.create<scf::ParallelOp>(loc, ValueRange{zero},
+                                             ValueRange{width}, ValueRange{one});
+      b.setInsertionPointToStart(lanes.getBody());
+      IRMapping mapping;
+      Value tid = b.create<arith::AddIOp>(loc, warp.getInductionVar(),
+                                          lanes.getBody()->getArgument(0));
+      mapping.map(par.getBody()->getArgument(0), tid);
+      for (auto &op : par.getBody()->without_terminator())
+        b.clone(op, mapping);
+      lanes.walk([&](Operation *op) {
+        if (!op->hasAttr("cvmcc.warp")) return;
+        OpBuilder at(op);
+        at.create<polygeist::BarrierOp>(op->getLoc(), lanes.getBody()->getArguments());
+        op->erase();
+      });
+      par.erase();
+    }
+    return success();
+  }
+
   CPUifyPass() = default;
   CPUifyPass(StringRef method) { this->method.setValue(method.str()); }
   void runOnOperation() override {
     StringRef method(this->method);
     if (method.startswith("distribute")) {
-      {
+      for (int phase = 0; phase < 2; ++phase) {
+        if (phase) {
+          bool changed = false;
+          if (failed(splitWarpPhases(changed))) {
+            signalPassFailure();
+            return;
+          }
+          if (!changed) break;
+        }
         RewritePatternSet patterns(&getContext());
         if (method.contains("mincut"))
           addPatterns<true>(patterns, method);

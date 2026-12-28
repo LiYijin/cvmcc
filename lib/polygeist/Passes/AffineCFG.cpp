@@ -638,8 +638,16 @@ void fully2ComposeAffineMapAndOperands(PatternRewriter &builder, AffineMap *map,
     }
   }
   assert(map->getNumInputs() == operands->size());
-  while (need(map, operands)) {
+  // Recreated casts can change SSA identity indefinitely. Each partial
+  // composition is equivalent, so bound the work even for those cycles.
+  for (unsigned depth = 0; depth < 64 && need(map, operands); ++depth) {
+    // A candidate may be non-composable in this dominance scope. Stop
+    // when normalization leaves both the expression and its bindings intact.
+    auto previousMap = *map;
+    SmallVector<Value> previousOperands(operands->begin(), operands->end());
     composeAffineMapAndOperands(map, operands, builder, DI);
+    if (*map == previousMap && previousOperands == *operands)
+      break;
     assert(map->getNumInputs() == operands->size());
   }
   *map = simplifyAffineMap(*map);
@@ -692,7 +700,7 @@ void fully2ComposeIntegerSetAndOperands(PatternRewriter &builder,
   }
   auto map = AffineMap::get(set->getNumDims(), set->getNumSymbols(),
                             set->getConstraints(), set->getContext());
-  while (need(&map, operands)) {
+  for (unsigned depth = 0; depth < 64 && need(&map, operands); ++depth) {
     composeAffineMapAndOperands(&map, operands, builder, DI);
   }
   map = simplifyAffineMap(map);

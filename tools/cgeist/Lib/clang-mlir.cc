@@ -557,6 +557,22 @@ mlir::Value MLIRScanner::createAllocOp(mlir::Type t, VarDecl *name,
     if (!alloc) {
       if (pshape == ShapedType::kDynamic)
         shape[0] = 1;
+      // All logical lanes of a CUDA block share one task. The
+      // launcher supplies a bound for one extern shared scalar array.
+      if (UseMyPass && name && name->hasAttr<CUDASharedAttr>() &&
+          name->getType()->isIncompleteArrayType() && shape.size() == 1 &&
+          mt.getElementType().isIntOrFloat()) {
+        const char *bytes = std::getenv("CUDA2BANG_SHARED_BYTES");
+        const char *block = std::getenv("POLYGEIST_GPU_KERNEL_BLOCK_SIZE");
+        unsigned capacity = 0;
+        unsigned width = (mt.getElementType().getIntOrFloatBitWidth() + 7) / 8;
+        if (bytes && block &&
+            !llvm::StringRef(bytes).getAsInteger(10, capacity) &&
+            capacity >= width) {
+          shape[0] = capacity / width;
+          if (llvm::StringRef(block) == "1") memspace = 0;
+        }
+      }
       mr = mlir::MemRefType::get(
           shape, mt.getElementType(), MemRefLayoutAttrInterface(),
           wrapIntegerMemorySpace(memspace, mt.getContext()));
@@ -2820,7 +2836,7 @@ ValueCategory MLIRScanner::VisitBinaryOperator(clang::BinaryOperator *BO) {
   }
   // TODO note assumptions made here about unsigned / unordered
   bool signedType = true;
-  if (auto bit = dyn_cast<clang::BuiltinType>(&*BO->getType())) {
+  if (auto bit = dyn_cast<clang::BuiltinType>(&*BO->getType().getCanonicalType())) {
     if (bit->isUnsignedInteger())
       signedType = false;
     if (bit->isSignedInteger())
@@ -2893,7 +2909,7 @@ ValueCategory MLIRScanner::VisitBinaryOperator(clang::BinaryOperator *BO) {
   case clang::BinaryOperator::Opcode::BO_EQ:
   case clang::BinaryOperator::Opcode::BO_NE: {
     signedType = true;
-    if (auto bit = dyn_cast<clang::BuiltinType>(&*BO->getLHS()->getType())) {
+    if (auto bit = dyn_cast<clang::BuiltinType>(&*BO->getLHS()->getType().getCanonicalType())) {
       if (bit->isUnsignedInteger())
         signedType = false;
       if (bit->isSignedInteger())
@@ -3361,30 +3377,27 @@ ValueCategory MLIRScanner::VisitBinaryOperator(clang::BinaryOperator *BO) {
     lhs.store(loc, builder, result);
     return lhs;
   }
-  case clang::BinaryOperator::Opcode::BO_AndAssign: {
-    assert(lhs.isReference);
-    auto prev = lhs.getValue(loc, builder);
-
-    mlir::Value result =
-        builder.create<AndIOp>(loc, prev, rhs.getValue(loc, builder));
-    lhs.store(loc, builder, result);
-    return lhs;
-  }
-  case clang::BinaryOperator::Opcode::BO_OrAssign: {
-    assert(lhs.isReference);
-    auto prev = lhs.getValue(loc, builder);
-
-    mlir::Value result =
-        builder.create<OrIOp>(loc, prev, rhs.getValue(loc, builder));
-    lhs.store(loc, builder, result);
-    return lhs;
-  }
+  case clang::BinaryOperator::Opcode::BO_AndAssign:
+  case clang::BinaryOperator::Opcode::BO_OrAssign:
   case clang::BinaryOperator::Opcode::BO_XorAssign: {
     assert(lhs.isReference);
     auto prev = lhs.getValue(loc, builder);
 
-    mlir::Value result =
-        builder.create<XOrIOp>(loc, prev, rhs.getValue(loc, builder));
+    // Bitwise compound assignment stores only the low bits of the
+    // promoted result. Narrow the promoted RHS to the storage width.
+    mlir::Value operand = rhs.getValue(loc, builder);
+    if (isa<mlir::IntegerType>(prev.getType()) &&
+        isa<mlir::IntegerType>(operand.getType()) &&
+        operand.getType().getIntOrFloatBitWidth() >
+            prev.getType().getIntOrFloatBitWidth())
+      operand = builder.create<TruncIOp>(loc, prev.getType(), operand);
+    mlir::Value result;
+    if (BO->getOpcode() == clang::BO_AndAssign)
+      result = builder.create<AndIOp>(loc, prev, operand);
+    else if (BO->getOpcode() == clang::BO_OrAssign)
+      result = builder.create<OrIOp>(loc, prev, operand);
+    else
+      result = builder.create<XOrIOp>(loc, prev, operand);
     lhs.store(loc, builder, result);
     return lhs;
   }
@@ -3550,6 +3563,10 @@ ValueCategory MLIRScanner::VisitDeclRefExpr(DeclRefExpr *E) {
 
   if (auto PD = dyn_cast<VarDecl>(E->getDecl())) {
     auto found = params.find(PD);
+    // VisitVarDecl keys the local allocation by canonical declaration.
+    // Each template instantiation can reference a new extern shared redecl.
+    if (found == params.end() && PD->hasAttr<CUDASharedAttr>())
+      found = params.find(PD->getCanonicalDecl());
     if (found != params.end()) {
       auto res = found->second;
       assert(res.val);
@@ -4315,13 +4332,9 @@ ValueCategory MLIRScanner::VisitCastExpr(CastExpr *E) {
       llvm::errs() << " scalar: " << scalar << "\n";
     }
     auto prevTy = scalar.getType().cast<mlir::IntegerType>();
-    bool signedType = true;
-    if (auto bit = dyn_cast<clang::BuiltinType>(&*E->getSubExpr()->getType())) {
-      if (bit->isUnsignedInteger())
-        signedType = false;
-      if (bit->isSignedInteger())
-        signedType = true;
-    }
+    // Typedefs such as uint16_t and elaborated types must keep the
+    // signedness of their underlying type during integer promotion.
+    bool signedType = !E->getSubExpr()->getType()->isUnsignedIntegerOrEnumerationType();
 
     if (prevTy == postTy)
       return ValueCategory(scalar, /*isReference*/ false);
@@ -5324,6 +5337,33 @@ MLIRASTConsumer::GetOrCreateMLIRFunction(const FunctionDecl *FD,
   mlir::func::FuncOp function = mlir::func::FuncOp(mlir::func::FuncOp::create(
       getMLIRLocation(FD->getLocation()), name, funcType));
 
+  // Preserve the spelling independently of the mangled specialization.
+  // LLVM's Itanium demangler does not recognize every CUDA scalar type.
+  if (UseMyPass && FD->hasAttr<CUDAGlobalAttr>() && FD->getIdentifier()) {
+    std::string spelling = FD->getNameAsString();
+    // Boolean specializations can share the same parameter types. Give
+    // launchers a stable way to distinguish them without a C++ mangler.
+    const char *suffix = std::getenv("CUDA2BANG_BOOL_SUFFIX");
+    if (suffix && llvm::StringRef(suffix) == "1")
+      if (auto *args = FD->getTemplateSpecializationArgs())
+        for (const auto &arg : args->asArray())
+          if (arg.getKind() == clang::TemplateArgument::Integral &&
+              arg.getIntegralType()->isBooleanType())
+            spelling += arg.getAsIntegral().isZero() ? "_false" : "_true";
+    // Distinguish non-negative dimension specializations with identical
+    // argument types. Keep the default spelling for existing launchers.
+    const char *dims = std::getenv("CUDA2BANG_DIM_SUFFIX");
+    if (dims && llvm::StringRef(dims) == "1")
+      if (auto *args = FD->getTemplateSpecializationArgs())
+        for (const auto &arg : args->asArray())
+          if (arg.getKind() == clang::TemplateArgument::Integral &&
+              !arg.getIntegralType()->isBooleanType() &&
+              arg.getAsIntegral().isNonNegative() &&
+              arg.getAsIntegral().getActiveBits() <= 64)
+            spelling += "_" + std::to_string(arg.getAsIntegral().getZExtValue());
+    function->setAttr("polygeist.kernel_name", builder.getStringAttr(spelling));
+  }
+
   if ((FD->hasAttr<CUDAGlobalAttr>() || FD->hasAttr<CUDADeviceAttr>()) &&
       !FD->hasAttr<CUDAHostAttr>()) {
     function->setAttr("polygeist.device_only_func",
@@ -5361,6 +5401,9 @@ MLIRASTConsumer::GetOrCreateMLIRFunction(const FunctionDecl *FD,
 }
 
 void MLIRASTConsumer::run() {
+  // Do not lower recovery expressions from ill-formed instantiations.
+  if (CGM.getDiags().hasErrorOccurred())
+    return;
   while (functionsToEmit.size()) {
     const FunctionDecl *FD = functionsToEmit.front();
     functionsToEmit.pop_front();
@@ -5738,6 +5781,10 @@ mlir::Type MLIRASTConsumer::getMLIRType(clang::QualType qt, bool *implicitRef,
     for (auto f : RT->getDecl()->fields()) {
       bool subRef = false;
       auto ty = getMLIRType(f->getType(), &subRef, /*allowMerge*/ false);
+      // A by-value CUDA aggregate stores native pointers and inline arrays,
+      // never MLIR memref descriptors. Preserve its identified ABI type.
+      if (UseMyPass && isa<MemRefType>(ty) && types.size() < ST->getNumElements())
+        ty = typeTranslator.translateType(ST->getElementType(types.size()));
       assert(!subRef);
       innerLLVM |= ty.isa<LLVM::LLVMPointerType, LLVM::LLVMStructType,
                           LLVM::LLVMArrayType>();
@@ -5953,6 +6000,10 @@ mlir::Type MLIRASTConsumer::getMLIRType(clang::QualType qt, bool *implicitRef,
     if (T->isVoidTy()) {
       return builder.getNoneType();
     }
+    if (T->isHalfTy() || (UseMyPass && t->isHalfType()))
+      return builder.getF16Type();
+    if (T->isBFloatTy())
+      return builder.getBF16Type();
     if (T->isFloatTy()) {
       return builder.getF32Type();
     }
@@ -6121,6 +6172,14 @@ static bool parseMLIR(const char *Argv0, std::vector<std::string> filenames,
   }
   if (CUDAGPUArch != "") {
     Argv.emplace_back("--cuda-gpu-arch=", CUDAGPUArch);
+    // The BANG pipeline inlines device helpers before lowering to NPU.
+    // Permit __fp16 arguments and results without a host ABI promotion.
+    if (UseMyPass) {
+      Argv.push_back("-Xclang");
+      Argv.push_back("-fnative-half-arguments-and-returns");
+      Argv.push_back("-Xclang");
+      Argv.push_back("-fnative-half-type");
+    }
   }
   if (CUDAPath != "") {
     Argv.emplace_back("--cuda-path=", CUDAPath);

@@ -266,12 +266,12 @@ struct Memref2PointerOpLowering
     auto loc = op.getLoc();
 
     auto LPT = op.getType().cast<LLVM::LLVMPointerType>();
-    auto space0 = op.getSource().getType().getMemorySpaceAsInt();
-    if (transformed.getSource().getType().isa<LLVM::LLVMPointerType>()) {
-      mlir::Value ptr = rewriter.create<LLVM::BitcastOp>(
-          loc, LLVM::LLVMPointerType::get(op.getContext(), space0),
-          transformed.getSource());
-      if (space0 != LPT.getAddressSpace())
+    // The target may have remapped the memref's storage (e.g. shared
+    // memory to task-local NRAM). Cast from the actual lowered pointer.
+    if (auto source = dyn_cast<LLVM::LLVMPointerType>(
+            transformed.getSource().getType())) {
+      Value ptr = transformed.getSource();
+      if (source.getAddressSpace() != LPT.getAddressSpace())
         ptr = rewriter.create<LLVM::AddrSpaceCastOp>(loc, LPT, ptr);
       rewriter.replaceOp(op, {ptr});
       return success();
@@ -287,9 +287,8 @@ struct Memref2PointerOpLowering
     Value ptr = targetMemRef.alignedPtr(rewriter, loc);
     Value idxs[] = {baseOffset};
     ptr = rewriter.create<LLVM::GEPOp>(loc, ptr.getType(), ptr, idxs);
-    ptr = rewriter.create<LLVM::BitcastOp>(
-        loc, LLVM::LLVMPointerType::get(op.getContext(), space0), ptr);
-    if (space0 != LPT.getAddressSpace())
+    if (cast<LLVM::LLVMPointerType>(ptr.getType()).getAddressSpace() !=
+        LPT.getAddressSpace())
       ptr = rewriter.create<LLVM::AddrSpaceCastOp>(loc, LPT, ptr);
 
     rewriter.replaceOp(op, {ptr});

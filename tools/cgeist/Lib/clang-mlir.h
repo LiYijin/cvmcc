@@ -247,6 +247,7 @@ public:
   ValueCategory getComplexPartRef(mlir::Location loc, mlir::Value complex,
                                   int fnum);
 
+  ValueCategory VisitGCCAsmStmt(clang::GCCAsmStmt *stmt);
   ValueCategory VisitDeclStmt(clang::DeclStmt *decl);
 
   ValueCategory VisitImplicitValueInitExpr(clang::ImplicitValueInitExpr *decl);

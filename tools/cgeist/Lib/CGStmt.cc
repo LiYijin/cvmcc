@@ -1048,6 +1048,60 @@ ValueCategory MLIRScanner::VisitAttributedStmt(AttributedStmt *AS) {
 }
 
 ValueCategory MLIRScanner::VisitCompoundStmt(clang::CompoundStmt *stmt) {
+  // Lower a complete chain of early scalar returns as a single SSA value.
+  // Promoting separate stores under keepRunning guards can otherwise lose an
+  // intermediate return when its guard is folded into the next condition.
+  if (returnVal && EmittingFunctionDecl && stmt == EmittingFunctionDecl->getBody() &&
+      EmittingFunctionDecl->getReturnType()->isBooleanType() &&
+      stmt->size() >= 2 && isa<ReturnStmt>(stmt->body_back())) {
+    SmallVector<std::pair<IfStmt *, ReturnStmt *>> branches;
+    for (auto *s : stmt->body()) {
+      auto *branch = dyn_cast<IfStmt>(s);
+      if (!branch || branch->getElse() || branch->getInit() ||
+          branch->getConditionVariable() || branch->isConstexpr() ||
+          branch->isConsteval() ||
+          !branch->getCond() || !branch->getCond()->getType()->isBooleanType())
+        break;
+      auto *then = branch->getThen();
+      if (auto *block = dyn_cast<CompoundStmt>(then); block && block->size() == 1)
+        then = block->body_front();
+      auto *ret = dyn_cast<ReturnStmt>(then);
+      if (!ret || !ret->getRetValue() || !ret->getRetValue()->getType()->isBooleanType())
+        break;
+      branches.emplace_back(branch, ret);
+    }
+    auto *last = cast<ReturnStmt>(stmt->body_back());
+    if (branches.size() + 1 == stmt->size() &&
+        last->getRetValue() && last->getRetValue()->getType()->isBooleanType()) {
+      auto loc = getMLIRLocation(stmt->getBeginLoc());
+      auto ty = cast<MemRefType>(returnVal.getType()).getElementType();
+      auto value = [&](ReturnStmt *ret) -> mlir::Value {
+        auto v = Visit(ret->getRetValue()).getValue(loc, builder);
+        if (v.getType() == ty)
+          return v;
+        return builder.create<arith::ExtUIOp>(loc, ty, v);
+      };
+      std::function<mlir::Value(unsigned)> lower = [&](unsigned i) -> mlir::Value {
+        if (i == branches.size())
+          return value(last);
+        auto [branch, ret] = branches[i];
+        auto cond = Visit(branch->getCond()).getValue(loc, builder);
+        if (!cond.getType().isInteger(1))
+          cond = builder.create<arith::CmpIOp>(
+              loc, CmpIPredicate::ne, cond,
+              builder.create<ConstantIntOp>(loc, 0, cast<IntegerType>(cond.getType())));
+        auto result = builder.create<scf::IfOp>(loc, TypeRange{ty}, cond, true);
+        OpBuilder::InsertionGuard guard(builder);
+        builder.setInsertionPointToStart(result.thenBlock());
+        builder.create<scf::YieldOp>(loc, value(ret));
+        builder.setInsertionPointToStart(result.elseBlock());
+        builder.create<scf::YieldOp>(loc, lower(i + 1));
+        return result.getResult(0);
+      };
+      builder.create<memref::StoreOp>(loc, lower(0), returnVal);
+      return nullptr;
+    }
+  }
   for (auto *a : stmt->children()) {
     IfScope scope(*this);
     Visit(a);
@@ -1198,4 +1252,63 @@ ValueCategory MLIRScanner::VisitReturnStmt(clang::ReturnStmt *stmt) {
   }
 
   return nullptr;
+}
+
+// Lower the single-instruction PTX forms with immediate selectors directly
+// into integer operations. Restrict matching to the documented operand order.
+ValueCategory MLIRScanner::VisitGCCAsmStmt(clang::GCCAsmStmt *stmt) {
+  auto text = stmt->getAsmString()->getString().trim();
+  bool lop = text == "lop3.b32 %0, %1, %2, %3, %4;";
+  bool perm = text == "prmt.b32 %0, %1, %2, %3;";
+  if ((!lop && !perm) || stmt->getNumOutputs() != 1 ||
+      stmt->getNumInputs() != (lop ? 4u : 3u))
+    return {};
+  auto loc = getMLIRLocation(stmt->getBeginLoc());
+  auto imm = stmt->getInputExpr(lop ? 3 : 2)->getIntegerConstantExpr(
+      Glob.CGM.getContext());
+  if (!imm) {
+    emitError(loc, "expected constant PTX selector");
+    return {};
+  }
+  auto selector = imm->getZExtValue();
+  auto input = [&](unsigned i) {
+    return Visit(stmt->getInputExpr(i)).getValue(loc, builder);
+  };
+  auto constant = [&](uint32_t value) -> mlir::Value {
+    return builder.create<ConstantIntOp>(loc, value, 32);
+  };
+  mlir::Value a = input(0), b = input(1), result = constant(0);
+  if (lop) {
+    mlir::Value c = input(2);
+    // Shannon expansion over the three inputs, with C as the low bit.
+    mlir::Value table[8];
+    for (int i = 0; i < 8; ++i)
+      table[i] = constant((selector >> i) & 1 ? UINT32_MAX : 0);
+    int count = 8;
+    for (auto key : {c, b, a}) {
+      count /= 2;
+      for (int i = 0; i < count; ++i) {
+        auto lo = table[2 * i], hi = table[2 * i + 1];
+        auto diff = builder.create<XOrIOp>(loc, lo, hi);
+        auto mask = builder.create<AndIOp>(loc, key, diff);
+        table[i] = builder.create<XOrIOp>(loc, lo, mask);
+      }
+    }
+    result = table[0];
+  } else {
+    for (int i = 0; i < 4; ++i) {
+      unsigned sel = (selector >> (4 * i)) & 15;
+      mlir::Value byte = builder.create<ShRUIOp>(
+          loc, sel & 4 ? b : a, constant(8 * (sel & 3)));
+      if (sel & 8) {
+        byte = builder.create<ShLIOp>(loc, byte, constant(24));
+        byte = builder.create<ShRSIOp>(loc, byte, constant(31));
+      }
+      byte = builder.create<AndIOp>(loc, byte, constant(255));
+      byte = builder.create<ShLIOp>(loc, byte, constant(8 * i));
+      result = builder.create<OrIOp>(loc, result, byte);
+    }
+  }
+  Visit(stmt->getOutputExpr(0)).store(loc, builder, result);
+  return {};
 }

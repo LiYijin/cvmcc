@@ -109,7 +109,7 @@ static cl::opt<std::string> EmitNPU("emit-npu", cl::init(""),
 static cl::opt<bool> EmitDCU("emit-dcu", cl::init(false),
                              cl::desc("Emit DCU code"));
 
-static cl::opt<bool> UseMyPass("use-my-pass", cl::init(false),
+cl::opt<bool> UseMyPass("use-my-pass", cl::init(false),
                                cl::desc("Use my pass"));
 
 static cl::opt<bool> WrapAndDeleteBarrier("wrap-and-delete-barrier",
@@ -1136,10 +1136,12 @@ int main(int argc, char **argv) {
                        << err.message();
           return -1;
         }
-        mlir::npu::translateToCpp(module.get(), out);
+        if (mlir::failed(mlir::npu::translateToCpp(module.get(), out)))
+          return 15;
         out.close();
       } else {
-        mlir::npu::translateToCpp(module.get(), llvm::outs());
+        if (mlir::failed(mlir::npu::translateToCpp(module.get(), llvm::outs())))
+          return 15;
       }
       ICT_DEBUG("driver.cc: After emitc::translateToCpp:\n");
       

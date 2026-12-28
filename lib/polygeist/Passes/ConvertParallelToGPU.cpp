@@ -2483,6 +2483,20 @@ struct WrapAndReplaceBarrierPass
       auto terminator = entryBlock->getTerminator();
       CHECK_NULLPTR(terminator);
 
+      // Device helpers may be inlined into loops or conditionals. Static
+      // CUDA shared arrays still have one allocation per block. Hoist them
+      // before wrapping the lane loop, or barrier distribution will create
+      // a separate copy for every logical thread.
+      SmallVector<memref::AllocaOp> shared;
+      func.walk([&](memref::AllocaOp alloc) {
+        if (alloc->getBlock() != entryBlock &&
+            alloc.getType().getMemorySpaceAsInt() == 5 &&
+            alloc->getNumOperands() == 0)
+          shared.push_back(alloc);
+      });
+      for (auto alloc : shared)
+        alloc->moveBefore(&entryBlock->front());
+
       // create scf.parallel.
       OpBuilder builder(func);
       auto loc = func.getLoc();
@@ -2572,6 +2586,7 @@ struct WrapAndReplaceBarrierPass
       // replace barrier.
       mlir::IRRewriter rewriter(func.getContext());
       func.walk([&](mlir::NVVM::Barrier0Op op) {
+        if (op->hasAttr("cvmcc.warp")) return;
         rewriter.setInsertionPoint(op);
         rewriter.replaceOpWithNewOp<mlir::polygeist::BarrierOp>(
             op, scfParallelOpBlock->getArguments());
@@ -2649,6 +2664,8 @@ struct CreateGPUModulePass
 
     FunctionType type = FunctionType::get(func.getContext(), kernelOperandTypes, {});
     auto gpuFunc = builder.create<gpu::GPUFuncOp>(loc, func.getName(), type);
+    if (auto name = func->getAttr("polygeist.kernel_name"))
+      gpuFunc->setAttr("polygeist.kernel_name", name);
     // Here, gpuFunc need not to know the blockDim, upper bound of scf.parallel is enough.
 
     Region &funcFuncRegion = func.getBody();

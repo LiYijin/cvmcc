@@ -283,7 +283,11 @@ struct MemRefAtomicRMWToNPULowering
                   ConversionPatternRewriter &rewriter) const final {
     ICT_DEBUG("MemRefAtomicRMWToNPULowering: process op: \n");
     ICT_DEBUG(*atomicRMWOp.getOperation());
-    // Check if the atomicRMWOp is an addf operation.
+    // Preserve scalar integer atomics for the BANG scalar overload. Unlike
+    // a reduction, its caller may also consume the previous value.
+    if (atomicRMWOp.getKind() == arith::AtomicRMWKind::addi &&
+        atomicRMWOp.getValue().getType().isInteger(32))
+      return failure();
     if (atomicRMWOp.getKind() != arith::AtomicRMWKind::addf) {
       ICT_ERROR(
           "MemRefAtomicRMWToNPULowering: atomicRMWOp kind is not addf!\n");
@@ -397,8 +401,18 @@ struct MemRefAllocaToNPULowering : public OpConversionPattern<memref::AllocaOp> 
     // get numElements
     // If the allocaOp's size is not multiple of 32(bytes), we should round up
     // it. For Example: 1 -> 32, 16 -> 32, 33 -> 64, and so on.
-    unsigned numElements = memrefType.getNumElements() * 
-        memrefType.getElementType().getIntOrFloatBitWidth() / 8;
+    // Aggregate arguments spilled to NRAM include ABI padding.
+    DataLayout layout(allocaOp->getParentOfType<ModuleOp>());
+    // The BANG ABI represents memrefs as bare pointers, including spills
+    // of a pointer selected by control flow.
+    Type element = memrefType.getElementType();
+    if (isa<MemRefType>(element))
+      element = LLVM::LLVMPointerType::get(allocaOp.getContext());
+    if (auto st = dyn_cast<LLVM::LLVMStructType>(element)) {
+      if (llvm::any_of(st.getBody(), [](Type t) { return isa<MemRefType>(t); }))
+        return allocaOp.emitError("aggregate containing unlowered memrefs");
+    }
+    unsigned numElements = memrefType.getNumElements() * layout.getTypeSize(element);
     if (numElements % 32 != 0) {
       numElements = (numElements / 32 + 1) * 32;
     }
@@ -739,8 +753,13 @@ struct CastLikeOpToEmitCLowering : public OpConversionPattern<CastLikeOp> {
 
     if (isa<IndexType>(type) || isa<IndexType>(inputType))
       rewriter.replaceOpWithNewOp<arith::IndexCastOp>(castOp, type, adaptor.getOperands().front());
-    else
-      rewriter.replaceOpWithNewOp<emitc::CastOp>(castOp, type, adaptor.getOperands().front());
+    else {
+      auto cast = rewriter.replaceOpWithNewOp<emitc::CastOp>(
+          castOp, type, adaptor.getOperands().front());
+      if constexpr (std::is_same_v<CastLikeOp, arith::ExtUIOp> ||
+                    std::is_same_v<CastLikeOp, arith::UIToFPOp>)
+        cast->setAttr("cvmcc.unsigned_source", rewriter.getUnitAttr());
+    }
     return success();
   }
 };

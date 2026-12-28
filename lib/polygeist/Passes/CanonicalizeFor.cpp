@@ -140,7 +140,7 @@ struct ForBreakAddUpgrade : public OpRewritePattern<scf::ForOp> {
       Value res = std::get<2>(it);
       Value iterOp = std::get<3>(it);
 
-      if (opres.getResultNumber() == regionArg.getArgNumber() - 1)
+      if (condArg == regionArg)
         continue;
 
       auto opres2 = dyn_cast<OpResult>(forYieldOperand);
@@ -157,7 +157,7 @@ struct ForBreakAddUpgrade : public OpRewritePattern<scf::ForOp> {
         if (matchPattern(neg.getOperand(1), m_One())) {
           trueYield = neg.getOperand(0);
           negated = !negated;
-        }
+        } else break;
 
       if (auto innerIfOp = topOp.getDefiningOp<scf::IfOp>()) {
         Value ifcond = innerIfOp.getCondition();
@@ -165,7 +165,7 @@ struct ForBreakAddUpgrade : public OpRewritePattern<scf::ForOp> {
           if (matchPattern(neg.getOperand(1), m_One())) {
             ifcond = neg.getOperand(0);
             negated = !negated;
-          }
+          } else break;
 
         if (ifcond == trueYield) {
           // If never used, can always pick the "continue" value
@@ -200,13 +200,12 @@ struct ForBreakAddUpgrade : public OpRewritePattern<scf::ForOp> {
       }
 
       if (auto innerSelOp = topOp.getDefiningOp<arith::SelectOp>()) {
-        bool negated = false;
         Value ifcond = innerSelOp.getCondition();
         while (auto neg = ifcond.getDefiningOp<XOrIOp>())
           if (matchPattern(neg.getOperand(1), m_One())) {
             ifcond = neg.getOperand(0);
             negated = !negated;
-          }
+          } else break;
         if (ifcond == trueYield) {
           // If never used, can always pick the "continue" value
           if (res.use_empty()) {
@@ -237,7 +236,9 @@ struct ForBreakAddUpgrade : public OpRewritePattern<scf::ForOp> {
           // if this is only used by itself and yielding out of the for, remove
           // the induction of the region arg and just simply set it to be the
           // incoming iteration arg.
-          if (seenSelf && !seenIllegal) {
+          if (seenSelf && !seenIllegal &&
+              (negated ? innerSelOp.getTrueValue()
+                       : innerSelOp.getFalseValue()) == regionArg) {
             rewriter.setInsertionPoint(innerSelOp);
             rewriter.replaceOpWithNewOp<arith::SelectOp>(
                 innerSelOp, innerSelOp.getCondition(),
@@ -906,6 +907,12 @@ struct MoveWhileToFor : public OpRewritePattern<WhileOp> {
     }
     if (!helper.computeLegality(/*sizeCheck*/ true))
       return failure();
+    // Values computed by the condition region (e.g. its comparison)
+    // do not dominate the new loop. Keep such loops in while form.
+    for (Value arg : condOp.getArgs())
+      if (auto *def = arg.getDefiningOp())
+        if (def->getParentRegion() == &loop.getBefore())
+          return failure();
     helper.prepareFor(rewriter);
 
     // input of the for goes the input of the scf::while plus the output taken
@@ -960,11 +967,13 @@ struct MoveWhileToFor : public OpRewritePattern<WhileOp> {
     rewriter.setInsertionPoint(oldYield);
     rewriter.replaceOpWithNewOp<scf::YieldOp>(oldYield, yieldOperands);
 
+    // The first pos iter_args model the before-region arguments. The
+    // number of condition results can differ from the number of inits.
     size_t pos = loop.getInits().size();
 
     rewriter.updateRootInPlace(loop, [&] {
       for (auto pair : llvm::zip(loop.getBefore().getArguments(),
-                                 forloop.getRegionIterArgs().drop_back(pos))) {
+                                 forloop.getRegionIterArgs().take_front(pos))) {
         std::get<0>(pair).replaceAllUsesWith(std::get<1>(pair));
       }
     });

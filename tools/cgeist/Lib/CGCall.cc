@@ -16,6 +16,7 @@
 
 #define DEBUG_TYPE "CGCall"
 
+extern llvm::cl::opt<bool> UseMyPass;
 using namespace mlir;
 using namespace std;
 using namespace mlir::arith;
@@ -574,8 +575,58 @@ MLIRScanner::EmitClangBuiltinCallExpr(clang::CallExpr *expr) {
 }
 
 ValueCategory MLIRScanner::VisitCallExpr(clang::CallExpr *expr) {
+  // A one-thread CUB block collective is the identity. Recognize only
+  // scalar, full-block overloads on temporary storage. Lowering the warp
+  // implementation here would introduce unsupported shuffle operations.
+  if (auto *call = dyn_cast<CXXMemberCallExpr>(expr)) {
+    auto *method = call->getMethodDecl();
+    auto *spec = method ? dyn_cast<ClassTemplateSpecializationDecl>(
+                              method->getParent()) : nullptr;
+    if (spec && spec->getSpecializedTemplate()->getQualifiedNameAsString() ==
+                    "cub::BlockReduce" &&
+        call->getNumArgs() && expr->getType()->isArithmeticType() &&
+        Glob.CGM.getContext().hasSameUnqualifiedType(
+            expr->getType(), call->getArg(0)->getType())) {
+      auto args = spec->getTemplateArgs().asArray();
+      auto one = [&](unsigned i) {
+        return i < args.size() &&
+               args[i].getKind() == clang::TemplateArgument::Integral &&
+               args[i].getAsIntegral() == 1;
+      };
+      auto *obj = call->getImplicitObjectArgument()->IgnoreImplicit();
+      auto *ctor = dyn_cast<CXXConstructExpr>(obj->IgnoreParenCasts());
+      if (one(1) && one(3) && one(4) && ctor && ctor->getNumArgs() == 1 &&
+          !ctor->getArg(0)->HasSideEffects(Glob.CGM.getContext()) &&
+          ((method->getNameAsString() == "Sum" && call->getNumArgs() == 1) ||
+           (method->getNameAsString() == "Reduce" && call->getNumArgs() == 2 &&
+            !call->getArg(1)->HasSideEffects(Glob.CGM.getContext()))))
+        return Visit(call->getArg(0));
+    }
+  }
 
   auto loc = getMLIRLocation(expr->getExprLoc());
+  // Keep CUDA's conversion intrinsic intact. The CUDA header fallback
+  // reinterprets a double as eight bytes, which is not portable to MLU.
+  if (auto *fd = expr->getDirectCallee();
+      UseMyPass && fd && fd->getIdentifier() &&
+      fd->getName() == "__nv_cvt_float_to_fp8" && expr->getNumArgs() == 3) {
+    std::vector<mlir::Value> args;
+    std::vector<mlir::Type> types;
+    for (auto *arg : expr->arguments()) {
+      args.push_back(Visit(arg).getValue(loc, builder));
+      types.push_back(args.back().getType());
+    }
+    const std::string name = "__nv_cvt_float_to_fp8";
+    if (!Glob.functions.count(name)) {
+      auto type = builder.getFunctionType(types, {getMLIRType(expr->getType())});
+      auto fn = mlir::func::FuncOp::create(loc, name, type);
+      fn.setPrivate();
+      Glob.module->push_back(fn);
+      Glob.functions[name] = fn;
+    }
+    return ValueCategory(builder.create<CallOp>(loc, Glob.functions[name], args)
+                             .getResult(0), false);
+  }
   /*
   if (auto ic = dyn_cast<ImplicitCastExpr>(expr->getCallee()))
     if (auto sr = dyn_cast<DeclRefExpr>(ic->getSubExpr())) {

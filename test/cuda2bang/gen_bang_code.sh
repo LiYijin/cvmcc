@@ -7,6 +7,10 @@ usage() {
     echo "  -v          Verbose mode"
     echo "  -o output   Specify the output file name"
     echo "Environment variables:"
+    echo "  CUDA2BANG_VECTORIZE_REDUCTIONS=1: tile masked reductions (disjoint buffers)"
+    echo "  CUDA2BANG_VECTORIZE_FLOAT=1: tile independent contiguous float loops (allows reassociation and reciprocal multiply)"
+    echo "  CUDA2BANG_TILE_THREADS=1: stage independent guarded lanes in NRAM"
+    echo "  CUDA2BANG_BOOL_SUFFIX=1: append boolean template arguments to kernel names"
     echo "  POLYGEIST_VECTORIZE_SIZE:           Vectorization width for kernel"
     echo "  POLYGEIST_GPU_KERNEL_BLOCK_SIZE:    Block size for GPU kernel"
 }
@@ -64,7 +68,7 @@ PROJECT_ROOT_DIR=$(dirname "$0")/../..
 POLYGEIST_BUILD_DIR=$PROJECT_ROOT_DIR/build
 LLVM_BUILD_DIR=$PROJECT_ROOT_DIR/mlir-build
 CGEIST=$POLYGEIST_BUILD_DIR/bin/cgeist
-CUDA_GPU_ARCH=sm_70
+CUDA_GPU_ARCH=${CUDA2BANG_CUDA_ARCH:-sm_70}
 
 export POLYGEIST_GPU_KERNEL_COARSEN_THREADS=1
 export POLYGEIST_GPU_KERNEL_COARSEN_BLOCKS=1
