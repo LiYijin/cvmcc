@@ -7214,6 +7214,8 @@ static scf::ForOp terminalAtomicStage(gpu::GPUFuncOp fn, unsigned width) {
   return setup && !invalid.wasInterrupted() ? lanes : scf::ForOp{};
 }
 
+#include "C2BKernelMatchers.h"
+
 static LogicalResult printOperation(CppEmitter &emitter,
                                     gpu::GPUFuncOp functionOp) {
   // We need to declare variables at top if the function has multiple blocks.
@@ -7401,6 +7403,9 @@ static LogicalResult printOperation(CppEmitter &emitter,
   }
   os << ") {\n";
   os.indent();
+  c2b_opt::tryEmitPreLoopOptimizedKernel(emitter, functionOp,
+                                         emitter.persistentX, emitter.groupY,
+                                         emitter.dotAxis);
   if (emitter.persistentX) {
     os << "for (int64_t logicalX = taskIdX; logicalX < blocksX; logicalX += "
           "taskDimX) {\n";
@@ -7436,6 +7441,9 @@ static LogicalResult printOperation(CppEmitter &emitter,
          << " += (int64_t)taskIdZ * plane_stride_" << i << ";\n";
   if (columns && matchColumnSum(functionOp))
     emitColumnSum(emitter, functionOp);
+  if (!batchBuffers && !emitter.persistentX && !emitter.groupY &&
+      emitter.dotAxis.empty() && !emitter.partitionedStage && !columns)
+    c2b_opt::tryEmitOptimizedKernel(emitter, functionOp);
   BlockCache cache;
   if (failed(cache.begin(emitter, functionOp)))
     return failure();
