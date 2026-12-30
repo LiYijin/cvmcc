@@ -328,9 +328,20 @@ static void hoistWarpDistance(scf::WhileOp loop) {
 
   if (!first || !next || first.getIndices()[0] != init.getInductionVar() ||
       current.getIndices()[0] != test.getInductionVar() ||
-      next.getIndices()[0] != work.getInductionVar() ||
-      !init.isDefinedOutsideOfLoop(first.getValue()))
+      next.getIndices()[0] != work.getInductionVar())
     return;
+  arith::DivSIOp start;
+  if (!init.isDefinedOutsideOfLoop(first.getValue())) {
+    start = first.getValue().getDefiningOp<arith::DivSIOp>();
+    APInt k;
+    if (!start || start->getBlock() != init.getBody() ||
+        !matchPattern(start.getRhs(), m_ConstantInt(&k)) ||
+        !k.isStrictlyPositive() ||
+        !init.isDefinedOutsideOfLoop(start.getRhs()) ||
+        !init.isDefinedOutsideOfLoop(start.getLhs()) ||
+        start.getLhs().getDefiningOp<emitc::VariableOp>())
+      return;
+  }
   for (auto *user : current->getUsers()) {
     if (auto store = dyn_cast<memref::StoreOp>(user)) {
       if (save || store->getBlock() != test.getBody() ||
@@ -361,6 +372,8 @@ static void hoistWarpDistance(scf::WhileOp loop) {
   if (!exchange)
     return;
   // Both arrays are private, with no observers beyond this recurrence.
+  if (start)
+    start->moveBefore(init);
   auto zero = init.getLowerBound();
   first->setOperand(2, zero);
   first->moveBefore(loop);
@@ -583,7 +596,8 @@ static void narrowReductionPrefix(scf::ForOp loop) {
 // and boolean selects, never loads, division or a user-visible assignment.
 static void foldComparisonChoice(emitc::IfOp branch) {
   auto var = dyn_cast_or_null<emitc::VariableOp>(branch->getPrevNode());
-  if (!var || !var.getType().isInteger(1) || branch.getElseRegion().empty())
+  if (!var || !(var.getType().isInteger(1) || var.getType().isF32()) ||
+      branch.getElseRegion().empty())
     return;
   SmallVector<emitc::AssignOp> stores;
   for (auto *r : {&branch.getThenRegion(), &branch.getElseRegion()}) {
@@ -618,6 +632,279 @@ static void foldComparisonChoice(emitc::IfOp branch) {
   branch.erase();
   var.replaceAllUsesWith(selected.getResult());
   var.erase();
+}
+
+// Barrier distribution may duplicate an entire scan just to carry a value
+// around a cycle of private spills. A write-only test misses cyclic uses.
+// Follow data edges through loop yields and local assignments. Stop at
+// control flow, address computation, escaping storage or unknown consumers.
+static bool deadSpill(Value root) {
+  llvm::SmallDenseSet<Value, 16> seen;
+  SmallVector<Value> work{root};
+  while (!work.empty()) {
+    Value v = work.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    for (auto &use : v.getUses()) {
+      auto *op = use.getOwner();
+      if (auto store = dyn_cast<memref::StoreOp>(op)) {
+        if (use.getOperandNumber() == 1)
+          continue;
+        if (use.getOperandNumber() != 0 ||
+            !privateLaneBuffer(store.getMemref()))
+          return false;
+        work.push_back(store.getMemref());
+      } else if (auto load = dyn_cast<memref::LoadOp>(op)) {
+        if (use.getOperandNumber() != 0)
+          return false;
+        work.push_back(load);
+      } else if (auto assign = dyn_cast<emitc::AssignOp>(op)) {
+        if (!assign.getVar().getDefiningOp<emitc::VariableOp>())
+          return false;
+        work.push_back(assign.getVar());
+      } else if (auto loop = dyn_cast<scf::ForOp>(op)) {
+        if (use.getOperandNumber() < 3)
+          return false;
+        auto i = use.getOperandNumber() - 3;
+        work.push_back(loop.getRegionIterArgs()[i]);
+        work.push_back(loop.getResult(i));
+      } else if (isa<scf::YieldOp>(op)) {
+        auto loop = dyn_cast<scf::ForOp>(op->getParentOp());
+        if (!loop)
+          return false;
+        auto i = use.getOperandNumber();
+        work.push_back(loop.getRegionIterArgs()[i]);
+        work.push_back(loop.getResult(i));
+      } else if (isa<arith::SelectOp, arith::IndexCastOp, arith::AddIOp,
+                     arith::SubIOp>(op)) {
+        work.push_back(op->getResult(0));
+      } else
+        return false;
+    }
+  }
+  return true;
+}
+
+static void removeDeadScans(Operation *root) {
+  SmallVector<memref::StoreOp> dead;
+  llvm::SmallDenseSet<Value, 16> visited;
+  root->walk([&](memref::StoreOp store) {
+    Value dest = store.getMemref();
+    if (!privateLaneBuffer(dest) || !visited.insert(dest).second ||
+        !deadSpill(dest))
+      return;
+    for (auto *user : dest.getUsers())
+      if (auto write = dyn_cast<memref::StoreOp>(user))
+        dead.push_back(write);
+  });
+  for (auto store : dead)
+    store.erase();
+  // EmitC assignments prevent ordinary DCE even if their temporary
+  // cannot be observed outside the loop.
+  root->walk([](scf::ForOp loop) {
+    if (!loop.getNumResults() || !loop->use_empty())
+      return;
+    auto status = loop.getBody()->walk([&](Operation *op) {
+      if (auto assign = dyn_cast<emitc::AssignOp>(op)) {
+        auto var = assign.getVar().getDefiningOp<emitc::VariableOp>();
+        if (var && loop->isAncestor(var))
+          return WalkResult::advance();
+      } else if (isa<emitc::IfOp, emitc::VariableOp, emitc::YieldOp,
+                     scf::YieldOp, memref::LoadOp>(op) ||
+                 (op->getNumRegions() == 0 && isMemoryEffectFree(op)))
+        return WalkResult::advance();
+      return WalkResult::interrupt();
+    });
+    if (!status.wasInterrupted())
+      loop.erase();
+  });
+}
+
+// Cache the output of a pure lane map across iterations of a surrounding
+// loop. Every access to the private matrix must be visible and every read
+// must be of the current row. Invalidate on writes, including indirect
+// writes, rather than assuming how many winners the algorithm updates.
+static void cacheRowScan(scf::ForOp map) {
+  auto outer = dyn_cast<scf::WhileOp>(map->getParentOp());
+  APInt n;
+  if (!outer || map->getBlock() != &outer.getAfter().front() ||
+      map.getNumResults() || !matchPattern(map.getLowerBound(), m_Zero()) ||
+      !matchPattern(map.getStep(), m_One()) ||
+      !matchPattern(map.getUpperBound(), m_ConstantInt(&n)) ||
+      !n.isPowerOf2() || n.getZExtValue() < 8 || n.getZExtValue() > 32 ||
+      !outer.isDefinedOutsideOfLoop(map.getUpperBound()) ||
+      !outer.isDefinedOutsideOfLoop(map.getLowerBound()) ||
+      !outer.isDefinedOutsideOfLoop(map.getStep()))
+    return;
+  Value row = map.getInductionVar(), matrix;
+  SmallVector<memref::StoreOp> stores, writes;
+  bool nested = false;
+  auto result = map.getBody()->walk([&](Operation *op) {
+    if (isa<UnrealizedConversionCastOp>(op) && op->use_empty())
+      return WalkResult::advance();
+    for (auto v : op->getOperands()) {
+      if (!map.isDefinedOutsideOfLoop(v))
+        continue;
+      if (!outer.isDefinedOutsideOfLoop(v) ||
+          v.getDefiningOp<emitc::VariableOp>())
+        return WalkResult::interrupt();
+    }
+    if (auto load = dyn_cast<memref::LoadOp>(op)) {
+      if (!privateLaneBuffer(load.getMemref(), 2) ||
+          load.getIndices()[0] != row ||
+          (matrix && matrix != load.getMemref()) ||
+          cast<MemRefType>(load.getMemref().getType()).getDimSize(0) !=
+              n.getSExtValue())
+        return WalkResult::interrupt();
+      matrix = load.getMemref();
+    } else if (auto store = dyn_cast<memref::StoreOp>(op)) {
+      if (op->getBlock() != map.getBody() ||
+          !privateLaneBuffer(store.getMemref()) ||
+          store.getIndices()[0] != row ||
+          !(store.getValue().getType().isInteger(32) ||
+            store.getValue().getType().isF32()) ||
+          cast<MemRefType>(store.getMemref().getType()).getDimSize(0) !=
+              n.getSExtValue())
+        return WalkResult::interrupt();
+      stores.push_back(store);
+    } else if (auto var = dyn_cast<emitc::AssignOp>(op)) {
+      if (!var.getVar().getDefiningOp<emitc::VariableOp>() ||
+          map.isDefinedOutsideOfLoop(var.getVar()))
+        return WalkResult::interrupt();
+    } else if (auto scan = dyn_cast<scf::ForOp>(op)) {
+      nested |= scan.getNumResults() > 0;
+    } else if (!isa<arith::IndexCastOp, arith::RemSIOp, arith::MulIOp,
+                    arith::CmpIOp, arith::CmpFOp, arith::SelectOp, emitc::AddOp,
+                    emitc::VariableOp, scf::YieldOp, emitc::YieldOp,
+                    emitc::IfOp>(op))
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  if (result.wasInterrupted() || !nested || !matrix || stores.empty() ||
+      stores.size() > 2)
+    return;
+  for (auto *user : matrix.getUsers()) {
+    if (isa<memref::LoadOp>(user))
+      continue;
+    auto w = dyn_cast<memref::StoreOp>(user);
+    if (!w || w.getMemref() != matrix)
+      return;
+    if (outer->isAncestor(user))
+      writes.push_back(w);
+  }
+  if (writes.empty())
+    return;
+  OpBuilder b(outer);
+  auto loc = map.getLoc();
+  auto cloneBuffer = [&](Value v) {
+    auto *castOp = v.getDefiningOp();
+    IRMapping remap;
+    b.clone(*castOp->getOperand(0).getDefiningOp(), remap);
+    return b.clone(*castOp, remap)->getResult(0);
+  };
+  SmallVector<Value> cache;
+  Value dirty;
+  for (auto store : stores)
+    if (store.getValue().getType().isInteger(32))
+      dirty = store.getMemref();
+  if (!dirty)
+    return;
+  dirty = cloneBuffer(dirty);
+  for (auto store : stores)
+    cache.push_back(cloneBuffer(store.getMemref()));
+  Value one = b.create<arith::ConstantIntOp>(loc, 1, 32),
+        zero = b.create<arith::ConstantIntOp>(loc, 0, 32);
+  auto init = b.create<scf::ForOp>(loc, map.getLowerBound(),
+                                   map.getUpperBound(), map.getStep());
+  b.setInsertionPointToStart(init.getBody());
+  b.create<memref::StoreOp>(loc, one, dirty,
+                            ValueRange{init.getInductionVar()});
+  b.setInsertionPointToStart(map.getBody());
+  auto check = b.create<memref::LoadOp>(loc, dirty, ValueRange{row});
+  auto cond =
+      b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::ne, check, zero);
+  auto guard = b.create<emitc::IfOp>(loc, cond, false);
+  emitc::IfOp::ensureTerminator(guard.getThenRegion(), b, loc);
+  auto *end = guard.getThenRegion().front().getTerminator();
+  auto *yield = map.getBody()->getTerminator();
+  while (guard->getNextNode() != yield)
+    guard->getNextNode()->moveBefore(end);
+  b.setInsertionPoint(end);
+  b.create<memref::StoreOp>(loc, zero, dirty, ValueRange{row});
+  b.setInsertionPoint(yield);
+  for (auto [store, buf] : llvm::zip(stores, cache)) {
+    Value output = store.getMemref();
+    store->setOperand(1, buf);
+    auto reuse = b.create<memref::LoadOp>(loc, buf, ValueRange{row});
+    b.create<memref::StoreOp>(loc, reuse, output, ValueRange{row});
+  }
+  for (auto store : writes) {
+    b.setInsertionPoint(store);
+    b.create<memref::StoreOp>(loc, one, dirty,
+                              ValueRange{store.getIndices()[0]});
+  }
+}
+
+// A fixed-capacity lane scan often forwards every accumulator unchanged
+// past a runtime length. Drop the inactive suffix, including its branches.
+static void trimGuardedScan(scf::ForOp loop) {
+  APInt lo, hi;
+  if (!matchPattern(loop.getLowerBound(), m_ConstantInt(&lo)) ||
+      lo.isNegative() ||
+      !matchPattern(loop.getUpperBound(), m_ConstantInt(&hi)) ||
+      !hi.isStrictlyPositive() || hi.getZExtValue() > INT32_MAX ||
+      !matchPattern(loop.getStep(), m_One()))
+    return;
+  auto &body = *loop.getBody();
+  auto guard =
+      dyn_cast_or_null<emitc::IfOp>(body.getTerminator()->getPrevNode());
+  if (!guard || body.getOperations().size() != 4 + loop.getNumResults())
+    return;
+  auto lane = dyn_cast<arith::IndexCastOp>(body.front());
+  auto cmp = dyn_cast<arith::CmpIOp>(body.front().getNextNode());
+  if (!lane || !cmp || lane.getIn() != loop.getInductionVar() ||
+      !lane.getType().isInteger(32) ||
+      cmp.getPredicate() != arith::CmpIPredicate::slt || cmp.getLhs() != lane ||
+      guard->getOperand(0) != cmp || !cmp->hasOneUse() ||
+      !loop.isDefinedOutsideOfLoop(cmp.getRhs()) ||
+      cmp.getRhs().getDefiningOp<emitc::VariableOp>())
+    return;
+  if (guard.getElseRegion().empty()) {
+    if (loop.getNumResults())
+      return;
+  } else {
+    auto &other = guard.getElseRegion().front();
+    if (other.getOperations().size() != loop.getNumResults() + 1)
+      return;
+    auto *decl = cmp->getNextNode();
+    for (auto [op, init, out] :
+         llvm::zip(other.without_terminator(), loop.getRegionIterArgs(),
+                   body.getTerminator()->getOperands())) {
+      auto store = dyn_cast<emitc::AssignOp>(op);
+      if (!store || !isa<emitc::VariableOp>(decl) ||
+          decl->getResult(0) != out || store.getVar() != out ||
+          store.getValue() != init)
+        return;
+      decl = decl->getNextNode();
+    }
+  }
+  OpBuilder b(loop);
+  auto loc = loop.getLoc();
+  Value length =
+      b.create<arith::IndexCastOp>(loc, b.getIndexType(), cmp.getRhs());
+  Value less = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::slt, length,
+                                       loop.getUpperBound());
+  Value end =
+      b.create<arith::SelectOp>(loc, less, length, loop.getUpperBound());
+  Value positive = b.create<arith::CmpIOp>(loc, arith::CmpIPredicate::sgt, end,
+                                           loop.getLowerBound());
+  loop.getUpperBoundMutable().assign(
+      b.create<arith::SelectOp>(loc, positive, end, loop.getLowerBound()));
+  auto &active = guard.getThenRegion().front();
+  while (&active.front() != active.getTerminator())
+    active.front().moveBefore(guard);
+  guard.erase();
+  cmp.erase();
 }
 
 static void optimizeLaneSelection(scf::ForOp loop) {
@@ -769,15 +1056,25 @@ static void shareIndexDivision(Operation *op) {
   if (!isa<arith::RemUIOp, arith::RemSIOp>(op) ||
       !op->getResult(0).getType().isInteger(64))
     return;
-  Operation *div = op->getNextNode();
-  if (!div ||
-      !(isa<arith::RemUIOp>(op) ? isa<arith::DivUIOp>(div)
-                                : isa<arith::DivSIOp>(div)) ||
-      div->getOperand(0) != op->getOperand(0) ||
-      div->getOperand(1) != op->getOperand(1) ||
-      matchPattern(op->getOperand(1), m_Constant()))
+  if (matchPattern(op->getOperand(1), m_Constant()))
     return;
-  div->moveBefore(op);
+  // Layout strides and offset arithmetic can separate the two operations.
+  // The operands of a matching quotient already dominate the remainder.
+  Operation *div = nullptr;
+  for (Operation *user : op->getOperand(0).getUsers()) {
+    if (user->getBlock() == op->getBlock() &&
+        (isa<arith::RemUIOp>(op) ? isa<arith::DivUIOp>(user)
+                                 : isa<arith::DivSIOp>(user)) &&
+        user->getOperand(0) == op->getOperand(0) &&
+        user->getOperand(1) == op->getOperand(1)) {
+      div = user;
+      break;
+    }
+  }
+  if (!div)
+    return;
+  if (op->isBeforeInBlock(div))
+    div->moveBefore(op);
   OpBuilder b(op);
   div->setAttr("cvmcc.index_div", b.getUnitAttr());
   auto product = b.create<arith::MulIOp>(op->getLoc(), div->getResult(0),
@@ -975,25 +1272,38 @@ static void compressUniformCounter(scf::WhileOp loop) {
                                                       work.getUpperBound()));
 }
 
-// Barrier distribution expands a lane's by-value struct return into two
-// private arrays. Forward individual fields when the entire copy is local
-// to one basic block, including all field stores and reads.
-static void forwardLaneRecord(memref::StoreOp copy) {
-  auto read = copy.getValue().getDefiningOp<memref::LoadOp>();
-  if (!read || !read->hasOneUse() || read->getBlock() != copy->getBlock() ||
-      read.getMemref() == copy.getMemref() ||
-      read.getMemref().getType() != copy.getMemref().getType() ||
-      !llvm::equal(read.getIndices(), copy.getIndices()))
+// Barrier distribution creates private arrays even for a struct of uniform
+// launch parameters. Follow field accesses and an optional by-value copy.
+// A different lane loop may read only a complete, invariant initialization.
+static void forwardLaneRecord(Value buffer, scf::ForOp init,
+                              memref::StoreOp copy = {}) {
+  auto type = dyn_cast<MemRefType>(buffer.getType());
+  if (!type || !privateLaneBuffer(buffer, 2) || type.getDimSize(1) != 1)
     return;
-  auto type = cast<MemRefType>(copy.getMemref().getType());
+  // A same-block copy can also appear inside a conditional. It needs
+  // identical lane indices, but no assumptions about the surrounding loop.
+  bool fullRange = init && matchPattern(init.getLowerBound(), m_Zero()) &&
+                   matchPattern(init.getStep(), m_One()) &&
+                   (!copy || copy.getIndices()[0] == init.getInductionVar());
+  if (!copy && !fullRange)
+    return;
+  Block *home = copy ? copy->getBlock() : init.getBody();
+  Value origin = copy ? copy.getIndices()[0] : init.getInductionVar();
   auto record = dyn_cast<LLVM::LLVMStructType>(type.getElementType());
-  if (!record || record.isOpaque() || type.getRank() != 2 ||
-      type.getDimSize(1) != 1 || type.getMemorySpaceAsInt() != 5 ||
-      !matchPattern(copy.getIndices()[1], m_Zero()))
+  if (!record || record.isOpaque())
     return;
-
+  memref::LoadOp read;
+  if (copy) {
+    read = copy.getValue().getDefiningOp<memref::LoadOp>();
+    if (!read || !read->hasOneUse() || read->getBlock() != copy->getBlock() ||
+        read.getMemref() == buffer || read.getMemref().getType() != type ||
+        !llvm::equal(read.getIndices(), copy.getIndices()) ||
+        !matchPattern(copy.getIndices()[1], m_Zero()))
+      return;
+  }
   SmallVector<Value> fields(record.getBody().size());
-  SmallVector<Operation *> writes, addresses;
+  SmallVector<Operation *> writes(fields.size()), addresses;
+  SmallVector<std::pair<LLVM::LoadOp, unsigned>> pending;
   SmallVector<std::pair<LLVM::LoadOp, Value>> reads;
   auto collect = [&](Value buffer, Operation *whole, bool source) {
     auto castOp = buffer.getDefiningOp<UnrealizedConversionCastOp>();
@@ -1034,9 +1344,20 @@ static void forwardLaneRecord(memref::StoreOp copy) {
               return false;
             auto lane = op->getOperand(1).getDefiningOp<UnrealizedConversionCastOp>();
             if (!lane || lane->getNumOperands() != 1 ||
-                !op->getOperand(1).getType().isInteger(64) ||
-                lane->getOperand(0) != copy.getIndices()[0])
+                !op->getOperand(1).getType().isInteger(64))
               return false;
+            if (lane->getOperand(0) != origin) {
+              auto iv = dyn_cast<BlockArgument>(lane->getOperand(0));
+              if (!fullRange || source || !iv)
+                return false;
+              auto phase = dyn_cast<scf::ForOp>(iv.getOwner()->getParentOp());
+              if (!phase || iv != phase.getInductionVar() ||
+                  phase.getLowerBound() != init.getLowerBound() ||
+                  phase.getUpperBound() != init.getUpperBound() ||
+                  phase.getStep() != init.getStep() ||
+                  init->isAncestor(phase) || !phase->isAncestor(op))
+                return false;
+            }
             work.emplace_back(gep.getResult(), -1);
           } else if (field == -1 && *gep.getElemType() == record &&
                      indices[0] == 0 && indices[1] >= 0) {
@@ -1047,47 +1368,69 @@ static void forwardLaneRecord(memref::StoreOp copy) {
           continue;
         }
         unsigned i = field == -1 ? 0 : field;
-        if (i >= fields.size() || op->getBlock() != whole->getBlock())
+        if (i >= fields.size())
           return false;
-        if (source) {
-          auto store = dyn_cast<LLVM::StoreOp>(op);
-          if (!store || use.getOperandNumber() != 1 || fields[i] ||
-              store.getVolatile_() || store.getOrdering() != LLVM::AtomicOrdering::not_atomic ||
-              !op->isBeforeInBlock(whole) ||
-              store.getValue().getType() != record.getBody()[i])
+        if (auto store = dyn_cast<LLVM::StoreOp>(op)) {
+          if (!source || use.getOperandNumber() != 1 || fields[i] ||
+              store.getVolatile_() ||
+              store.getOrdering() != LLVM::AtomicOrdering::not_atomic ||
+              op->getBlock() != home ||
+              (whole && !op->isBeforeInBlock(whole)) ||
+              store.getValue().getType() != record.getBody()[i] ||
+              (!copy && !init.isDefinedOutsideOfLoop(store.getValue())) ||
+              store.getValue().getDefiningOp<emitc::VariableOp>())
             return false;
           fields[i] = store.getValue();
-          writes.push_back(op);
+          writes[i] = op;
         } else {
           auto load = dyn_cast<LLVM::LoadOp>(op);
-          if (!load || load.getVolatile_() ||
+          if ((source && copy) || !load || load.getVolatile_() ||
               load.getOrdering() != LLVM::AtomicOrdering::not_atomic ||
-              !whole->isBeforeInBlock(op) || !fields[i] ||
-              load.getType() != fields[i].getType())
+              load.getType() != record.getBody()[i])
             return false;
-          reads.emplace_back(load, fields[i]);
+          pending.emplace_back(load, i);
         }
       }
     }
     return true;
   };
-  if (!collect(read.getMemref(), read, true) ||
-      !collect(copy.getMemref(), copy, false) || reads.empty())
+  if (copy && !collect(read.getMemref(), read, true))
     return;
+  if (!collect(buffer, copy, !copy) || pending.empty())
+    return;
+  for (auto [load, i] : pending) {
+    if (!fields[i])
+      return;
+    auto *site = home->findAncestorOpInBlock(*load);
+    if (site) {
+      if (!(copy ? copy.getOperation() : writes[i])->isBeforeInBlock(site))
+        return;
+    } else {
+      if (!fullRange)
+        return;
+      auto *later = init->getBlock()->findAncestorOpInBlock(*load);
+      if (!later || !init->isBeforeInBlock(later) ||
+          !init.isDefinedOutsideOfLoop(fields[i]))
+        return;
+    }
+    reads.emplace_back(load, fields[i]);
+  }
   for (auto [load, value] : reads) {
     load.getResult().replaceAllUsesWith(value);
     load.erase();
   }
   for (Operation *op : writes)
-    op->erase();
-  copy.erase();
-  read.erase();
+    if (op)
+      op->erase();
+  if (copy) {
+    copy.erase();
+    read.erase();
+  }
   // The local struct may now have no live type witness for codegen.
   for (Operation *op : llvm::reverse(addresses))
     if (op->use_empty())
       op->erase();
 }
-
 
 static cl::opt<bool>
     enableReductionMatcher("enable-reduction-matcher",
@@ -1690,8 +2033,35 @@ struct NPUOptimizationPass
       if (isa<LLVM::LLVMStructType>(op.getValue().getType()))
         copies.push_back(op);
     });
+    // A constructor can first materialize another temporary in the
+    // copy's loop. Forward its invariant fields before the aggregate.
+    llvm::SmallDenseSet<Operation *, 8> initializers;
     for (auto copy : copies)
-      forwardLaneRecord(copy);
+      if (auto loop = dyn_cast<scf::ForOp>(copy->getParentOp()))
+        initializers.insert(loop);
+    for (auto *init : initializers) {
+      llvm::SmallDenseSet<Value, 4> records;
+      for (auto store :
+           cast<scf::ForOp>(init).getBody()->getOps<LLVM::StoreOp>()) {
+        Value ptr = store.getAddr();
+        while (auto *def = ptr.getDefiningOp()) {
+          if (privateLaneBuffer(ptr, 2)) {
+            records.insert(ptr);
+            break;
+          }
+          if (!isa<LLVM::GEPOp, LLVM::BitcastOp, UnrealizedConversionCastOp>(
+                  def) ||
+              !def->getNumOperands())
+            break;
+          ptr = def->getOperand(0);
+        }
+      }
+      for (auto buffer : records)
+        forwardLaneRecord(buffer, cast<scf::ForOp>(init));
+    }
+    for (auto copy : copies)
+      forwardLaneRecord(copy.getMemref(),
+                        dyn_cast<scf::ForOp>(copy->getParentOp()), copy);
 
     // Step 3: Collect all WRITE-ONLY local UB buffers, and eliminate all store
     // ops related on those buffers.
@@ -1753,11 +2123,17 @@ struct NPUOptimizationPass
     });
     for (auto store : publishes)
       foldWarpExchange(store);
+    if (std::getenv("CUDA2BANG_COOPERATIVE_WIDTH")) {
+      removeDeadScans(getOperation());
+    }
     getOperation()->walk(hoistWarpDistance);
     getOperation()->walk(foldWarpSum);
     getOperation()->walk(compressUniformCounter);
     getOperation()->walk(optimizeLaneSelection);
     if (std::getenv("CUDA2BANG_COOPERATIVE_WIDTH")) {
+      getOperation()->walk(trimGuardedScan);
+      getOperation()->walk(foldComparisonChoice);
+      getOperation()->walk(cacheRowScan);
       getOperation()->walk(dropIntermediateStores);
       getOperation()->walk(specializeSmallStage);
     }

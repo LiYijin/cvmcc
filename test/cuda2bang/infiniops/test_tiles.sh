@@ -16,7 +16,7 @@ convert() {
     fi
     export POLYGEIST_GPU_KERNEL_BLOCK_SIZE=$2
     bash "$here/../gen_bang_code.sh" -o "$tmp/out.mlu" "$tmp/input.cu"
-    if [[ $name == matmul || $name == layer_norm || $name == pad ]]; then
+    if [[ $name == matmul || $name == layer_norm || $name == pad || $name == sum || $name == quick_gelu || $name == i8_gemm ]]; then
         sed -i "1i#include \"native/cambricon/ops/$name/layout.h\"" "$tmp/out.mlu"
     fi
     cncc --bang-mlu-arch="${CAMBRICON_ARCH:-mtp_613}" -std=c++17 -O3 \
@@ -195,7 +195,23 @@ convert fixture 256
 if grep -q 'tileBase' "$tmp/out.mlu"; then exit 1; fi
 
 # Rectangular copies retain the original scalar loop for strided layouts.
-unset CUDA2BANG_STAGE_ROWS
+export CUDA2BANG_VECTORIZE_STRIPES=1
+convert per_channel_quant_i8 256
+test "$(grep -c '__bang_abs(' "$tmp/out.mlu")" = 3
+test "$(grep -c '__bang_float2int8_tz(' "$tmp/out.mlu")" = 3
+test "$(grep -c ' <= 4096' "$tmp/out.mlu")" = 6
+# A different rounding bias must keep the original scalar conversion.
+sed -i 's/0.5f/0.25f/g' "$tmp/input.cu"
+convert fixture 256
+if grep -q '__bang_float2int8_tz' "$tmp/out.mlu"; then exit 1; fi
+unset CUDA2BANG_STAGE_ROWS CUDA2BANG_VECTORIZE_STRIPES
+
+export CUDA2BANG_COLUMN_GRID=1 CUDA2BANG_BATCH_BUFFERS=2 CUDA2BANG_INDEX_DIV=1
+convert sum 1
+test "$(grep -c '__bang_add(acc, acc, part' "$tmp/out.mlu")" = 3
+test "$(grep -c 'colStep == 1' "$tmp/out.mlu")" = 3
+test "$(grep -c '0xffffffffULL' "$tmp/out.mlu")" = 3
+unset CUDA2BANG_COLUMN_GRID CUDA2BANG_BATCH_BUFFERS CUDA2BANG_INDEX_DIV
 export CUDA2BANG_INDEX_DIV=1 CUDA2BANG_RECT_COPY=1
 convert pad 1
 test "$(grep -c GDRAM2NRAM "$tmp/out.mlu")" = 3
@@ -204,3 +220,71 @@ test "$(grep -c 'while (true)' "$tmp/out.mlu")" = 3
 unset CUDA2BANG_RECT_COPY
 convert pad 1
 if grep -q GDRAM2NRAM "$tmp/out.mlu"; then exit 1; fi
+
+# Logical grids and NRAM staging for independent scalar CUDA blocks.
+unset CUDA2BANG_INDEX_DIV
+export CUDA2BANG_GRID_ROWS=1
+convert kv_caching_infinilm 1
+test "$(grep -c 'const size_t rowBase' "$tmp/out.mlu")" = 6
+grep -q 'dst\[k \*' "$tmp/out.mlu"
+cat > "$tmp/input.cu" <<'CUDA'
+__global__ void Permutation(float *dst, const float *src, size_t n, size_t cols) {
+  for (size_t i = blockIdx.x; i < n; i += gridDim.x)
+    dst[i] = src[(i / cols) * cols + (i % cols ^ 1)];
+}
+CUDA
+convert fixture 1
+if grep -q rowBase "$tmp/out.mlu"; then exit 1; fi
+unset CUDA2BANG_GRID_ROWS
+
+export CUDA2BANG_CACHE_INPUTS=0:3
+convert take 1
+grep -q cache_v1 "$tmp/out.mlu"
+unset CUDA2BANG_CACHE_INPUTS
+
+export CUDA2BANG_CACHE_ROWS=0:4:8,1:5:8,2:3:7
+convert topksoftmax_infinilm 1
+test "$(grep -c 'NRAM2GDRAM' "$tmp/out.mlu")" = 6
+test "$(grep -c 'GDRAM2NRAM' "$tmp/out.mlu")" = 3
+if grep -q 'seen\[' "$tmp/out.mlu"; then exit 1; fi
+export CUDA2BANG_CACHE_SELECTION=1
+convert topksoftmax_infinilm 1
+test "$(grep -c '__bang_findfirst1(matches, padded)' "$tmp/out.mlu")" = 3
+test "$(grep -c '__bang_argmax(peak, scores, padded)' "$tmp/out.mlu")" = 3
+unset CUDA2BANG_CACHE_ROWS CUDA2BANG_CACHE_SELECTION
+
+export CUDA2BANG_TILE_THREADS=1
+convert clover_live_mask 64
+test "$(grep -c '__bang_eq_scalar(' "$tmp/out.mlu")" = 4
+test "$(grep -c '__bang_bor(' "$tmp/out.mlu")" = 2
+unset CUDA2BANG_TILE_THREADS
+
+export CUDA2BANG_INDEX_DIV=1 CUDA2BANG_STAGE_MAP=1
+convert quick_gelu 1
+test "$(grep -c 'size_t span' "$tmp/out.mlu")" = 3
+test "$(grep -c 'tile\[lane\] =' "$tmp/out.mlu")" = 3
+convert i8_gemm 1
+test "$(grep -c "__bang_mul_scalar(tmp, scales" "$tmp/out.mlu")" = 3
+test "$(grep -c "while (true)" "$tmp/out.mlu")" = 3
+unset CUDA2BANG_STAGE_MAP CUDA2BANG_INDEX_DIV
+
+export CUDA2BANG_VECTORIZE_FLOAT=1 CUDA2BANG_VECTORIZE_AFFINE=1
+export CUDA2BANG_BOOL_SUFFIX=1 CUDA2BANG_FUSE_Y=1 CUDA2BANG_PERSISTENT_X=1
+convert rotary_embedding_infinilm 1
+test "$(grep -c 'count \*= rowsY' "$tmp/out.mlu")" = 36
+test "$(grep -c 'logicalX += taskDimX' "$tmp/out.mlu")" = 36
+export CUDA2BANG_VECTORIZE_FLOAT=0
+convert rotary_embedding_infinilm 1
+test "$(grep -c 'auto runBlock' "$tmp/out.mlu")" = 36
+unset CUDA2BANG_BOOL_SUFFIX CUDA2BANG_FUSE_Y CUDA2BANG_PERSISTENT_X
+
+export CUDA2BANG_VECTORIZE_FLOAT=1 CUDA2BANG_BATCH_BUFFERS=2 CUDA2BANG_DOT_GROUP=X
+convert linear 1
+test "$(grep -c '__bang_cycle_mul' "$tmp/out.mlu")" = 3
+export CUDA2BANG_BATCH_BUFFERS=3 CUDA2BANG_DOT_GROUP=Y CUDA2BANG_BATCH_Z=1
+convert matmul 1
+test "$(grep -c '__bang_transpose' "$tmp/out.mlu")" = 3
+test "$(grep -c 'dotResults\[lane\]' "$tmp/out.mlu")" = 3
+export CUDA2BANG_VECTORIZE_FLOAT=0
+convert matmul 1
+if grep -q 'dotResults' "$tmp/out.mlu"; then exit 1; fi

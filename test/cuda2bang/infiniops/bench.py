@@ -18,7 +18,7 @@ def time_us(fn):
             fn()
         end.record()
         end.synchronize()
-        samples.append(start.elapsed_time(end) * 1000 / 20)
+        samples.append(start.hardware_time(end) / 20)
     return median(samples)
 
 
