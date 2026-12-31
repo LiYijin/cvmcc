@@ -102,6 +102,9 @@ namespace {
 struct CppEmitter {
   llvm::DenseMap<Type, std::string> localAggregates;
   llvm::DenseSet<Value> tileBuffers;
+  llvm::DenseSet<Value> localCachedBuffers;
+  bool inLocalCacheFastPath = false;
+  llvm::DenseMap<Value, std::string> localOrigName;
   struct CachedTileRead {
     Value mem;
     Value offset;
@@ -192,6 +195,9 @@ struct CppEmitter {
 
   /// Create a new name for a Value.
   void createValueName(Value val, StringRef name);
+  void overrideValueName(Value val, StringRef name) {
+    valueMapper.insert(val, name.str());
+  }
 
   /// Whether to map an mlir integer to a unsigned integer in C++.
   bool shouldMapToUnsigned(IntegerType::SignednessSemantics val);
@@ -417,6 +423,15 @@ LogicalResult printCStyleCastOp(CppEmitter &emitter, OpTy operation) {
       operation->getResult(0)
           .getType()); // require add type cast same to the operation's type
   os << ")";
+  if (emitter.inLocalCacheFastPath &&
+      isa<UnrealizedConversionCastOp>(operation.getOperation()) &&
+      operation->getNumOperands() == 1) {
+    if (auto it = emitter.localOrigName.find(operation->getOperand(0));
+        it != emitter.localOrigName.end()) {
+      os << it->second;
+      return success();
+    }
+  }
   if (failed(emitter.emitOperands(*operation)))
     return failure();
   return success();
@@ -879,6 +894,21 @@ static LogicalResult printOperation(CppEmitter &e, memref::AtomicRMWOp op) {
     os << ptr << "[" << index << "];\n" << ptr << "[" << index
        << "] = (int32_t)((uint32_t)" << name << " + (uint32_t)"
        << e.getOrCreateName(op.getValue()) << ")";
+    return success();
+  }
+  if (e.inLocalCacheFastPath &&
+      e.localCachedBuffers.contains(op.getMemref())) {
+    auto ptr = e.getOrCreateName(op.getMemref());
+    auto index = e.getOrCreateName(op.getIndices()[0]);
+    if (fp) {
+      os << ptr << "[" << index << "];\n"
+         << ptr << "[" << index << "] += " << e.getOrCreateName(op.getValue());
+    } else {
+      os << ptr << "[" << index << "];\n"
+         << ptr << "[" << index << "] = (int32_t)((uint32_t)" << name
+         << " + (uint32_t)" << e.getOrCreateName(op.getValue()) << ")";
+    }
+    if (op.use_empty()) os << "; (void)" << name;
     return success();
   }
   if (scalar.isF16()) {
@@ -6179,6 +6209,2633 @@ struct StridedLaneMap {
   }
 };
 
+// General 2-D separable plane-coalesced gather-interpolate pass.
+// Recognizes a 4-D grid-stride loop decomposing linear output index into
+// (n, c, h, w) via div/sub, computing separable 1-D coordinate maps
+// h -> (h0, h1, fh) and w -> (w0, w1, fw), loading the 4 corners of input
+// plane (n, c) at n*s0 + c*s1 + {h0,h1}*s2 + {w0,w1}*s3, and storing their
+// bilinear blend to out[idx].
+// Program-slices the original MLIR w-DAG and h-DAG verbatim (zero hardcoded
+// coordinate formula or struct byte offsets), stages each small 2-D plane
+// once in NRAM, and vectorizes vertical blending when ih, oh, ow <= 64.
+struct SeparablePlane2DMap {
+  scf::ForOp innerLoop;
+  memref::StoreOp initStore;
+  bool emitInitInFast = false;
+  Value initMem;
+  Value totalCount;
+  Value dimW, dimH, dimC, dimIW, dimIH;
+  Value coordW, coordH, coordC, coordN;
+  Value h0Val, h1Val, w0Val, w1Val, fhVal, fwVal;
+  Value s0Val, s1Val, s2Val, s3Val;
+  Value inMem, outMem;
+  Type inElemTy, outElemTy;
+  SmallVector<Operation *> setupLoads;
+  llvm::DenseSet<Operation *> wSliceOps, hSliceOps;
+
+  bool isDerivedFromInit(Value ptr) const {
+    if (!initMem)
+      return false;
+    while (ptr != initMem) {
+      Operation *def = ptr.getDefiningOp();
+      if (!def)
+        return false;
+      if (auto gep = dyn_cast<LLVM::GEPOp>(def))
+        ptr = gep.getBase();
+      else if (auto uc = dyn_cast<UnrealizedConversionCastOp>(def))
+        ptr = uc->getOperand(0);
+      else
+        return false;
+    }
+    return true;
+  }
+
+  static bool isFloatMemref(Value mem) {
+    auto mr = dyn_cast<MemRefType>(mem.getType());
+    if (!mr || mr.getRank() != 1 || !mr.getLayout().isIdentity())
+      return false;
+    Type t = mr.getElementType();
+    return t.isF32() || t.isF16() || t.isBF16();
+  }
+
+  bool match(scf::ForOp outer) {
+    if (outer.getNumResults() != 0 ||
+        !matchPattern(outer.getLowerBound(), m_Zero()) ||
+        !FloatTile::isUnit(outer.getStep()))
+      return false;
+    // Support BOTH 2-level nested loops (BLOCK_SIZE > 1) and single-level
+    // grid-stride loops (BLOCK_SIZE == 1, where initStore precedes outer).
+    for (Operation &op : outer.getBody()->without_terminator()) {
+      if (auto st = dyn_cast<memref::StoreOp>(op)) {
+        if (!initStore && outer.isDefinedOutsideOfLoop(st.getValue()) &&
+            outer.isDefinedOutsideOfLoop(st.getMemRef()) &&
+            isa<LLVM::LLVMStructType>(st.getValue().getType())) {
+          initStore = st;
+          initMem = st.getMemRef();
+          emitInitInFast = true;
+        }
+      } else if (auto sub = dyn_cast<scf::ForOp>(op)) {
+        if (innerLoop || sub.getNumResults() != 0)
+          return false;
+        innerLoop = sub;
+      }
+    }
+    if (!innerLoop) {
+      innerLoop = outer;
+      emitInitInFast = false;
+      for (Operation &op : *outer->getBlock()) {
+        if (&op == outer.getOperation())
+          break;
+        if (auto st = dyn_cast<memref::StoreOp>(op)) {
+          if (isa<LLVM::LLVMStructType>(st.getValue().getType())) {
+            initStore = st;
+            initMem = st.getMemRef();
+          }
+        }
+      }
+    }
+    if (!initStore || !innerLoop)
+      return false;
+    // Extract totalCount from innerLoop upper bound: (gridStride - 1 + (total - start)) / gridStride
+    auto divUb = innerLoop.getUpperBound().getDefiningOp<arith::DivUIOp>();
+    if (!divUb)
+      return false;
+    auto addUb = divUb.getLhs().getDefiningOp<arith::AddIOp>();
+    if (!addUb)
+      return false;
+    auto subTotal = addUb.getRhs().getDefiningOp<arith::SubIOp>();
+    if (!subTotal || !outer.isDefinedOutsideOfLoop(subTotal.getLhs()))
+      return false;
+    totalCount = subTotal.getLhs();
+
+    Block &body = *innerLoop.getBody();
+    // Find the single output store and 4 input loads.
+    SmallVector<memref::LoadOp, 4> inLoads;
+    memref::StoreOp outStore;
+    for (Operation &op : body.without_terminator()) {
+      if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+        if (!outer.isDefinedOutsideOfLoop(ld.getMemref()) ||
+            !isFloatMemref(ld.getMemref()) || ld.getIndices().size() != 1)
+          return false;
+        inLoads.push_back(ld);
+      } else if (auto st = dyn_cast<memref::StoreOp>(op)) {
+        if (outStore || !outer.isDefinedOutsideOfLoop(st.getMemRef()) ||
+            !isFloatMemref(st.getMemRef()) || st.getIndices().size() != 1)
+          return false;
+        outStore = st;
+      } else if (isa<scf::ForOp, scf::WhileOp, memref::AtomicRMWOp>(op)) {
+        return false;
+      }
+    }
+    if (inLoads.size() != 4 || !outStore)
+      return false;
+    inMem = inLoads[0].getMemref();
+    outMem = outStore.getMemRef();
+    if (inMem == outMem)
+      return false;
+    for (auto ld : inLoads)
+      if (ld.getMemref() != inMem)
+        return false;
+    inElemTy = cast<MemRefType>(inMem.getType()).getElementType();
+    outElemTy = cast<MemRefType>(outMem.getType()).getElementType();
+
+    // Verify 3 chained divui/muli/subi coordinate decompositions from linear idx.
+    // Match: q = divui(x, d), rem = subi(x, muli(q, d))
+    auto matchDivRem = [&](Value x, Value &qOut, Value &remOut,
+                           Value &dOut) -> bool {
+      for (Operation *u : x.getUsers()) {
+        auto div = dyn_cast<arith::DivUIOp>(u);
+        if (!div || div->getBlock() != &body || div.getLhs() != x)
+          continue;
+        Value d = div.getRhs();
+        auto dLd = d.getDefiningOp<LLVM::LoadOp>();
+        if (!dLd || !isDerivedFromInit(dLd.getAddr()))
+          continue;
+        for (Operation *mu : div.getResult().getUsers()) {
+          auto mul = dyn_cast<arith::MulIOp>(mu);
+          if (!mul || mul->getBlock() != &body)
+            continue;
+          if (!((mul.getLhs() == div && mul.getRhs() == d) ||
+                (mul.getRhs() == div && mul.getLhs() == d)))
+            continue;
+          for (Operation *su : mul.getResult().getUsers()) {
+            auto sub = dyn_cast<arith::SubIOp>(su);
+            if (!sub || sub->getBlock() != &body)
+              continue;
+            if (sub.getLhs() == x && sub.getRhs() == mul) {
+              qOut = div;
+              remOut = sub;
+              dOut = d;
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+
+    // Find linear i64 index = index_cast(start + iv * gridStride)
+    Value linearIdx;
+    for (Operation &op : body.without_terminator()) {
+      if (auto ic = dyn_cast<arith::IndexCastOp>(op)) {
+        if (ic.getType().isInteger(64) && ic.getIn().getType().isIndex()) {
+          if (auto add = ic.getIn().getDefiningOp<arith::AddIOp>()) {
+            if (add.getRhs().getDefiningOp<arith::MulIOp>() ||
+                add.getLhs().getDefiningOp<arith::MulIOp>()) {
+              linearIdx = ic;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (!linearIdx)
+      return false;
+    Value t1, t2;
+    if (!matchDivRem(linearIdx, t1, coordW, dimW))
+      return false;
+    if (!matchDivRem(t1, t2, coordH, dimH))
+      return false;
+    if (!matchDivRem(t2, coordN, coordC, dimC))
+      return false;
+
+    // Verify bilinear blend tree feeding outStore:
+    //   out = (1 - fh) * ((1 - fw) * v00 + fw * v01) + fh * ((1 - fw) * v10 + fw * v11)
+    auto stripExt = [](Value v) -> Value {
+      if (auto ext = v.getDefiningOp<arith::ExtFOp>())
+        return ext.getIn();
+      return v;
+    };
+    Value outVal = outStore.getValue();
+    if (auto tr = outVal.getDefiningOp<arith::TruncFOp>())
+      outVal = tr.getIn();
+    auto matchLerp = [](Value v, Value &aOut, Value &bOut,
+                        Value &tOut) -> bool {
+      auto add = v.getDefiningOp<emitc::AddOp>();
+      if (!add)
+        return false;
+      auto m0 = add->getOperand(0).getDefiningOp<emitc::MulOp>();
+      auto m1 = add->getOperand(1).getDefiningOp<emitc::MulOp>();
+      if (!m0 || !m1)
+        return false;
+      auto checkOrder = [&](emitc::MulOp ma, emitc::MulOp mb) -> bool {
+        for (int ia = 0; ia < 2; ++ia) {
+          auto sub = ma->getOperand(ia).getDefiningOp<emitc::SubOp>();
+          if (!sub || !matchPattern(sub->getOperand(0), m_OneFloat()))
+            continue;
+          Value t = sub->getOperand(1);
+          for (int ib = 0; ib < 2; ++ib) {
+            if (mb->getOperand(ib) == t) {
+              aOut = ma->getOperand(1 - ia);
+              bOut = mb->getOperand(1 - ib);
+              tOut = t;
+              return true;
+            }
+          }
+        }
+        return false;
+      };
+      return checkOrder(m0, m1) || checkOrder(m1, m0);
+    };
+    Value topVal, botVal;
+    if (!matchLerp(outVal, topVal, botVal, fhVal))
+      return false;
+    Value v00, v01, v10, v11, fw1, fw2;
+    if (!matchLerp(topVal, v00, v01, fw1) ||
+        !matchLerp(botVal, v10, v11, fw2) || fw1 != fw2)
+      return false;
+    fwVal = fw1;
+    auto ld00 = stripExt(v00).getDefiningOp<memref::LoadOp>();
+    auto ld01 = stripExt(v01).getDefiningOp<memref::LoadOp>();
+    auto ld10 = stripExt(v10).getDefiningOp<memref::LoadOp>();
+    auto ld11 = stripExt(v11).getDefiningOp<memref::LoadOp>();
+    if (!ld00 || !ld01 || !ld10 || !ld11)
+      return false;
+
+    // Decompose each load index as sum of 4 products: n*s0 + c*s1 + hi*s2 + wj*s3
+    auto parseLoadIdx = [&](memref::LoadOp ld, Value &hiOut, Value &wjOut,
+                            Value &s0O, Value &s1O, Value &s2O,
+                            Value &s3O) -> bool {
+      auto ic = ld.getIndices()[0].getDefiningOp<arith::IndexCastOp>();
+      if (!ic)
+        return false;
+      SmallVector<Value, 4> terms;
+      std::function<void(Value)> collect = [&](Value v) {
+        if (auto add = v.getDefiningOp<arith::AddIOp>()) {
+          collect(add.getLhs());
+          collect(add.getRhs());
+        } else {
+          terms.push_back(v);
+        }
+      };
+      collect(ic.getIn());
+      if (terms.size() != 4)
+        return false;
+      SmallVector<std::pair<Value, Value>, 4> other;
+      for (Value t : terms) {
+        auto mul = t.getDefiningOp<arith::MulIOp>();
+        if (!mul)
+          return false;
+        Value a = mul.getLhs(), b = mul.getRhs();
+        if (a == coordN)
+          s0O = b;
+        else if (b == coordN)
+          s0O = a;
+        else if (a == coordC)
+          s1O = b;
+        else if (b == coordC)
+          s1O = a;
+        else {
+          auto aLd = a.getDefiningOp<LLVM::LoadOp>();
+          auto bLd = b.getDefiningOp<LLVM::LoadOp>();
+          if (bLd && isDerivedFromInit(bLd.getAddr()))
+            other.emplace_back(a, b);
+          else if (aLd && isDerivedFromInit(aLd.getAddr()))
+            other.emplace_back(b, a);
+          else
+            return false;
+        }
+      }
+      if (!s0O || !s1O || other.size() != 2)
+        return false;
+      hiOut = other[0].first;
+      s2O = other[0].second;
+      wjOut = other[1].first;
+      s3O = other[1].second;
+      return true;
+    };
+    Value h0a, w0a, s0a, s1a, s2a, s3a;
+    Value h0b, w1b, s0b, s1b, s2b, s3b;
+    Value h1c, w0c, s0c, s1c, s2c, s3c;
+    Value h1d, w1d, s0d, s1d, s2d, s3d;
+    if (!parseLoadIdx(ld00, h0a, w0a, s0a, s1a, s2a, s3a) ||
+        !parseLoadIdx(ld01, h0b, w1b, s0b, s1b, s2b, s3b) ||
+        !parseLoadIdx(ld10, h1c, w0c, s0c, s1c, s2c, s3c) ||
+        !parseLoadIdx(ld11, h1d, w1d, s0d, s1d, s2d, s3d))
+      return false;
+    if (s0a != s0b || s0a != s0c || s0a != s0d || s1a != s1b || s1a != s1c ||
+        s1a != s1d)
+      return false;
+    // Align (h, w) order in case other[0]/other[1] swapped.
+    if (h0a != h0b) {
+      std::swap(h0a, w0a);
+      std::swap(s2a, s3a);
+    }
+    if (h0a != h0b) {
+      std::swap(h0b, w1b);
+      std::swap(s2b, s3b);
+    }
+    if (w0a != w0c) {
+      std::swap(h1c, w0c);
+      std::swap(s2c, s3c);
+    }
+    if (h1c != h1d) {
+      std::swap(h1d, w1d);
+      std::swap(s2d, s3d);
+    }
+    if (h0a != h0b || h1c != h1d || w0a != w0c || w1b != w1d || s2a != s2b ||
+        s2a != s2c || s2a != s2d || s3a != s3b || s3a != s3c || s3a != s3d)
+      return false;
+    h0Val = h0a;
+    h1Val = h1c;
+    w0Val = w0a;
+    w1Val = w1b;
+    s0Val = s0a;
+    s1Val = s1a;
+    s2Val = s2a;
+    s3Val = s3a;
+
+    // Build map from emitc.variable -> its defining emitc.if in body.
+    llvm::DenseMap<Value, emitc::IfOp> varToIf;
+    for (Operation &op : body.without_terminator()) {
+      if (auto br = dyn_cast<emitc::IfOp>(op)) {
+        for (Region &r : br->getRegions()) {
+          if (r.empty())
+            continue;
+          for (Operation &sub : r.front().without_terminator())
+            if (auto asg = dyn_cast<emitc::AssignOp>(sub))
+              varToIf[asg.getVar()] = br;
+        }
+      }
+    }
+
+    // Backward program slice inside `body`, stopping at `coord` and outside/setup vals.
+    auto buildSlice = [&](ArrayRef<Value> roots, Value allowedCoord,
+                          Value forbiddenCoord,
+                          llvm::DenseSet<Operation *> &slice,
+                          Value &dimInOut) -> bool {
+      SmallVector<Value> work(roots.begin(), roots.end());
+      llvm::DenseSet<Value> seen;
+      while (!work.empty()) {
+        Value v = work.pop_back_val();
+        if (!v || !seen.insert(v).second)
+          continue;
+        if (v == forbiddenCoord || v == coordN || v == coordC || v == linearIdx)
+          return false;
+        if (v == allowedCoord || outer.isDefinedOutsideOfLoop(v))
+          continue;
+        Operation *def = v.getDefiningOp();
+        if (!def)
+          return false;
+        if (def->getBlock() == &body) {
+          slice.insert(def);
+          if (auto var = dyn_cast<emitc::VariableOp>(def)) {
+            auto it = varToIf.find(v);
+            if (it == varToIf.end())
+              return false;
+            emitc::IfOp br = it->second;
+            slice.insert(br);
+            work.push_back(br->getOperand(0));
+            for (Region &r : br->getRegions()) {
+              if (r.empty())
+                continue;
+              for (Operation &sub : r.front().without_terminator()) {
+                if (auto asg = dyn_cast<emitc::AssignOp>(sub)) {
+                  if (asg.getVar() == v) {
+                    slice.insert(&sub);
+                    work.push_back(asg.getValue());
+                  }
+                }
+              }
+            }
+          } else {
+            for (Value opnd : def->getOperands())
+              work.push_back(opnd);
+          }
+        } else if (def->getParentOp() &&
+                   def->getParentOp()->getBlock() == &body &&
+                   isa<emitc::IfOp>(def->getParentOp())) {
+          slice.insert(def);
+          for (Value opnd : def->getOperands())
+            work.push_back(opnd);
+        } else {
+          return false;
+        }
+      }
+      // Extract input dimension (dimIH / dimIW) from `add(ld, -1)` used in clamp.
+      for (Operation *op : slice) {
+        if (auto add = dyn_cast<arith::AddIOp>(op)) {
+          APInt c;
+          if (matchPattern(add.getRhs(), m_ConstantInt(&c)) &&
+              c.getSExtValue() == -1) {
+            if (auto ld = add.getLhs().getDefiningOp<LLVM::LoadOp>()) {
+              if (isDerivedFromInit(ld.getAddr()))
+                dimInOut = ld;
+            }
+          }
+        }
+      }
+      return bool(dimInOut);
+    };
+
+    if (!buildSlice({w0Val, w1Val, fwVal}, coordW, coordH, wSliceOps, dimIW))
+      return false;
+    if (!buildSlice({h0Val, h1Val, fhVal}, coordH, coordW, hSliceOps, dimIH))
+      return false;
+
+    // Collect top-level struct LLVM::LoadOps needed in setup.
+    llvm::DenseSet<Operation *> setupSet;
+    for (Value v : {dimW, dimH, dimC, dimIW, dimIH, s0Val, s1Val, s2Val, s3Val}) {
+      if (auto ld = v.getDefiningOp<LLVM::LoadOp>())
+        setupSet.insert(ld);
+    }
+    for (Operation &op : body.without_terminator()) {
+      if (auto ld = dyn_cast<LLVM::LoadOp>(op))
+        if (isDerivedFromInit(ld.getAddr()))
+          setupSet.insert(&op);
+    }
+    for (Operation &op : body.without_terminator())
+      if (setupSet.contains(&op))
+        setupLoads.push_back(&op);
+    return true;
+  }
+
+  LogicalResult emitSlicedBody(CppEmitter &e,
+                               const llvm::DenseSet<Operation *> &slice) {
+    auto &os = e.ostream();
+    Block &body = *innerLoop.getBody();
+    for (Operation &op : body.without_terminator()) {
+      if (!slice.contains(&op))
+        continue;
+      if (isa<LLVM::LoadOp>(op))
+        continue; // already emitted in setupLoads
+      if (auto br = dyn_cast<emitc::IfOp>(op)) {
+        os << "if (" << e.getOrCreateName(br->getOperand(0)) << ") {\n";
+        os.indent();
+        {
+          CppEmitter::Scope thenScope(e);
+          for (Operation &sub : br.getThenRegion().front().without_terminator())
+            if (slice.contains(&sub))
+              if (failed(e.emitOperation(sub, true)))
+                return failure();
+        }
+        os.unindent() << "}";
+        if (!br.getElseRegion().empty()) {
+          os << " else {\n";
+          os.indent();
+          {
+            CppEmitter::Scope elseScope(e);
+            for (Operation &sub :
+                 br.getElseRegion().front().without_terminator())
+              if (slice.contains(&sub))
+                if (failed(e.emitOperation(sub, true)))
+                  return failure();
+          }
+          os.unindent() << "}";
+        }
+        os << "\n";
+        continue;
+      }
+      if (failed(e.emitOperation(op, true)))
+        return failure();
+    }
+    return success();
+  }
+
+  LogicalResult emit(CppEmitter &e, scf::ForOp outer) {
+    auto &os = e.ostream();
+    auto name = [&](Value v) { return e.getOrCreateName(v); };
+    auto nramElem = [](Type t) -> StringRef {
+      return t.isF32() ? "float" : (t.isF16() ? "half" : "__bang_bfloat16");
+    };
+    auto toF32Fn = [](Type t) -> StringRef {
+      return t.isF16() ? "__bang_half2float" : "__bang_bfloat162float";
+    };
+    auto fromF32Fn = [](Type t) -> StringRef {
+      return t.isF16() ? "__bang_float2half" : "__bang_float2bfloat16";
+    };
+
+    os << "{\n";
+    os.indent();
+    CppEmitter::Scope scope(e);
+    if (emitInitInFast && failed(e.emitOperation(*initStore.getOperation(), true)))
+      return failure();
+    for (Operation *ld : setupLoads) {
+      if (failed(e.emitOperation(*ld, true)))
+        return failure();
+      os << "(void)" << name(ld->getResult(0)) << ";\n";
+    }
+    os << "const size_t _sp_C = (size_t)" << name(dimC) << ";\n"
+       << "const size_t _sp_ih = (size_t)" << name(dimIH) << ";\n"
+       << "const size_t _sp_iw = (size_t)" << name(dimIW) << ";\n"
+       << "const size_t _sp_oh = (size_t)" << name(dimH) << ";\n"
+       << "const size_t _sp_ow = (size_t)" << name(dimW) << ";\n"
+       << "const size_t _sp_s0 = (size_t)" << name(s0Val) << ";\n"
+       << "const size_t _sp_s1 = (size_t)" << name(s1Val) << ";\n"
+       << "const size_t _sp_s2 = (size_t)" << name(s2Val) << ";\n"
+       << "const size_t _sp_s3 = (size_t)" << name(s3Val) << ";\n"
+       << "const size_t _sp_tot = (size_t)" << name(totalCount) << ";\n"
+       << "const size_t _sp_iplane = _sp_ih * _sp_iw;\n"
+       << "const size_t _sp_oplane = _sp_oh * _sp_ow;\n"
+       << "const bool _sp_fast = (_sp_C > 0 && _sp_iplane > 0 && _sp_iplane <= 4096) &&\n"
+       << "    (_sp_oplane > 0 && _sp_oplane <= 4096 && _sp_ow <= 128) &&\n"
+       << "    (_sp_s3 == 1 && _sp_s2 == _sp_iw) &&\n"
+       << "    ((_sp_tot % _sp_oplane) == 0);\n"
+       << "if (_sp_fast) {\n";
+    os.indent();
+    os << "const size_t _sp_nplanes = _sp_tot / _sp_oplane;\n"
+       << "if ((size_t)taskIdX >= _sp_nplanes) return;\n"
+       << "__nram__ float _sp_in[4096], _sp_out[4096], _sp_hrow[4096], _sp_vt0[64], _sp_vt1[64];\n";
+    if (!inElemTy.isF32() || !outElemTy.isF32())
+      os << "__nram__ " << nramElem(!inElemTy.isF32() ? inElemTy : outElemTy)
+         << " _sp_pk[4096];\n";
+    os << "__nram__ size_t _sp_w0[128], _sp_w1[128];\n"
+       << "__nram__ float _sp_fw[128];\n"
+       << "for (size_t _w = 0; _w < _sp_ow; ++_w) {\n";
+    os.indent();
+    {
+      CppEmitter::Scope wScope(e);
+      os << "const int64_t " << name(coordW) << " = (int64_t)_w;\n";
+      if (failed(emitSlicedBody(e, wSliceOps)))
+        return failure();
+      os << "_sp_w0[_w] = (size_t)" << name(w0Val) << ";\n"
+         << "_sp_w1[_w] = (size_t)" << name(w1Val) << ";\n"
+         << "_sp_fw[_w] = (float)" << name(fwVal) << ";\n";
+    }
+    os.unindent() << "}\n"
+       << "const uint32_t _sp_iw_pad = (uint32_t)((_sp_iplane + 63) & ~63UL);\n"
+       << "const uint32_t _sp_ow_pad = (uint32_t)((_sp_oplane + 63) & ~63UL);\n"
+       << "(void)_sp_iw_pad; (void)_sp_ow_pad;\n"
+       << "const bool _sp_sep = (_sp_ih <= 64 && _sp_oh <= 64 && _sp_ow <= 64);\n"
+       << "for (size_t _pl = (size_t)taskIdX; _pl < _sp_nplanes; _pl += (size_t)taskDimX) {\n";
+    os.indent();
+    os << "const size_t _n = _pl / _sp_C;\n"
+       << "const size_t _c = _pl % _sp_C;\n"
+       << "const size_t _ibase = _n * _sp_s0 + _c * _sp_s1;\n";
+    if (inElemTy.isF32()) {
+      os << "__memcpy(_sp_in, " << name(inMem)
+         << " + _ibase, (uint32_t)_sp_iplane * sizeof(float), GDRAM2NRAM);\n";
+    } else {
+      os << "__memcpy(_sp_pk, " << name(inMem)
+         << " + _ibase, (uint32_t)_sp_iplane * sizeof(*" << name(inMem)
+         << "), GDRAM2NRAM);\n"
+         << toF32Fn(inElemTy) << "(_sp_in, _sp_pk, _sp_iw_pad);\n";
+    }
+    os << "if (_sp_sep) {\n";
+    os.indent();
+    os << "for (size_t _w = 0; _w < _sp_ow; ++_w) {\n"
+       << "  const float _fw = _sp_fw[_w];\n"
+       << "  const float _omw = 1.0f - _fw;\n"
+       << "  const size_t _x0 = _sp_w0[_w], _x1 = _sp_w1[_w];\n"
+       << "  for (size_t _ih = 0; _ih < _sp_ih; ++_ih) {\n"
+       << "    const float *_ri = _sp_in + _ih * _sp_iw;\n"
+       << "    _sp_hrow[_ih * 64 + _w] = _omw * _ri[_x0] + _fw * _ri[_x1];\n"
+       << "  }\n"
+       << "}\n"
+       << "for (size_t _h = 0; _h < _sp_oh; ++_h) {\n";
+    os.indent();
+    {
+      CppEmitter::Scope hScope(e);
+      os << "const int64_t " << name(coordH) << " = (int64_t)_h;\n";
+      if (failed(emitSlicedBody(e, hSliceOps)))
+        return failure();
+      os << "const float _fh = (float)" << name(fhVal) << ";\n"
+         << "__bang_mul_scalar(_sp_vt0, _sp_hrow + (size_t)" << name(h0Val)
+         << " * 64, 1.0f - _fh, 64);\n"
+         << "__bang_mul_scalar(_sp_vt1, _sp_hrow + (size_t)" << name(h1Val)
+         << " * 64, _fh, 64);\n"
+         << "__bang_add(_sp_out + _h * 64, _sp_vt0, _sp_vt1, 64);\n";
+    }
+    os.unindent() << "}\n";
+    if (outElemTy.isF32()) {
+      os << "if (_sp_oh == 1) __memcpy(" << name(outMem)
+         << " + _pl * _sp_oplane, _sp_out, (uint32_t)(_sp_ow * sizeof(float)), NRAM2GDRAM);\n"
+         << "else __memcpy(" << name(outMem)
+         << " + _pl * _sp_oplane, _sp_out, (uint32_t)(_sp_ow * sizeof(float)), NRAM2GDRAM, (uint32_t)(_sp_ow * sizeof(float)), 64 * sizeof(float), (uint32_t)(_sp_oh - 1));\n";
+    } else {
+      os << fromF32Fn(outElemTy) << "(_sp_pk, _sp_out, (uint32_t)(_sp_oh * 64));\n"
+         << "if (_sp_oh == 1) __memcpy(" << name(outMem)
+         << " + _pl * _sp_oplane, _sp_pk, (uint32_t)(_sp_ow * sizeof(*"
+         << name(outMem) << ")), NRAM2GDRAM);\n"
+         << "else __memcpy(" << name(outMem)
+         << " + _pl * _sp_oplane, _sp_pk, (uint32_t)(_sp_ow * sizeof(*"
+         << name(outMem) << ")), NRAM2GDRAM, (uint32_t)(_sp_ow * sizeof(*"
+         << name(outMem) << ")), 64 * sizeof(*" << name(outMem)
+         << "), (uint32_t)(_sp_oh - 1));\n";
+    }
+    os.unindent() << "} else {\n";
+    os.indent();
+    os << "for (size_t _h = 0; _h < _sp_oh; ++_h) {\n";
+    os.indent();
+    {
+      CppEmitter::Scope hScope2(e);
+      os << "const int64_t " << name(coordH) << " = (int64_t)_h;\n";
+      if (failed(emitSlicedBody(e, hSliceOps)))
+        return failure();
+      os << "const float _fh = (float)" << name(fhVal) << ";\n"
+         << "const float _omh = 1.0f - _fh;\n"
+         << "const float *_r0 = _sp_in + (size_t)" << name(h0Val)
+         << " * _sp_iw;\n"
+         << "const float *_r1 = _sp_in + (size_t)" << name(h1Val)
+         << " * _sp_iw;\n"
+         << "float *_or = _sp_out + _h * _sp_ow;\n"
+         << "for (size_t _w = 0; _w < _sp_ow; ++_w) {\n"
+         << "  const float _fw = _sp_fw[_w];\n"
+         << "  const float _omw = 1.0f - _fw;\n"
+         << "  const size_t _x0 = _sp_w0[_w], _x1 = _sp_w1[_w];\n"
+         << "  const float _top = _omw * _r0[_x0] + _fw * _r0[_x1];\n"
+         << "  const float _bot = _omw * _r1[_x0] + _fw * _r1[_x1];\n"
+         << "  _or[_w] = _omh * _top + _fh * _bot;\n"
+         << "}\n";
+    }
+    os.unindent() << "}\n";
+    if (outElemTy.isF32()) {
+      os << "__memcpy(" << name(outMem)
+         << " + _pl * _sp_oplane, _sp_out, (uint32_t)_sp_oplane * sizeof(float), NRAM2GDRAM);\n";
+    } else {
+      os << fromF32Fn(outElemTy) << "(_sp_pk, _sp_out, _sp_ow_pad);\n"
+         << "__memcpy(" << name(outMem)
+         << " + _pl * _sp_oplane, _sp_pk, (uint32_t)_sp_oplane * sizeof(*"
+         << name(outMem) << "), NRAM2GDRAM);\n";
+    }
+    os.unindent() << "}\n";
+    os.unindent() << "}\n"
+       << "return;\n";
+    os.unindent() << "}\n";
+    os.unindent() << "}\n";
+    return success();
+  }
+};
+
+// General 64-lane SIMT-to-SIMD whole-region vectorizer with LICM and
+// 4-entry FIFO vector load cache. Vectorizes any 64-lane region whose control
+// flow (emitc.if conditions, scf.for bounds) is uniform across all 64 lanes
+// and whose lane-varying memory accesses are affine `base + lane * stride`.
+// Supports both:
+//   - Mode A: explicit `scf.for lane = 0..64` (e.g. blockDim.x == 64 kernels)
+//   - Mode B: `CUDA2BANG_FUSE_Y=1` with `rowsY == 64` (channel-coalesced Y)
+struct UniformLaneVectorize {
+  bool isFuseAxis = false;
+  StringRef fuseAxis;
+  Value coordVal, baseVal, limitVal;
+  bool unsignedGuard = false;
+  emitc::IfOp outerGuard;
+  Block *vecBody = nullptr;
+  SmallVector<Operation *> preGuardOps;
+
+  llvm::DenseSet<Value> uniformVals, affineVals, vecVals;
+  llvm::DenseMap<Value, int64_t> promotedAllocas; // memref -> static size K
+  bool hasExp = false;
+
+  static bool isFloatMemref(Value mem) {
+    auto mr = dyn_cast<MemRefType>(mem.getType());
+    if (!mr || mr.getRank() != 1 || !mr.getLayout().isIdentity())
+      return false;
+    Type t = mr.getElementType();
+    return t.isF32() || t.isF16() || t.isBF16();
+  }
+
+  static bool isLocalF32Memref(Value mem, int64_t &numElems) {
+    auto mr = dyn_cast<MemRefType>(mem.getType());
+    if (!mr || mr.getRank() != 1 || mr.getMemorySpaceAsInt() != 5 ||
+        !mr.getElementType().isF32() || !mr.hasStaticShape())
+      return false;
+    numElems = mr.getShape()[0];
+    return numElems > 0 && numElems <= 64;
+  }
+
+  static bool isIntCast(Operation &op) {
+    return isa<UnrealizedConversionCastOp, arith::IndexCastOp, emitc::CastOp,
+               arith::ExtSIOp, arith::ExtUIOp>(op) &&
+           op.getNumOperands() == 1 && op.getNumResults() == 1 &&
+           op.getOperand(0).getType().isIntOrIndex() &&
+           op.getResult(0).getType().isIntOrIndex();
+  }
+
+  bool analyzeRegion(Block *blk,
+                     llvm::function_ref<bool(Value)> isOutsideUniform) {
+    // Seed uniform values & coordVal.
+    affineVals.insert(coordVal);
+
+    auto isUnif = [&](Value v) {
+      return isOutsideUniform(v) || uniformVals.contains(v);
+    };
+    auto isAff = [&](Value v) { return affineVals.contains(v); };
+    auto isVec = [&](Value v) { return vecVals.contains(v); };
+
+    // Collect all ops inside blk (pre-order) and iterate to fixed point.
+    bool ok = true;
+    unsigned vecStores = 0;
+    for (int iter = 0; iter < 4; ++iter) {
+      bool changed = false;
+      ok = true;
+      vecStores = 0;
+      std::function<bool(Block &)> walkBlk = [&](Block &b) -> bool {
+        for (Operation &op : b.without_terminator()) {
+          if (auto br = dyn_cast<emitc::IfOp>(op)) {
+            if (!isUnif(br->getOperand(0)))
+              return false;
+            if (!br.getThenRegion().empty()) {
+              if (!llvm::hasSingleElement(br.getThenRegion()) ||
+                  !walkBlk(br.getThenRegion().front()))
+                return false;
+            }
+            if (!br.getElseRegion().empty()) {
+              if (!llvm::hasSingleElement(br.getElseRegion()) ||
+                  !walkBlk(br.getElseRegion().front()))
+                return false;
+            }
+            continue;
+          }
+          if (auto loop = dyn_cast<scf::ForOp>(op)) {
+            if (!isUnif(loop.getLowerBound()) ||
+                !isUnif(loop.getUpperBound()) || !isUnif(loop.getStep()))
+              return false;
+            if (uniformVals.insert(loop.getInductionVar()).second)
+              changed = true;
+            for (auto [ia, init, res] :
+                 llvm::zip(loop.getRegionIterArgs(), loop.getInitArgs(),
+                           loop.getResults())) {
+              if (isVec(init) || isVec(ia) || isVec(res)) {
+                if (!ia.getType().isF32())
+                  return false;
+                if (vecVals.insert(ia).second) changed = true;
+                if (vecVals.insert(res).second) changed = true;
+              } else if (isUnif(init)) {
+                if (uniformVals.insert(ia).second) changed = true;
+                if (uniformVals.insert(res).second) changed = true;
+              }
+            }
+            if (!walkBlk(*loop.getBody()))
+              return false;
+            auto yld = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+            for (auto [ia, yv, res] :
+                 llvm::zip(loop.getRegionIterArgs(), yld.getOperands(),
+                           loop.getResults())) {
+              if (isVec(yv)) {
+                if (!ia.getType().isF32())
+                  return false;
+                uniformVals.erase(ia);
+                uniformVals.erase(res);
+                if (vecVals.insert(ia).second) changed = true;
+                if (vecVals.insert(res).second) changed = true;
+              } else if (!isUnif(yv)) {
+                return false;
+              }
+            }
+            continue;
+          }
+          if (op.getNumRegions() || isa<memref::AtomicRMWOp, LLVM::StoreOp>(op))
+            return false;
+          if (auto var = dyn_cast<emitc::VariableOp>(op)) {
+            if (!isVec(var.getResult())) {
+              if (uniformVals.insert(var.getResult()).second)
+                changed = true;
+            }
+            continue;
+          }
+          if (auto asg = dyn_cast<emitc::AssignOp>(op)) {
+            Value v = asg.getValue(), dst = asg.getVar();
+            if (isVec(v)) {
+              if (!dst.getType().isF32())
+                return false;
+              uniformVals.erase(dst);
+              if (vecVals.insert(dst).second)
+                changed = true;
+            } else if (!isUnif(v)) {
+              return false;
+            }
+            continue;
+          }
+          if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+            if (ld.getIndices().size() != 1)
+              return false;
+            Value mem = ld.getMemref(), idx = ld.getIndices()[0];
+            int64_t locK = 0;
+            if (isLocalF32Memref(mem, locK)) {
+              if (!isUnif(idx))
+                return false;
+              if (promotedAllocas.count(mem) || isVec(ld)) {
+                promotedAllocas[mem] = locK;
+                uniformVals.erase(ld);
+                if (vecVals.insert(ld).second) changed = true;
+              } else {
+                if (uniformVals.insert(ld).second) changed = true;
+              }
+              continue;
+            }
+            if (isUnif(mem) && isUnif(idx)) {
+              if (uniformVals.insert(ld).second) changed = true;
+              continue;
+            }
+            if (isUnif(mem) && isAff(idx) && isFloatMemref(mem)) {
+              if (vecVals.insert(ld).second) changed = true;
+              continue;
+            }
+            return false;
+          }
+          if (auto st = dyn_cast<memref::StoreOp>(op)) {
+            if (st.getIndices().size() != 1)
+              return false;
+            Value mem = st.getMemRef(), idx = st.getIndices()[0],
+                  val = st.getValue();
+            int64_t locK = 0;
+            if (isLocalF32Memref(mem, locK)) {
+              if (!isUnif(idx))
+                return false;
+              if (isVec(val) || promotedAllocas.count(mem)) {
+                if (!promotedAllocas.count(mem)) {
+                  promotedAllocas[mem] = locK;
+                  changed = true;
+                }
+              } else if (!isUnif(val)) {
+                return false;
+              }
+              continue;
+            }
+            if (isUnif(mem) && isAff(idx) && isFloatMemref(mem) &&
+                (isVec(val) || isUnif(val))) {
+              ++vecStores;
+              continue;
+            }
+            return false;
+          }
+          if (isIntCast(op)) {
+            Value s = op.getOperand(0), d = op.getResult(0);
+            if (isAff(s)) {
+              if (affineVals.insert(d).second) changed = true;
+            } else if (isUnif(s)) {
+              if (uniformVals.insert(d).second) changed = true;
+            } else {
+              return false;
+            }
+            continue;
+          }
+          if (isa<arith::AddIOp, arith::SubIOp>(op)) {
+            Value a = op.getOperand(0), b = op.getOperand(1),
+                  d = op.getResult(0);
+            if ((isAff(a) || isUnif(a)) && (isAff(b) || isUnif(b))) {
+              if (isAff(a) || isAff(b)) {
+                if (affineVals.insert(d).second) changed = true;
+              } else {
+                if (uniformVals.insert(d).second) changed = true;
+              }
+              continue;
+            }
+            return false;
+          }
+          if (auto mul = dyn_cast<arith::MulIOp>(op)) {
+            Value a = mul.getLhs(), b = mul.getRhs(), d = mul.getResult();
+            if (isUnif(a) && isUnif(b)) {
+              if (uniformVals.insert(d).second) changed = true;
+              continue;
+            }
+            if ((isAff(a) && isUnif(b)) || (isUnif(a) && isAff(b))) {
+              if (affineVals.insert(d).second) changed = true;
+              continue;
+            }
+            return false;
+          }
+          if (isa<arith::ExtFOp, arith::TruncFOp>(op)) {
+            Value s = op.getOperand(0), d = op.getResult(0);
+            if (isVec(s)) {
+              if (vecVals.insert(d).second) changed = true;
+            } else if (isUnif(s)) {
+              if (uniformVals.insert(d).second) changed = true;
+            } else {
+              return false;
+            }
+            continue;
+          }
+          if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+            if (!isUnif(sel.getCondition()))
+              return false;
+            Value t = sel.getTrueValue(), f = sel.getFalseValue(),
+                  d = sel.getResult();
+            if (isVec(t) || isVec(f)) {
+              if (!d.getType().isF32() || (!isVec(t) && !isUnif(t)) ||
+                  (!isVec(f) && !isUnif(f)))
+                return false;
+              uniformVals.erase(d);
+              if (vecVals.insert(d).second) changed = true;
+            } else if (isUnif(t) && isUnif(f)) {
+              if (uniformVals.insert(d).second) changed = true;
+            } else {
+              return false;
+            }
+            continue;
+          }
+          if (isa<emitc::AddOp, emitc::SubOp, emitc::MulOp, emitc::DivOp>(op)) {
+            Value a = op.getOperand(0), b = op.getOperand(1),
+                  d = op.getResult(0);
+            if (isVec(a) || isVec(b)) {
+              if (!d.getType().isF32() || (!isVec(a) && !isUnif(a)) ||
+                  (!isVec(b) && !isUnif(b)))
+                return false;
+              uniformVals.erase(d);
+              if (vecVals.insert(d).second) changed = true;
+            } else if (isUnif(a) && isUnif(b)) {
+              if (uniformVals.insert(d).second) changed = true;
+            } else {
+              return false;
+            }
+            continue;
+          }
+          if (auto call = dyn_cast<emitc::CallOp>(op)) {
+            if (call->getNumOperands() == 1 && call->getNumResults() == 1 &&
+                isVec(call->getOperand(0))) {
+              if (!call.getResult(0).getType().isF32())
+                return false;
+              if (call.getCallee() == "-") {
+                if (vecVals.insert(call.getResult(0)).second) changed = true;
+                continue;
+              }
+              if (call.getCallee() == "__cn_scalar_exp_f32") {
+                hasExp = true;
+                if (vecVals.insert(call.getResult(0)).second) changed = true;
+                continue;
+              }
+              return false;
+            }
+            if (llvm::all_of(call->getOperands(), isUnif)) {
+              for (Value r : call->getResults())
+                if (uniformVals.insert(r).second) changed = true;
+              continue;
+            }
+            return false;
+          }
+          // Any other pure uniform op (LLVM::GEPOp, LLVM::LoadOp, arith cmp/bit, etc.)
+          if (llvm::all_of(op.getOperands(), isUnif)) {
+            for (Value r : op.getResults())
+              if (uniformVals.insert(r).second) changed = true;
+            continue;
+          }
+          return false;
+        }
+        return true;
+      };
+      ok = walkBlk(*blk);
+      if (!ok)
+        return false;
+      if (!changed)
+        break;
+    }
+    return ok && vecStores > 0;
+  }
+
+  bool matchLoop(scf::ForOp loop) {
+    APInt ub;
+    if (loop.getNumResults() != 0 ||
+        !loop.getInductionVar().getType().isIndex() ||
+        !matchPattern(loop.getLowerBound(), m_Zero()) ||
+        !FloatTile::isUnit(loop.getStep()) ||
+        !matchPattern(loop.getUpperBound(), m_ConstantInt(&ub)) ||
+        ub.getSExtValue() != 64)
+      return false;
+    isFuseAxis = false;
+    Value iv = loop.getInductionVar();
+    for (Operation &op : loop.getBody()->without_terminator()) {
+      if (outerGuard)
+        return false;
+      if (auto br = dyn_cast<emitc::IfOp>(op)) {
+        outerGuard = br;
+      } else {
+        preGuardOps.push_back(&op);
+      }
+    }
+    if (!outerGuard || !outerGuard.getElseRegion().empty() ||
+        !llvm::hasSingleElement(outerGuard.getThenRegion()))
+      return false;
+    auto cmp = outerGuard->getOperand(0).getDefiningOp<arith::CmpIOp>();
+    if (!cmp || !loop.isDefinedOutsideOfLoop(cmp.getRhs()))
+      return false;
+    auto pred = cmp.getPredicate();
+    if (pred != arith::CmpIPredicate::slt && pred != arith::CmpIPredicate::ult)
+      return false;
+    unsignedGuard = (pred == arith::CmpIPredicate::ult);
+    limitVal = cmp.getRhs();
+    coordVal = cmp.getLhs();
+    auto add = coordVal.getDefiningOp<arith::AddIOp>();
+    if (!add || !loop.isDefinedOutsideOfLoop(add.getLhs()) ||
+        StridedLaneMap::stripCasts(add.getRhs()) != iv)
+      return false;
+    baseVal = add.getLhs();
+
+    // Verify all preGuardOps only compute coordVal, affine multiples of coordVal, and cmp.
+    affineVals.insert(coordVal);
+    for (Operation *op : preGuardOps) {
+      if (op == cmp.getOperation() || op == add.getOperation())
+        continue;
+      if (isIntCast(*op)) {
+        Value s = op->getOperand(0);
+        if (StridedLaneMap::stripCasts(s) == iv)
+          continue;
+        if (affineVals.contains(s)) {
+          affineVals.insert(op->getResult(0));
+          continue;
+        }
+        return false;
+      }
+      if (auto mul = dyn_cast<arith::MulIOp>(op)) {
+        if ((affineVals.contains(mul.getLhs()) &&
+             loop.isDefinedOutsideOfLoop(mul.getRhs())) ||
+            (affineVals.contains(mul.getRhs()) &&
+             loop.isDefinedOutsideOfLoop(mul.getLhs()))) {
+          affineVals.insert(mul.getResult());
+          continue;
+        }
+        return false;
+      }
+      return false;
+    }
+    vecBody = &outerGuard.getThenRegion().front();
+    return analyzeRegion(vecBody, [&](Value v) {
+      return loop.isDefinedOutsideOfLoop(v) && !affineVals.contains(v);
+    });
+  }
+
+  bool matchFuseAxis(gpu::GPUFuncOp fn, StringRef axis) {
+    if (!llvm::hasSingleElement(fn.getBlocks()))
+      return false;
+    Block &blk = fn.getBlocks().front();
+    if (!isa<gpu::ReturnOp>(blk.getTerminator()) || blk.getOperations().size() < 2)
+      return false;
+    outerGuard = dyn_cast<emitc::IfOp>(*blk.getTerminator()->getPrevNode());
+    if (!outerGuard || !outerGuard.getElseRegion().empty() ||
+        !llvm::hasSingleElement(outerGuard.getThenRegion()))
+      return false;
+    isFuseAxis = true;
+    fuseAxis = axis;
+    for (BlockArgument arg : fn.getArguments())
+      uniformVals.insert(arg);
+    Value bidAxis;
+    for (Operation &op : blk.without_terminator()) {
+      if (&op == outerGuard.getOperation())
+        break;
+      if (auto bid = dyn_cast<npu::BlockIdOp>(op)) {
+        if (bid.getDimension() == axis) {
+          if (bidAxis)
+            return false;
+          bidAxis = bid;
+          affineVals.insert(bid);
+        } else {
+          preGuardOps.push_back(&op);
+          uniformVals.insert(bid);
+        }
+        continue;
+      }
+      if (isIntCast(op) && affineVals.contains(op.getOperand(0))) {
+        affineVals.insert(op.getResult(0));
+        preGuardOps.push_back(&op);
+        continue;
+      }
+      if (auto mul = dyn_cast<arith::MulIOp>(op)) {
+        if ((affineVals.contains(mul.getLhs()) &&
+             uniformVals.contains(mul.getRhs())) ||
+            (affineVals.contains(mul.getRhs()) &&
+             uniformVals.contains(mul.getLhs()))) {
+          affineVals.insert(mul.getResult());
+          preGuardOps.push_back(&op);
+          continue;
+        }
+      }
+      if (op.getNumResults() == 1 &&
+          op.getResult(0) == outerGuard->getOperand(0))
+        continue;
+      if (llvm::any_of(op.getOperands(),
+                       [&](Value v) { return affineVals.contains(v); }))
+        return false;
+      preGuardOps.push_back(&op);
+      for (Value r : op.getResults())
+        uniformVals.insert(r);
+    }
+    if (!bidAxis)
+      return false;
+    auto cmp = outerGuard->getOperand(0).getDefiningOp<arith::CmpIOp>();
+    if (!cmp || !affineVals.contains(cmp.getLhs()) ||
+        !uniformVals.contains(cmp.getRhs()))
+      return false;
+    auto pred = cmp.getPredicate();
+    if (pred != arith::CmpIPredicate::slt && pred != arith::CmpIPredicate::ult)
+      return false;
+    unsignedGuard = (pred == arith::CmpIPredicate::ult);
+    coordVal = cmp.getLhs();
+    limitVal = cmp.getRhs();
+    baseVal = bidAxis;
+    vecBody = &outerGuard.getThenRegion().front();
+    return analyzeRegion(vecBody, [&](Value v) {
+      return uniformVals.contains(v);
+    });
+  }
+
+  LogicalResult emitBody(CppEmitter &e, Operation *ownerOp) {
+    auto &os = e.ostream();
+    auto name = [&](Value v) { return e.getOrCreateName(v); };
+    auto nramElem = [](Type t) -> StringRef {
+      return t.isF32() ? "float" : (t.isF16() ? "half" : "__bang_bfloat16");
+    };
+    auto toF32Fn = [](Type t) -> StringRef {
+      return t.isF16() ? "__bang_half2float" : "__bang_bfloat162float";
+    };
+    auto fromF32Fn = [](Type t) -> StringRef {
+      return t.isF16() ? "__bang_float2half" : "__bang_float2bfloat16";
+    };
+
+    llvm::DenseMap<Value, std::pair<std::string, std::string>> aff;
+    unsigned affId = 0;
+    auto bindAff = [&](Value v, const std::string &bExpr,
+                       const std::string &sExpr) {
+      std::string bn = "_ab_" + std::to_string(++affId);
+      std::string sn = "_as_" + std::to_string(affId);
+      os << "const int64_t " << bn << " = " << bExpr << ";\n"
+         << "const int64_t " << sn << " = " << sExpr << ";\n"
+         << "(void)" << bn << "; (void)" << sn << ";\n";
+      aff[v] = {bn, sn};
+    };
+
+    os << "__nram__ float _uv_t0[64], _uv_t1[64], _uv_t2[64];\n"
+       << "__nram__ float _lc_val[4][64];\n"
+       << "const void *_lc_ptr[4] = {nullptr, nullptr, nullptr, nullptr};\n"
+       << "int64_t _lc_stride[4] = {0, 0, 0, 0};\n"
+       << "int _lc_next = 0;\n"
+       << "__nram__ half _uv_pk16[64];\n"
+       << "__nram__ __bang_bfloat16 _uv_pkbf[64];\n"
+       << "(void)_uv_t0; (void)_uv_t1; (void)_uv_t2; (void)_lc_val; (void)_lc_ptr; (void)_lc_stride; (void)_lc_next;\n"
+       << "(void)_uv_pk16; (void)_uv_pkbf;\n";
+    if (hasExp)
+      os << "__nram__ int32_t _uv_ki[64];\n";
+
+    // Declare promoted local allocas as [K][64].
+    llvm::DenseMap<Value, std::string> locNames;
+    unsigned locId = 0;
+    for (auto &kv : promotedAllocas) {
+      std::string ln = "_uv_loc_" + std::to_string(++locId);
+      os << "__nram__ float " << ln << "[" << kv.second << "][64];\n";
+      locNames[kv.first] = ln;
+    }
+
+    // Bind coordVal and any preGuardOps affine multiples.
+    if (isFuseAxis) {
+      std::string baseExpr =
+          fuseAxis == "X" ? "(int64_t)taskIdX * 64LL" : "(int64_t)taskIdY * 64LL";
+      bindAff(baseVal, baseExpr, "1LL");
+      for (Operation *op : preGuardOps) {
+        if (op->getNumResults() != 1)
+          continue;
+        Value r = op->getResult(0);
+        if (!affineVals.contains(r) || aff.count(r))
+          continue;
+        if (isIntCast(*op) && aff.count(op->getOperand(0))) {
+          aff[r] = aff[op->getOperand(0)];
+        } else if (auto mul = dyn_cast<arith::MulIOp>(op)) {
+          Value a = mul.getLhs(), b = mul.getRhs();
+          if (aff.count(a))
+            bindAff(r, aff[a].first + " * (int64_t)" + name(b).str(),
+                    aff[a].second + " * (int64_t)" + name(b).str());
+          else if (aff.count(b))
+            bindAff(r, aff[b].first + " * (int64_t)" + name(a).str(),
+                    aff[b].second + " * (int64_t)" + name(a).str());
+        }
+      }
+    } else {
+      bindAff(coordVal, "(int64_t)" + name(baseVal).str(), "1LL");
+      for (Operation *op : preGuardOps) {
+        if (op->getNumResults() != 1)
+          continue;
+        Value r = op->getResult(0);
+        if (!affineVals.contains(r) || aff.count(r))
+          continue;
+        if (isIntCast(*op) && aff.count(op->getOperand(0))) {
+          aff[r] = aff[op->getOperand(0)];
+        } else if (auto mul = dyn_cast<arith::MulIOp>(op)) {
+          Value a = mul.getLhs(), b = mul.getRhs();
+          if (aff.count(a))
+            bindAff(r, aff[a].first + " * (int64_t)" + name(b).str(),
+                    aff[a].second + " * (int64_t)" + name(b).str());
+          else if (aff.count(b))
+            bindAff(r, aff[b].first + " * (int64_t)" + name(a).str(),
+                    aff[b].second + " * (int64_t)" + name(a).str());
+        }
+      }
+    }
+
+    auto emitVecLoad = [&](memref::LoadOp ld, StringRef dstBuf,
+                           const std::string &bExpr, const std::string &sExpr,
+                           bool useFifoCache, StringRef noAliasVar) {
+      Type t = ld.getType();
+      auto ptr = name(ld.getMemref());
+      auto emitRawLoad = [&]() {
+        if (t.isF32()) {
+          os << "if (" << sExpr << " == 1) __memcpy(" << dstBuf << ", " << ptr
+             << " + " << bExpr << ", 64 * sizeof(float), GDRAM2NRAM);\n"
+             << "else if (" << sExpr << " > 0 && " << sExpr
+             << " <= 0x1fffffff) __memcpy(" << dstBuf << ", " << ptr << " + "
+             << bExpr << ", sizeof(float), GDRAM2NRAM, sizeof(float), (int32_t)("
+             << sExpr << " * (int64_t)sizeof(float)), 63);\n"
+             << "else for (int _l = 0; _l < 64; ++_l) " << dstBuf
+             << "[_l] = " << ptr << "[" << bExpr << " + _l * " << sExpr << "];\n";
+        } else {
+          StringRef pk = t.isF16() ? "_uv_pk16" : "_uv_pkbf";
+          os << "if (" << sExpr << " == 1) {\n"
+             << "  __memcpy(" << pk << ", " << ptr << " + " << bExpr
+             << ", 64 * sizeof(" << nramElem(t) << "), GDRAM2NRAM);\n"
+             << "  " << toF32Fn(t) << "(" << dstBuf << ", " << pk << ", 64);\n"
+             << "} else if (" << sExpr << " > 0 && " << sExpr
+             << " <= 0x1fffffff) {\n"
+             << "  __memcpy(" << pk << ", " << ptr << " + " << bExpr
+             << ", sizeof(" << nramElem(t) << "), GDRAM2NRAM, sizeof("
+             << nramElem(t) << "), (int32_t)(" << sExpr
+             << " * (int64_t)sizeof(" << nramElem(t) << ")), 63);\n"
+             << "  " << toF32Fn(t) << "(" << dstBuf << ", " << pk << ", 64);\n"
+             << "} else for (int _l = 0; _l < 64; ++_l) " << dstBuf
+             << "[_l] = (float)" << ptr << "[" << bExpr << " + _l * " << sExpr
+             << "];\n";
+        }
+      };
+      if (useFifoCache) {
+        os << "{\n";
+        os.indent();
+        os << "const void *_lp = (const void *)(" << ptr << " + " << bExpr
+           << ");\n"
+           << "const int64_t _ls = (int64_t)(" << sExpr << ");\n"
+           << "int _lh = -1;\n"
+           << "if (" << noAliasVar << " && _ls > 0) {\n"
+           << "  for (int _li = 0; _li < 4; ++_li) if (_lc_ptr[_li] == _lp && _lc_stride[_li] == _ls) { _lh = _li; break; }\n"
+           << "}\n"
+           << "if (_lh >= 0) {\n"
+           << "  __memcpy(" << dstBuf << ", _lc_val[_lh], 64 * sizeof(float), NRAM2NRAM);\n"
+           << "} else {\n";
+        os.indent();
+        emitRawLoad();
+        os << "if (" << noAliasVar << " && _ls > 0) {\n"
+           << "  __memcpy(_lc_val[_lc_next], " << dstBuf
+           << ", 64 * sizeof(float), NRAM2NRAM);\n"
+           << "  _lc_ptr[_lc_next] = _lp;\n"
+           << "  _lc_stride[_lc_next] = _ls;\n"
+           << "  _lc_next = (_lc_next + 1) & 3;\n"
+           << "}\n";
+        os.unindent() << "}\n";
+        os.unindent() << "}\n";
+      } else {
+        emitRawLoad();
+      }
+    };
+
+    llvm::DenseSet<Operation *> hoistedLoads;
+    bool inCachedLoop = false;
+    llvm::DenseSet<Value> cachedLoopReadOnlyMems;
+    std::string cachedLoopNoAlias;
+    // Active 2-D strip-mined stream buffer state (for BT=64 time/row loops).
+    bool inStreamLoop = false;
+    memref::StoreOp streamDstStore;
+    llvm::DenseMap<Operation *, int64_t> streamSrcLoadTap;
+
+    // Helper: check if `val` is invariant to `loop` (allowing read-only
+    // LLVM::LoadOps from struct allocas defined outside `loop`).
+    std::function<bool(Value, scf::ForOp)> isInvToLoop =
+        [&](Value v, scf::ForOp loop) -> bool {
+      if (loop.isDefinedOutsideOfLoop(v))
+        return true;
+      Operation *def = v.getDefiningOp();
+      if (!def || def->getNumRegions() > 0)
+        return false;
+      if (auto ld = dyn_cast<LLVM::LoadOp>(def))
+        return loop.isDefinedOutsideOfLoop(ld.getAddr()) && !ld.getVolatile_();
+      if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::IndexCastOp,
+              emitc::CastOp, arith::ExtSIOp, arith::ExtUIOp>(def))
+        return llvm::all_of(def->getOperands(),
+                            [&](Value opnd) { return isInvToLoop(opnd, loop); });
+      return false;
+    };
+
+    // Helper: decompose an index expression inside `loop` into
+    //   constBaseTerms + (rowOff + iv + tapConst) * rowStep + laneTerm
+    // Returns true if `iv` enters linearly through a single MulIOp(_, rowStep).
+    struct StreamIdxInfo {
+      Value rowOff;       // loop-invariant offset added to iv (may be null)
+      Value rowStep;      // loop-invariant row stride (may be LLVM::LoadOp inside loop)
+      int64_t tapConst = 0;
+      SmallVector<Value, 3> constTerms; // loop-invariant additive terms (non-affine)
+      Value laneTerm;     // affine lane term (c * laneStride)
+    };
+    auto parseStreamIdx = [&](Value idx, scf::ForOp loop,
+                              StreamIdxInfo &out) -> bool {
+      Value p = idx;
+      if (auto ic = p.getDefiningOp<arith::IndexCastOp>())
+        p = ic.getIn();
+      SmallVector<Value, 4> terms;
+      std::function<void(Value)> collectSum = [&](Value v) {
+        if (auto add = v.getDefiningOp<arith::AddIOp>()) {
+          collectSum(add.getLhs());
+          collectSum(add.getRhs());
+        } else {
+          terms.push_back(v);
+        }
+      };
+      collectSum(p);
+      Value iv = loop.getInductionVar();
+      auto parseIvLinear = [&](Value v, Value &offOut,
+                               int64_t &constOut) -> bool {
+        SmallVector<Value, 4> pts;
+        std::function<void(Value)> col = [&](Value x) {
+          if (auto a = x.getDefiningOp<arith::AddIOp>()) {
+            col(a.getLhs());
+            col(a.getRhs());
+          } else {
+            pts.push_back(x);
+          }
+        };
+        col(v);
+        bool sawIv = false;
+        offOut = Value();
+        constOut = 0;
+        for (Value pt : pts) {
+          if (StridedLaneMap::stripCasts(pt) == iv) {
+            if (sawIv) return false;
+            sawIv = true;
+          } else {
+            APInt c;
+            if (matchPattern(pt, m_ConstantInt(&c))) {
+              constOut += c.getSExtValue();
+            } else if (isInvToLoop(pt, loop)) {
+              if (offOut) return false;
+              offOut = pt;
+            } else {
+              return false;
+            }
+          }
+        }
+        return sawIv;
+      };
+      for (Value t : terms) {
+        if (affineVals.contains(t)) {
+          if (out.laneTerm) return false;
+          out.laneTerm = t;
+          continue;
+        }
+        if (isInvToLoop(t, loop)) {
+          out.constTerms.push_back(t);
+          continue;
+        }
+        if (auto mul = t.getDefiningOp<arith::MulIOp>()) {
+          if (out.rowStep) return false;
+          Value a = mul.getLhs(), b = mul.getRhs();
+          if (isInvToLoop(b, loop) &&
+              parseIvLinear(a, out.rowOff, out.tapConst)) {
+            out.rowStep = b;
+            continue;
+          }
+          if (isInvToLoop(a, loop) &&
+              parseIvLinear(b, out.rowOff, out.tapConst)) {
+            out.rowStep = a;
+            continue;
+          }
+        }
+        return false;
+      }
+      return out.rowStep && out.laneTerm;
+    };
+
+    // Emit any loop-invariant value (emitting its inside-loop LLVM::LoadOp/MulIOp
+    // into a fresh scoped temp expression).
+    std::function<std::string(Value, scf::ForOp)> emitInvExpr =
+        [&](Value v, scf::ForOp loop) -> std::string {
+      if (loop.isDefinedOutsideOfLoop(v))
+        return "(int64_t)" + name(v).str();
+      Operation *def = v.getDefiningOp();
+      if (auto ld = dyn_cast<LLVM::LoadOp>(def)) {
+        std::string tmp = "_ivl_" + std::to_string(++affId);
+        os << "const int64_t " << tmp << " = *(const int64_t*)"
+           << name(ld.getAddr()) << ";\n";
+        return tmp;
+      }
+      if (auto mul = dyn_cast<arith::MulIOp>(def))
+        return "(" + emitInvExpr(mul.getLhs(), loop) + " * " +
+               emitInvExpr(mul.getRhs(), loop) + ")";
+      if (auto add = dyn_cast<arith::AddIOp>(def))
+        return "(" + emitInvExpr(add.getLhs(), loop) + " + " +
+               emitInvExpr(add.getRhs(), loop) + ")";
+      if (auto sub = dyn_cast<arith::SubIOp>(def))
+        return "(" + emitInvExpr(sub.getLhs(), loop) + " - " +
+               emitInvExpr(sub.getRhs(), loop) + ")";
+      return emitInvExpr(def->getOperand(0), loop);
+    };
+
+    // Emit an affine lane term `laneTerm` (e.g. `c * s2`) defined inside `loop`
+    // into `(baseExpr, strideExpr)` before `loop`.
+    std::function<std::pair<std::string, std::string>(Value, scf::ForOp)>
+        emitInvAff = [&](Value v, scf::ForOp loop)
+        -> std::pair<std::string, std::string> {
+      if (aff.count(v))
+        return aff[v];
+      Operation *def = v.getDefiningOp();
+      if (auto mul = dyn_cast<arith::MulIOp>(def)) {
+        Value a = mul.getLhs(), b = mul.getRhs();
+        if (affineVals.contains(a)) {
+          auto pa = emitInvAff(a, loop);
+          std::string eb = emitInvExpr(b, loop);
+          return {"(" + pa.first + " * " + eb + ")",
+                  "(" + pa.second + " * " + eb + ")"};
+        } else {
+          auto pb = emitInvAff(b, loop);
+          std::string ea = emitInvExpr(a, loop);
+          return {"(" + pb.first + " * " + ea + ")",
+                  "(" + pb.second + " * " + ea + ")"};
+        }
+      }
+      if (isIntCast(*def))
+        return emitInvAff(def->getOperand(0), loop);
+      return {"0LL", "0LL"};
+    };
+
+    std::function<LogicalResult(Block &)> emitBlk =
+        [&](Block &b) -> LogicalResult {
+      // Detect groups of 2..8 top-level affine GDRAM stores to the same memref
+      // (with no loop between them) for coalesced [64, K] NRAM2GDRAM writes.
+      struct StoreGroup {
+        unsigned id = 0;
+        Value mem;
+        SmallVector<memref::StoreOp, 8> stores;
+        SmallVector<Value, 4> readMems;
+      };
+      SmallVector<StoreGroup, 4> storeGroups;
+      llvm::DenseMap<Operation *, std::pair<unsigned, unsigned>> storeToGroup;
+      if (!inStreamLoop) {
+        SmallVector<Operation *> topOps;
+        for (Operation &op : b.without_terminator())
+          topOps.push_back(&op);
+        llvm::DenseSet<Operation *> grouped;
+        for (size_t i = 0; i < topOps.size(); ++i) {
+          auto st0 = dyn_cast<memref::StoreOp>(topOps[i]);
+          if (!st0 || grouped.contains(st0) ||
+              promotedAllocas.count(st0.getMemRef()) ||
+              !affineVals.contains(st0.getIndices()[0]))
+            continue;
+          Value mem = st0.getMemRef();
+          SmallVector<memref::StoreOp, 8> grp = {st0};
+          llvm::DenseSet<Value> readsBetween;
+          bool conflict = false;
+          for (size_t j = i + 1; j < topOps.size() && grp.size() < 8; ++j) {
+            Operation *cur = topOps[j];
+            bool hasLoopOrCall = false;
+            cur->walk([&](Operation *sub) {
+              if (isa<scf::ForOp, scf::WhileOp, func::CallOp>(sub))
+                hasLoopOrCall = true;
+            });
+            if (hasLoopOrCall)
+              break;
+            if (auto stk = dyn_cast<memref::StoreOp>(cur)) {
+              if (stk.getMemRef() == mem &&
+                  affineVals.contains(stk.getIndices()[0])) {
+                grp.push_back(stk);
+                continue;
+              }
+              break;
+            }
+            cur->walk([&](memref::LoadOp ld) {
+              if (!promotedAllocas.count(ld.getMemref())) {
+                if (ld.getMemref() == mem)
+                  conflict = true;
+                else
+                  readsBetween.insert(ld.getMemref());
+              }
+            });
+            if (conflict)
+              break;
+          }
+          if (grp.size() >= 2 && !conflict) {
+            StoreGroup sg;
+            sg.id = ++affId;
+            sg.mem = mem;
+            sg.stores = grp;
+            for (Value rm : readsBetween)
+              sg.readMems.push_back(rm);
+            unsigned gIdx = storeGroups.size();
+            for (unsigned k = 0; k < grp.size(); ++k) {
+              grouped.insert(grp[k]);
+              storeToGroup[grp[k]] = {gIdx, k};
+            }
+            storeGroups.push_back(std::move(sg));
+          }
+        }
+      }
+
+      for (Operation &op : b.without_terminator()) {
+        if (hoistedLoads.contains(&op))
+          continue;
+        if (auto br = dyn_cast<emitc::IfOp>(op)) {
+          os << "if (" << name(br->getOperand(0)) << ") {\n";
+          os.indent();
+          if (!br.getThenRegion().empty()) {
+            CppEmitter::Scope s(e);
+            if (failed(emitBlk(br.getThenRegion().front())))
+              return failure();
+          }
+          os.unindent() << "}";
+          if (!br.getElseRegion().empty()) {
+            os << " else {\n";
+            os.indent();
+            {
+              CppEmitter::Scope s(e);
+              if (failed(emitBlk(br.getElseRegion().front())))
+                return failure();
+            }
+            os.unindent() << "}";
+          }
+          os << "\n";
+          continue;
+        }
+        if (auto loop = dyn_cast<scf::ForOp>(op)) {
+          // Collect stored GDRAM memrefs in this loop for LICM & stream/FIFO cache.
+          llvm::DenseSet<Value> storedMems;
+          SmallVector<memref::LoadOp> directHoist;
+          SmallVector<std::pair<emitc::IfOp, memref::LoadOp>> condHoist;
+          bool hasNonHoistedGdramLoad = false;
+          loop.walk([&](memref::StoreOp st) {
+            if (!promotedAllocas.count(st.getMemRef()))
+              storedMems.insert(st.getMemRef());
+          });
+          for (Operation &sub : loop.getBody()->without_terminator()) {
+            if (auto ld = dyn_cast<memref::LoadOp>(sub)) {
+              if (vecVals.contains(ld) && !promotedAllocas.count(ld.getMemref()) &&
+                  !storedMems.contains(ld.getMemref()) &&
+                  aff.count(ld.getIndices()[0])) {
+                directHoist.push_back(ld);
+                hoistedLoads.insert(ld);
+              }
+            } else if (auto br = dyn_cast<emitc::IfOp>(sub)) {
+              if (loop.isDefinedOutsideOfLoop(br->getOperand(0)) &&
+                  !br.getThenRegion().empty()) {
+                for (Operation &in :
+                     br.getThenRegion().front().without_terminator()) {
+                  if (auto ld = dyn_cast<memref::LoadOp>(in)) {
+                    if (vecVals.contains(ld) &&
+                        !promotedAllocas.count(ld.getMemref()) &&
+                        !storedMems.contains(ld.getMemref())) {
+                      // Check if ld's index is invariant to `loop`.
+                      bool invIdx = true;
+                      SmallVector<Value> wl = {ld.getIndices()[0]};
+                      while (!wl.empty() && invIdx) {
+                        Value v = wl.pop_back_val();
+                        if (loop.isDefinedOutsideOfLoop(v) || aff.count(v))
+                          continue;
+                        Operation *d = v.getDefiningOp();
+                        if (!d || d->getNumRegions() > 0) {
+                          invIdx = false;
+                          break;
+                        }
+                        if (auto ll = dyn_cast<LLVM::LoadOp>(d)) {
+                          if (!loop.isDefinedOutsideOfLoop(ll.getAddr()) ||
+                              ll.getVolatile_())
+                            invIdx = false;
+                          continue;
+                        }
+                        if (isa<arith::MulIOp, arith::AddIOp, arith::IndexCastOp,
+                                emitc::CastOp>(d)) {
+                          for (Value opnd : d->getOperands())
+                            wl.push_back(opnd);
+                        } else {
+                          invIdx = false;
+                        }
+                      }
+                      if (invIdx) {
+                        condHoist.emplace_back(br, ld);
+                        hoistedLoads.insert(ld);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          // Hoist invariant vector loads before the loop, coalescing K=2..8
+          // strided loads from the same memref into one contiguous [64, K] DMA.
+          llvm::DenseSet<Operation *> emittedHoist;
+          for (size_t hi = 0; hi < directHoist.size(); ++hi) {
+            auto ld0 = directHoist[hi];
+            if (emittedHoist.contains(ld0))
+              continue;
+            SmallVector<memref::LoadOp, 8> grp = {ld0};
+            for (size_t hj = hi + 1; hj < directHoist.size() && grp.size() < 8;
+                 ++hj) {
+              if (!emittedHoist.contains(directHoist[hj]) &&
+                  directHoist[hj].getMemref() == ld0.getMemref() &&
+                  directHoist[hj].getType() == ld0.getType())
+                grp.push_back(directHoist[hj]);
+            }
+            for (auto gld : grp) {
+              emittedHoist.insert(gld);
+              os << "__nram__ float " << name(gld) << "[64];\n";
+            }
+            if (grp.size() >= 2) {
+              size_t K = grp.size();
+              Type t = ld0.getType();
+              auto ptr = name(ld0.getMemref());
+              auto &a0 = aff[grp[0].getIndices()[0]];
+              os << "if (" << a0.second << " == " << K;
+              for (size_t k = 1; k < K; ++k) {
+                auto &ak = aff[grp[k].getIndices()[0]];
+                os << " && " << ak.second << " == " << K << " && " << ak.first
+                   << " == " << a0.first << " + " << k;
+              }
+              os << ") {\n";
+              os.indent();
+              os << "__nram__ float _cg_f[" << (64 * K) << "];\n";
+              if (t.isF32()) {
+                os << "__memcpy(_cg_f, " << ptr << " + " << a0.first << ", "
+                   << (64 * K) << " * sizeof(float), GDRAM2NRAM);\n";
+              } else {
+                os << "__nram__ " << nramElem(t) << " _cg_p[" << (64 * K)
+                   << "];\n"
+                   << "__memcpy(_cg_p, " << ptr << " + " << a0.first << ", "
+                   << (64 * K) << " * sizeof(" << nramElem(t)
+                   << "), GDRAM2NRAM);\n"
+                   << toF32Fn(t) << "(_cg_f, _cg_p, " << (64 * K) << ");\n";
+              }
+              os << "for (int _l = 0; _l < 64; ++_l) {\n";
+              for (size_t k = 0; k < K; ++k)
+                os << "  " << name(grp[k]) << "[_l] = _cg_f[_l * " << K
+                   << " + " << k << "];\n";
+              os << "}\n";
+              os.unindent() << "} else {\n";
+              os.indent();
+              for (auto gld : grp) {
+                auto &ag = aff[gld.getIndices()[0]];
+                emitVecLoad(gld, name(gld), ag.first, ag.second, false, "");
+              }
+              os.unindent() << "}\n";
+            } else {
+              auto &a = aff[ld0.getIndices()[0]];
+              emitVecLoad(ld0, name(ld0), a.first, a.second, false, "");
+            }
+          }
+          for (auto &[br, ld] : condHoist) {
+            auto dst = name(ld);
+            os << "__nram__ float " << dst << "[64];\n"
+               << "if (" << name(br->getOperand(0)) << ") {\n";
+            os.indent();
+            auto p = emitInvAff(ld.getIndices()[0], loop);
+            emitVecLoad(ld, dst, p.first, p.second, false, "");
+            os.unindent() << "}\n";
+          }
+
+          // Check for 2-D Strip-Mined Stream Buffer (BT=64) when this loop
+          // streams a single GDRAM output store and read-only stencil source.
+          memref::StoreOp candDstStore;
+          unsigned dstStoreCnt = 0;
+          for (Operation &sub : loop.getBody()->without_terminator()) {
+            if (auto st = dyn_cast<memref::StoreOp>(sub)) {
+              if (!promotedAllocas.count(st.getMemRef()) &&
+                  aff.count(st.getIndices()[0]) == 0 &&
+                  affineVals.contains(st.getIndices()[0])) {
+                candDstStore = st;
+                ++dstStoreCnt;
+              }
+            }
+          }
+          StreamIdxInfo dstInfo;
+          bool canStream =
+              !inStreamLoop && !inCachedLoop && loop.getNumResults() == 0 &&
+              matchPattern(loop.getLowerBound(), m_Zero()) &&
+              FloatTile::isUnit(loop.getStep()) && dstStoreCnt == 1 &&
+              parseStreamIdx(candDstStore.getIndices()[0], loop, dstInfo);
+          Value streamSrcMem;
+          StreamIdxInfo srcInfo;
+          llvm::DenseMap<Operation *, int64_t> candSrcTaps;
+          if (canStream) {
+            // Find the primary read-only GDRAM memref accessed via linear iv+tap.
+            loop.walk([&](memref::LoadOp ld) {
+              if (!vecVals.contains(ld) || hoistedLoads.contains(ld) ||
+                  promotedAllocas.count(ld.getMemref()) ||
+                  storedMems.contains(ld.getMemref()))
+                return;
+              StreamIdxInfo si;
+              if (parseStreamIdx(ld.getIndices()[0], loop, si) &&
+                  si.tapConst <= 0 && si.tapConst >= -4) {
+                if (!streamSrcMem) {
+                  streamSrcMem = ld.getMemref();
+                  srcInfo = si;
+                  candSrcTaps[ld] = si.tapConst;
+                } else if (streamSrcMem == ld.getMemref() &&
+                           si.rowOff == srcInfo.rowOff) {
+                  candSrcTaps[ld] = si.tapConst;
+                }
+              }
+            });
+            if (!streamSrcMem || candSrcTaps.empty())
+              canStream = false;
+          }
+
+          if (canStream) {
+            // Check whether the loop body is a pure K-tap linear stencil
+            //   dst[t] = sum_k (w_k * src[t + tap_k]) (+ optional bias)
+            // so all non-warmup rows [warm..bt-1] execute in bulk 2-D vector ops
+            // (__bang_cycle_mul + __bang_add over (bt - warm) * 64 floats)!
+            struct StencilTap {
+              Value weight;
+              int64_t tapOffset = 0;
+              int64_t minValidT = 0;
+            };
+            SmallVector<StencilTap, 8> stencilTaps;
+            Value stencilBiasCond, stencilBiasVal;
+            int64_t stencilWarmup = 0;
+            bool canBatchStencil = (storedMems.size() == 1);
+            if (canBatchStencil) {
+              unsigned totalStores = 0;
+              loop.walk([&](Operation *sub) {
+                if (sub != loop.getOperation() &&
+                    isa<scf::ForOp, scf::WhileOp, func::CallOp>(sub))
+                  canBatchStencil = false;
+                if (isa<memref::StoreOp>(sub))
+                  ++totalStores;
+              });
+              if (totalStores != 1)
+                canBatchStencil = false;
+            }
+            if (canBatchStencil) {
+              auto stripFlt = [](Value v) -> Value {
+                while (v) {
+                  if (auto e = v.getDefiningOp<arith::ExtFOp>())
+                    v = e.getIn();
+                  else if (auto t = v.getDefiningOp<arith::TruncFOp>())
+                    v = t.getIn();
+                  else if (auto c = v.getDefiningOp<emitc::CastOp>()) {
+                    if (isa<FloatType>(c.getType()) &&
+                        isa<FloatType>(c.getOperand().getType()))
+                      v = c.getOperand();
+                    else
+                      break;
+                  } else
+                    break;
+                }
+                return v;
+              };
+              auto matchFAdd = [](Value v, Value &a, Value &b) -> bool {
+                if (auto op = v.getDefiningOp<arith::AddFOp>()) {
+                  a = op.getLhs();
+                  b = op.getRhs();
+                  return true;
+                }
+                if (auto op = v.getDefiningOp<emitc::AddOp>()) {
+                  if (isa<FloatType>(op.getType())) {
+                    a = op->getOperand(0);
+                    b = op->getOperand(1);
+                    return true;
+                  }
+                }
+                return false;
+              };
+              auto matchFMul = [](Value v, Value &a, Value &b) -> bool {
+                if (auto op = v.getDefiningOp<arith::MulFOp>()) {
+                  a = op.getLhs();
+                  b = op.getRhs();
+                  return true;
+                }
+                if (auto op = v.getDefiningOp<emitc::MulOp>()) {
+                  if (isa<FloatType>(op.getType())) {
+                    a = op->getOperand(0);
+                    b = op->getOperand(1);
+                    return true;
+                  }
+                }
+                return false;
+              };
+              auto isLoopInvWeight = [&](Value v) -> bool {
+                v = stripFlt(v);
+                if (auto *d = v.getDefiningOp(); d && hoistedLoads.contains(d))
+                  return true;
+                return loop.isDefinedOutsideOfLoop(v);
+              };
+              auto findVarIf = [&](Value v, Value &condOut, Value &thenOut,
+                                   Value &elseOut) -> bool {
+                v = stripFlt(v);
+                if (auto sif = v.getDefiningOp<scf::IfOp>()) {
+                  if (sif.getNumResults() == 1 && !sif.getElseRegion().empty()) {
+                    condOut = sif.getCondition();
+                    thenOut = cast<scf::YieldOp>(
+                                  sif.getThenRegion().front().getTerminator())
+                                  .getOperand(0);
+                    elseOut = cast<scf::YieldOp>(
+                                  sif.getElseRegion().front().getTerminator())
+                                  .getOperand(0);
+                    return true;
+                  }
+                  return false;
+                }
+                auto var = v.getDefiningOp<emitc::VariableOp>();
+                if (!var)
+                  return false;
+                emitc::IfOp foundIf;
+                Value tVal, eVal;
+                for (Operation &sub : loop.getBody()->without_terminator()) {
+                  if (auto asg = dyn_cast<emitc::AssignOp>(sub)) {
+                    if (asg.getVar() == v)
+                      return false;
+                  } else if (auto br = dyn_cast<emitc::IfOp>(sub)) {
+                    Value bt, be;
+                    if (!br.getThenRegion().empty())
+                      for (Operation &in :
+                           br.getThenRegion().front().without_terminator())
+                        if (auto asg = dyn_cast<emitc::AssignOp>(in))
+                          if (asg.getVar() == v)
+                            bt = asg.getValue();
+                    if (!br.getElseRegion().empty())
+                      for (Operation &in :
+                           br.getElseRegion().front().without_terminator())
+                        if (auto asg = dyn_cast<emitc::AssignOp>(in))
+                          if (asg.getVar() == v)
+                            be = asg.getValue();
+                    if (bt || be) {
+                      if (foundIf || !bt || !be)
+                        return false;
+                      foundIf = br;
+                      tVal = bt;
+                      eVal = be;
+                    }
+                  }
+                }
+                if (!foundIf)
+                  return false;
+                condOut = foundIf->getOperand(0);
+                thenOut = tVal;
+                elseOut = eVal;
+                return true;
+              };
+              auto parseMinT = [&](Value cond, int64_t &minTOut) -> bool {
+                auto cmp = cond.getDefiningOp<arith::CmpIOp>();
+                if (!cmp)
+                  return false;
+                auto pred = cmp.getPredicate();
+                if (pred != arith::CmpIPredicate::sge &&
+                    pred != arith::CmpIPredicate::sgt)
+                  return false;
+                APInt rhsC;
+                if (!matchPattern(cmp.getRhs(), m_ConstantInt(&rhsC)))
+                  return false;
+                int64_t thresh = rhsC.getSExtValue() +
+                                 (pred == arith::CmpIPredicate::sgt ? 1 : 0);
+                Value iv = loop.getInductionVar();
+                Value lhs = cmp.getLhs();
+                int64_t delta = 0;
+                while (true) {
+                  lhs = StridedLaneMap::stripCasts(lhs);
+                  if (lhs == iv)
+                    break;
+                  if (auto add = lhs.getDefiningOp<arith::AddIOp>()) {
+                    APInt c;
+                    if (matchPattern(add.getRhs(), m_ConstantInt(&c))) {
+                      delta += c.getSExtValue();
+                      lhs = add.getLhs();
+                      continue;
+                    }
+                    if (matchPattern(add.getLhs(), m_ConstantInt(&c))) {
+                      delta += c.getSExtValue();
+                      lhs = add.getRhs();
+                      continue;
+                    }
+                  }
+                  if (auto add = lhs.getDefiningOp<emitc::AddOp>()) {
+                    APInt c;
+                    if (matchPattern(add->getOperand(1), m_ConstantInt(&c))) {
+                      delta += c.getSExtValue();
+                      lhs = add->getOperand(0);
+                      continue;
+                    }
+                    if (matchPattern(add->getOperand(0), m_ConstantInt(&c))) {
+                      delta += c.getSExtValue();
+                      lhs = add->getOperand(1);
+                      continue;
+                    }
+                  }
+                  return false;
+                }
+                minTOut = std::max<int64_t>(0, thresh - delta);
+                return true;
+              };
+
+              Value cur = stripFlt(candDstStore.getValue());
+              {
+                Value c, t, e;
+                if (findVarIf(cur, c, t, e) &&
+                    loop.isDefinedOutsideOfLoop(c)) {
+                  Value ts = stripFlt(t), es = stripFlt(e);
+                  Value a, b;
+                  if (matchFAdd(ts, a, b)) {
+                    a = stripFlt(a);
+                    b = stripFlt(b);
+                    if (a == es && isLoopInvWeight(b)) {
+                      stencilBiasCond = c;
+                      stencilBiasVal = b;
+                      cur = es;
+                    } else if (b == es && isLoopInvWeight(a)) {
+                      stencilBiasCond = c;
+                      stencilBiasVal = a;
+                      cur = es;
+                    }
+                  }
+                }
+              }
+              SmallVector<Value, 8> sumTerms;
+              std::function<void(Value)> flatAdd = [&](Value v) {
+                v = stripFlt(v);
+                Value a, b;
+                if (matchFAdd(v, a, b)) {
+                  flatAdd(a);
+                  flatAdd(b);
+                } else {
+                  sumTerms.push_back(v);
+                }
+              };
+              flatAdd(cur);
+              for (Value term : sumTerms) {
+                term = stripFlt(term);
+                if (isLoopInvWeight(term) && !stencilBiasVal &&
+                    !stencilBiasCond) {
+                  stencilBiasVal = term;
+                  continue;
+                }
+                Value w, tapV, ma, mb;
+                if (matchFMul(term, ma, mb)) {
+                  Value a = stripFlt(ma), b = stripFlt(mb);
+                  if (isLoopInvWeight(a)) {
+                    w = a;
+                    tapV = b;
+                  } else if (isLoopInvWeight(b)) {
+                    w = b;
+                    tapV = a;
+                  } else {
+                    canBatchStencil = false;
+                    break;
+                  }
+                } else {
+                  tapV = term;
+                }
+                StencilTap stTap;
+                stTap.weight = w;
+                if (auto ld = tapV.getDefiningOp<memref::LoadOp>();
+                    ld && candSrcTaps.count(ld)) {
+                  stTap.tapOffset = candSrcTaps[ld];
+                  stTap.minValidT = std::max<int64_t>(0, -stTap.tapOffset);
+                } else {
+                  Value c, tv, ev;
+                  int64_t minT = 0;
+                  if (findVarIf(tapV, c, tv, ev) && parseMinT(c, minT)) {
+                    auto ld = stripFlt(tv).getDefiningOp<memref::LoadOp>();
+                    if (ld && candSrcTaps.count(ld)) {
+                      stTap.tapOffset = candSrcTaps[ld];
+                      stTap.minValidT =
+                          std::max<int64_t>(minT, -stTap.tapOffset);
+                    } else {
+                      canBatchStencil = false;
+                      break;
+                    }
+                  } else {
+                    canBatchStencil = false;
+                    break;
+                  }
+                }
+                stencilWarmup = std::max(stencilWarmup, stTap.minValidT);
+                stencilTaps.push_back(stTap);
+              }
+              if (stencilTaps.empty() || stencilWarmup > 16)
+                canBatchStencil = false;
+            }
+
+            Type dstTy = cast<MemRefType>(candDstStore.getMemRef().getType())
+                             .getElementType();
+            Type srcTy =
+                cast<MemRefType>(streamSrcMem.getType()).getElementType();
+            auto dstAff = emitInvAff(dstInfo.laneTerm, loop);
+            auto srcAff = emitInvAff(srcInfo.laneTerm, loop);
+            std::string dstStepExpr = emitInvExpr(dstInfo.rowStep, loop);
+            std::string srcStepExpr = emitInvExpr(srcInfo.rowStep, loop);
+            std::string dstOffExpr =
+                dstInfo.rowOff ? emitInvExpr(dstInfo.rowOff, loop) : "0LL";
+            std::string srcOffExpr =
+                srcInfo.rowOff ? emitInvExpr(srcInfo.rowOff, loop) : "0LL";
+            std::string dstConstExpr = dstAff.first;
+            for (Value ct : dstInfo.constTerms)
+              dstConstExpr += " + " + emitInvExpr(ct, loop);
+            std::string srcConstExpr = srcAff.first;
+            for (Value ct : srcInfo.constTerms)
+              srcConstExpr += " + " + emitInvExpr(ct, loop);
+
+            llvm::DenseSet<Value> auxRoMems;
+            loop.walk([&](memref::LoadOp ld) {
+              if (vecVals.contains(ld) && !hoistedLoads.contains(ld) &&
+                  !promotedAllocas.count(ld.getMemref()) &&
+                  !storedMems.contains(ld.getMemref()) &&
+                  ld.getMemref() != streamSrcMem)
+                auxRoMems.insert(ld.getMemref());
+            });
+
+            os << "{\n";
+            os.indent();
+            os << "const int64_t _sm_dstep = " << dstStepExpr << ";\n"
+               << "const int64_t _sm_sstep = " << srcStepExpr << ";\n"
+               << "const int64_t _sm_doff = " << dstOffExpr << ";\n"
+               << "const int64_t _sm_soff = " << srcOffExpr << ";\n"
+               << "const int64_t _sm_dbase = (" << dstConstExpr
+               << ") + _sm_doff * _sm_dstep;\n"
+               << "const int64_t _sm_sbase = (" << srcConstExpr
+               << ") + _sm_soff * _sm_sstep;\n"
+               << "const bool _sm_dst_ok = ((" << dstAff.second
+               << ") == 1 && _sm_dstep > 0 && _sm_dstep <= 0x1fffffff);\n"
+               << "const bool _sm_src_ok = ((" << srcAff.second
+               << ") == 1 && _sm_sstep > 0 && _sm_sstep <= 0x1fffffff && ((const void*)"
+               << name(streamSrcMem) << " != (const void*)"
+               << name(candDstStore.getMemRef()) << "));\n"
+               << "__nram__ float _sm_xf[68][64], _sm_out[64][64];\n";
+            if (canBatchStencil)
+              os << "__nram__ float _sm_tmp[64 * 64];\n";
+            if (!srcTy.isF32() || !dstTy.isF32())
+              os << "__nram__ " << nramElem(!srcTy.isF32() ? srcTy : dstTy)
+                 << " _sm_pk[64 * 64];\n";
+            bool prevCached = inCachedLoop;
+            auto prevRo = cachedLoopReadOnlyMems;
+            auto prevNoAlias = cachedLoopNoAlias;
+            if (!auxRoMems.empty()) {
+              std::string naVar = "_lc_na_" + std::to_string(++affId);
+              os << "_lc_ptr[0] = _lc_ptr[1] = _lc_ptr[2] = _lc_ptr[3] = nullptr; _lc_next = 0;\n"
+                 << "const bool " << naVar << " = true";
+              for (Value rm : auxRoMems)
+                for (Value sm : storedMems)
+                  os << " && ((const void*)" << name(rm) << " != (const void*)"
+                     << name(sm) << ")";
+              os << ";\n";
+              inCachedLoop = true;
+              cachedLoopReadOnlyMems = auxRoMems;
+              cachedLoopNoAlias = naVar;
+            }
+            os << "const size_t _sm_ub = (size_t)"
+               << name(loop.getUpperBound()) << ";\n"
+               << "for (size_t _sm_t0 = 0; _sm_t0 < _sm_ub; _sm_t0 += 64) {\n";
+            os.indent();
+            os << "const size_t _sm_bt = (_sm_ub - _sm_t0 < 64) ? (_sm_ub - _sm_t0) : 64;\n"
+               << "if (_sm_src_ok) {\n";
+            os.indent();
+            if (srcTy.isF32()) {
+              os << "if (_sm_bt == 1) __memcpy(_sm_xf[4], "
+                 << name(streamSrcMem)
+                 << " + _sm_sbase + (int64_t)_sm_t0 * _sm_sstep, 64 * sizeof(float), GDRAM2NRAM);\n"
+                 << "else __memcpy(_sm_xf[4], " << name(streamSrcMem)
+                 << " + _sm_sbase + (int64_t)_sm_t0 * _sm_sstep, 64 * sizeof(float), GDRAM2NRAM, 64 * sizeof(float), (int32_t)(_sm_sstep * (int64_t)sizeof(float)), (uint32_t)(_sm_bt - 1));\n";
+            } else {
+              os << "if (_sm_bt == 1) __memcpy(_sm_pk, " << name(streamSrcMem)
+                 << " + _sm_sbase + (int64_t)_sm_t0 * _sm_sstep, 64 * sizeof("
+                 << nramElem(srcTy) << "), GDRAM2NRAM);\n"
+                 << "else __memcpy(_sm_pk, " << name(streamSrcMem)
+                 << " + _sm_sbase + (int64_t)_sm_t0 * _sm_sstep, 64 * sizeof("
+                 << nramElem(srcTy) << "), GDRAM2NRAM, 64 * sizeof("
+                 << nramElem(srcTy)
+                 << "), (int32_t)(_sm_sstep * (int64_t)sizeof("
+                 << nramElem(srcTy) << ")), (uint32_t)(_sm_bt - 1));\n"
+                 << toF32Fn(srcTy)
+                 << "(_sm_xf[4], _sm_pk, (uint32_t)(_sm_bt * 64));\n";
+            }
+            os.unindent() << "}\n";
+            if (canBatchStencil) {
+              os << "const size_t _sm_warm = (_sm_src_ok && _sm_dst_ok) ? "
+                 << "((_sm_t0 < (size_t)" << stencilWarmup
+                 << ") ? ((_sm_t0 + _sm_bt < (size_t)" << stencilWarmup
+                 << ") ? _sm_bt : ((size_t)" << stencilWarmup
+                 << " - _sm_t0)) : 0) : _sm_bt;\n"
+                 << "for (size_t _sm_dt = 0; _sm_dt < _sm_warm; ++_sm_dt) {\n";
+            } else {
+              os << "for (size_t _sm_dt = 0; _sm_dt < _sm_bt; ++_sm_dt) {\n";
+            }
+            os.indent();
+            os << "const size_t " << name(loop.getInductionVar())
+               << " = _sm_t0 + _sm_dt;\n";
+            inStreamLoop = true;
+            streamDstStore = candDstStore;
+            streamSrcLoadTap = candSrcTaps;
+            {
+              CppEmitter::Scope ls(e);
+              if (failed(emitBlk(*loop.getBody())))
+                return failure();
+            }
+            inStreamLoop = false;
+            streamDstStore = nullptr;
+            streamSrcLoadTap.clear();
+            os.unindent() << "}\n";
+            if (canBatchStencil) {
+              os << "if (_sm_warm < _sm_bt) {\n";
+              os.indent();
+              os << "const uint32_t _sm_n = (uint32_t)((_sm_bt - _sm_warm) * 64);\n";
+              for (size_t ti = 0; ti < stencilTaps.size(); ++ti) {
+                auto &st = stencilTaps[ti];
+                std::string dstBuf =
+                    (ti == 0) ? "_sm_out[_sm_warm]" : "_sm_tmp";
+                std::string srcBuf = "_sm_xf[4 + _sm_warm + (" +
+                                     std::to_string(st.tapOffset) + ")]";
+                if (!st.weight) {
+                  os << "__memcpy(" << dstBuf << ", " << srcBuf
+                     << ", _sm_n * sizeof(float), NRAM2NRAM);\n";
+                } else if (vecVals.contains(st.weight)) {
+                  os << "__bang_cycle_mul(" << dstBuf << ", " << srcBuf << ", "
+                     << name(st.weight) << ", _sm_n, 64);\n";
+                } else {
+                  os << "__bang_mul_scalar(" << dstBuf << ", " << srcBuf
+                     << ", (float)" << name(st.weight) << ", _sm_n);\n";
+                }
+                if (ti > 0)
+                  os << "__bang_add(_sm_out[_sm_warm], _sm_out[_sm_warm], _sm_tmp, _sm_n);\n";
+              }
+              if (stencilBiasVal) {
+                if (stencilBiasCond)
+                  os << "if (" << name(stencilBiasCond) << ") ";
+                if (vecVals.contains(stencilBiasVal))
+                  os << "__bang_cycle_add(_sm_out[_sm_warm], _sm_out[_sm_warm], "
+                     << name(stencilBiasVal) << ", _sm_n, 64);\n";
+                else
+                  os << "__bang_add_scalar(_sm_out[_sm_warm], _sm_out[_sm_warm], (float)"
+                     << name(stencilBiasVal) << ", _sm_n);\n";
+              }
+              os.unindent() << "}\n";
+            }
+            os << "if (_sm_dst_ok) {\n";
+            os.indent();
+            if (dstTy.isF32()) {
+              os << "if (_sm_bt == 1) __memcpy("
+                 << name(candDstStore.getMemRef())
+                 << " + _sm_dbase + (int64_t)_sm_t0 * _sm_dstep, _sm_out[0], 64 * sizeof(float), NRAM2GDRAM);\n"
+                 << "else __memcpy(" << name(candDstStore.getMemRef())
+                 << " + _sm_dbase + (int64_t)_sm_t0 * _sm_dstep, _sm_out[0], 64 * sizeof(float), NRAM2GDRAM, (uint32_t)(_sm_dstep * (int64_t)sizeof(float)), 64 * sizeof(float), (uint32_t)(_sm_bt - 1));\n";
+            } else {
+              os << fromF32Fn(dstTy)
+                 << "(_sm_pk, _sm_out[0], (uint32_t)(_sm_bt * 64));\n"
+                 << "if (_sm_bt == 1) __memcpy("
+                 << name(candDstStore.getMemRef())
+                 << " + _sm_dbase + (int64_t)_sm_t0 * _sm_dstep, _sm_pk, 64 * sizeof("
+                 << nramElem(dstTy) << "), NRAM2GDRAM);\n"
+                 << "else __memcpy(" << name(candDstStore.getMemRef())
+                 << " + _sm_dbase + (int64_t)_sm_t0 * _sm_dstep, _sm_pk, 64 * sizeof("
+                 << nramElem(dstTy) << "), NRAM2GDRAM, (uint32_t)(_sm_dstep * (int64_t)sizeof("
+                 << nramElem(dstTy) << ")), 64 * sizeof(" << nramElem(dstTy)
+                 << "), (uint32_t)(_sm_bt - 1));\n";
+            }
+            os.unindent() << "}\n"
+               << "if (_sm_src_ok && _sm_t0 + 64 < _sm_ub) {\n"
+               << "  __memcpy(_sm_xf[0], _sm_xf[64], 4 * 64 * sizeof(float), NRAM2NRAM);\n"
+               << "}\n";
+            os.unindent() << "}\n";
+            os.unindent() << "}\n";
+            inCachedLoop = prevCached;
+            cachedLoopReadOnlyMems = prevRo;
+            cachedLoopNoAlias = prevNoAlias;
+            continue;
+          }
+
+          llvm::DenseSet<Value> roMems;
+          loop.walk([&](memref::LoadOp ld) {
+            if (vecVals.contains(ld) && !hoistedLoads.contains(ld) &&
+                !promotedAllocas.count(ld.getMemref()) &&
+                !storedMems.contains(ld.getMemref())) {
+              hasNonHoistedGdramLoad = true;
+              roMems.insert(ld.getMemref());
+            }
+          });
+          // Declare 4-entry FIFO vector load cache for sliding-window reuse.
+          bool prevCached = inCachedLoop;
+          auto prevRo = cachedLoopReadOnlyMems;
+          auto prevNoAlias = cachedLoopNoAlias;
+          bool enableCache = !inCachedLoop && hasNonHoistedGdramLoad && !roMems.empty();
+          if (enableCache) {
+            std::string naVar = "_lc_na_" + std::to_string(++affId);
+            os << "_lc_ptr[0] = _lc_ptr[1] = _lc_ptr[2] = _lc_ptr[3] = nullptr; _lc_next = 0;\n"
+               << "const bool " << naVar << " = true";
+            for (Value rm : roMems)
+              for (Value sm : storedMems)
+                os << " && ((const void*)" << name(rm) << " != (const void*)"
+                   << name(sm) << ")";
+            os << ";\n";
+            inCachedLoop = true;
+            cachedLoopReadOnlyMems = roMems;
+            cachedLoopNoAlias = naVar;
+          }
+
+          // Declare loop results and iter_args.
+          for (auto [ia, init, res] :
+               llvm::zip(loop.getRegionIterArgs(), loop.getInitArgs(),
+                         loop.getResults())) {
+            if (vecVals.contains(ia)) {
+              os << "__nram__ float " << name(res) << "[64];\n"
+                 << "__nram__ float " << name(ia) << "[64];\n";
+              if (vecVals.contains(init))
+                os << "__memcpy(" << name(ia) << ", " << name(init)
+                   << ", 64 * sizeof(float), NRAM2NRAM);\n";
+              else
+                os << "__bang_write_value(" << name(ia) << ", 64, (float)"
+                   << name(init) << ");\n";
+            } else {
+              if (failed(e.emitType(loop.getLoc(), res.getType())))
+                return failure();
+              os << " " << name(res) << ";\n";
+              if (failed(e.emitType(loop.getLoc(), ia.getType())))
+                return failure();
+              os << " " << name(ia) << " = " << name(init) << ";\n";
+            }
+          }
+          os << "for (";
+          if (failed(e.emitType(loop.getLoc(), loop.getInductionVar().getType())))
+            return failure();
+          os << " " << name(loop.getInductionVar()) << " = "
+             << name(loop.getLowerBound()) << "; "
+             << name(loop.getInductionVar()) << " < "
+             << name(loop.getUpperBound()) << "; "
+             << name(loop.getInductionVar()) << " += " << name(loop.getStep())
+             << ") {\n";
+          os.indent();
+          {
+            CppEmitter::Scope ls(e);
+            if (failed(emitBlk(*loop.getBody())))
+              return failure();
+            auto yld = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+            for (auto [ia, yv] :
+                 llvm::zip(loop.getRegionIterArgs(), yld.getOperands())) {
+              if (vecVals.contains(ia)) {
+                if (vecVals.contains(yv))
+                  os << "__memcpy(" << name(ia) << ", " << name(yv)
+                     << ", 64 * sizeof(float), NRAM2NRAM);\n";
+                else
+                  os << "__bang_write_value(" << name(ia) << ", 64, (float)"
+                     << name(yv) << ");\n";
+              } else {
+                os << name(ia) << " = " << name(yv) << ";\n";
+              }
+            }
+          }
+          os.unindent() << "}\n";
+          for (auto [ia, res] :
+               llvm::zip(loop.getRegionIterArgs(), loop.getResults())) {
+            if (vecVals.contains(ia)) {
+              os << "__memcpy(" << name(res) << ", " << name(ia)
+                 << ", 64 * sizeof(float), NRAM2NRAM);\n";
+            } else {
+              os << name(res) << " = " << name(ia) << ";\n"
+                 << "(void)" << name(res) << ";\n";
+            }
+          }
+          inCachedLoop = prevCached;
+          cachedLoopReadOnlyMems = prevRo;
+          cachedLoopNoAlias = prevNoAlias;
+          continue;
+        }
+        // Affine integer ops.
+        if (op.getNumResults() == 1 && affineVals.contains(op.getResult(0))) {
+          Value r = op.getResult(0);
+          if (isIntCast(op)) {
+            aff[r] = aff[op.getOperand(0)];
+          } else if (auto add = dyn_cast<arith::AddIOp>(op)) {
+            Value a = add.getLhs(), b = add.getRhs();
+            if (aff.count(a) && aff.count(b))
+              bindAff(r, "(" + aff[a].first + " + " + aff[b].first + ")",
+                      "(" + aff[a].second + " + " + aff[b].second + ")");
+            else if (aff.count(a))
+              bindAff(r, "(" + aff[a].first + " + (int64_t)" + name(b).str() + ")",
+                      aff[a].second);
+            else
+              bindAff(r, "((int64_t)" + name(a).str() + " + " + aff[b].first + ")",
+                      aff[b].second);
+          } else if (auto sub = dyn_cast<arith::SubIOp>(op)) {
+            Value a = sub.getLhs(), b = sub.getRhs();
+            if (aff.count(a) && aff.count(b))
+              bindAff(r, "(" + aff[a].first + " - " + aff[b].first + ")",
+                      "(" + aff[a].second + " - " + aff[b].second + ")");
+            else if (aff.count(a))
+              bindAff(r, "(" + aff[a].first + " - (int64_t)" + name(b).str() + ")",
+                      aff[a].second);
+            else
+              bindAff(r, "((int64_t)" + name(a).str() + " - " + aff[b].first + ")",
+                      "(-" + aff[b].second + ")");
+          } else if (auto mul = dyn_cast<arith::MulIOp>(op)) {
+            Value a = mul.getLhs(), b = mul.getRhs();
+            if (aff.count(a))
+              bindAff(r, "(" + aff[a].first + " * (int64_t)" + name(b).str() + ")",
+                      "(" + aff[a].second + " * (int64_t)" + name(b).str() + ")");
+            else
+              bindAff(r, "(" + aff[b].first + " * (int64_t)" + name(a).str() + ")",
+                      "(" + aff[b].second + " * (int64_t)" + name(a).str() + ")");
+          }
+          continue;
+        }
+        // Vector variable / assign.
+        if (auto var = dyn_cast<emitc::VariableOp>(op)) {
+          if (vecVals.contains(var.getResult())) {
+            os << "__nram__ float " << name(var.getResult()) << "[64];\n";
+            continue;
+          }
+        }
+        if (auto asg = dyn_cast<emitc::AssignOp>(op)) {
+          if (vecVals.contains(asg.getVar())) {
+            if (vecVals.contains(asg.getValue()))
+              os << "__memcpy(" << name(asg.getVar()) << ", "
+                 << name(asg.getValue()) << ", 64 * sizeof(float), NRAM2NRAM);\n";
+            else
+              os << "__bang_write_value(" << name(asg.getVar())
+                 << ", 64, (float)" << name(asg.getValue()) << ");\n";
+            continue;
+          }
+        }
+        // Vector loads & stores.
+        if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+          if (vecVals.contains(ld)) {
+            auto dst = name(ld);
+            os << "__nram__ float " << dst << "[64];\n";
+            if (auto it = locNames.find(ld.getMemref()); it != locNames.end()) {
+              os << "__memcpy(" << dst << ", " << it->second << "["
+                 << name(ld.getIndices()[0])
+                 << "], 64 * sizeof(float), NRAM2NRAM);\n";
+            } else if (inStreamLoop && streamSrcLoadTap.count(ld)) {
+              int64_t tap = streamSrcLoadTap[ld];
+              auto &a = aff[ld.getIndices()[0]];
+              os << "if (_sm_src_ok) {\n"
+                 << "  __memcpy(" << dst << ", _sm_xf[4 + (int64_t)_sm_dt + ("
+                 << tap << "LL)], 64 * sizeof(float), NRAM2NRAM);\n"
+                 << "} else {\n";
+              os.indent();
+              emitVecLoad(ld, dst, a.first, a.second, false, "");
+              os.unindent() << "}\n";
+            } else {
+              auto &a = aff[ld.getIndices()[0]];
+              bool useCache = inCachedLoop &&
+                              cachedLoopReadOnlyMems.contains(ld.getMemref());
+              emitVecLoad(ld, dst, a.first, a.second, useCache,
+                          cachedLoopNoAlias);
+            }
+            continue;
+          }
+        }
+        if (auto st = dyn_cast<memref::StoreOp>(op)) {
+          if (auto it = locNames.find(st.getMemRef()); it != locNames.end()) {
+            if (vecVals.contains(st.getValue()))
+              os << "__memcpy(" << it->second << "[" << name(st.getIndices()[0])
+                 << "], " << name(st.getValue())
+                 << ", 64 * sizeof(float), NRAM2NRAM);\n";
+            else
+              os << "__bang_write_value(" << it->second << "["
+                 << name(st.getIndices()[0]) << "], 64, (float)"
+                 << name(st.getValue()) << ");\n";
+            continue;
+          }
+          if (aff.count(st.getIndices()[0])) {
+            Type t = cast<MemRefType>(st.getMemRef().getType()).getElementType();
+            auto ptr = name(st.getMemRef());
+            auto &a = aff[st.getIndices()[0]];
+            std::string srcBuf;
+            if (vecVals.contains(st.getValue())) {
+              srcBuf = name(st.getValue()).str();
+            } else {
+              srcBuf = "_uv_t0";
+              os << "__bang_write_value(_uv_t0, 64, (float)"
+                 << name(st.getValue()) << ");\n";
+            }
+            auto emitSingleStore = [&](const std::string &bE,
+                                       const std::string &sE,
+                                       const std::string &sBuf) {
+              if (t.isF32()) {
+                os << "if (" << sE << " == 1) __memcpy(" << ptr << " + " << bE
+                   << ", " << sBuf << ", 64 * sizeof(float), NRAM2GDRAM);\n"
+                   << "else if (" << sE << " > 0 && " << sE
+                   << " <= 0x1fffffff) __memcpy(" << ptr << " + " << bE << ", "
+                   << sBuf << ", sizeof(float), NRAM2GDRAM, (uint32_t)(" << sE
+                   << " * (int64_t)sizeof(float)), sizeof(float), 63);\n"
+                   << "else for (int _l = 0; _l < 64; ++_l) " << ptr << "["
+                   << bE << " + _l * " << sE << "] = " << sBuf << "[_l];\n";
+              } else {
+                StringRef pk = t.isF16() ? "_uv_pk16" : "_uv_pkbf";
+                os << fromF32Fn(t) << "(" << pk << ", " << sBuf << ", 64);\n"
+                   << "if (" << sE << " == 1) __memcpy(" << ptr << " + " << bE
+                   << ", " << pk << ", 64 * sizeof(" << nramElem(t)
+                   << "), NRAM2GDRAM);\n"
+                   << "else if (" << sE << " > 0 && " << sE
+                   << " <= 0x1fffffff) __memcpy(" << ptr << " + " << bE << ", "
+                   << pk << ", sizeof(" << nramElem(t)
+                   << "), NRAM2GDRAM, (uint32_t)(" << sE << " * (int64_t)sizeof("
+                   << nramElem(t) << ")), sizeof(" << nramElem(t)
+                   << "), 63);\n"
+                   << "else for (int _l = 0; _l < 64; ++_l) " << ptr << "["
+                   << bE << " + _l * " << sE << "] = ("
+                   << (t.isF16() ? "__half" : "__bang_bfloat16") << ")" << sBuf
+                   << "[_l];\n";
+              }
+            };
+            if (auto sgit = storeToGroup.find(st); sgit != storeToGroup.end()) {
+              const auto &sg = storeGroups[sgit->second.first];
+              unsigned k = sgit->second.second;
+              unsigned K = sg.stores.size();
+              std::string sid = std::to_string(sg.id);
+              if (k == 0) {
+                os << "__nram__ float _sg_v_" << sid << "[" << K << "][64];\n"
+                   << "int64_t _sg_b_" << sid << "[" << K << "], _sg_s_" << sid
+                   << "[" << K << "];\n"
+                   << "const bool _sg_def_" << sid << " = true";
+                for (Value rm : sg.readMems)
+                  os << " && ((const void*)" << ptr << " != (const void*)"
+                     << name(rm) << ")";
+                os << ";\n";
+              }
+              os << "_sg_b_" << sid << "[" << k << "] = " << a.first
+                 << "; _sg_s_" << sid << "[" << k << "] = " << a.second << ";\n"
+                 << "if (_sg_def_" << sid << ") __memcpy(_sg_v_" << sid << "["
+                 << k << "], " << srcBuf
+                 << ", 64 * sizeof(float), NRAM2NRAM);\n"
+                 << "else {\n";
+              os.indent();
+              emitSingleStore(a.first, a.second, srcBuf);
+              os.unindent() << "}\n";
+              if (k + 1 == K) {
+                os << "if (_sg_def_" << sid << ") {\n";
+                os.indent();
+                os << "if (_sg_s_" << sid << "[0] == " << K;
+                for (unsigned j = 1; j < K; ++j)
+                  os << " && _sg_s_" << sid << "[" << j << "] == " << K
+                     << " && _sg_b_" << sid << "[" << j << "] == _sg_b_" << sid
+                     << "[0] + " << j;
+                os << ") {\n";
+                os.indent();
+                os << "__nram__ float _sg_f_" << sid << "[" << (64 * K)
+                   << "];\n"
+                   << "for (int _l = 0; _l < 64; ++_l) {\n";
+                for (unsigned j = 0; j < K; ++j)
+                  os << "  _sg_f_" << sid << "[_l * " << K << " + " << j
+                     << "] = _sg_v_" << sid << "[" << j << "][_l];\n";
+                os << "}\n";
+                if (t.isF32()) {
+                  os << "__memcpy(" << ptr << " + _sg_b_" << sid << "[0], _sg_f_"
+                     << sid << ", " << (64 * K)
+                     << " * sizeof(float), NRAM2GDRAM);\n";
+                } else {
+                  os << "__nram__ " << nramElem(t) << " _sg_p_" << sid << "["
+                     << (64 * K) << "];\n"
+                     << fromF32Fn(t) << "(_sg_p_" << sid << ", _sg_f_" << sid
+                     << ", " << (64 * K) << ");\n"
+                     << "__memcpy(" << ptr << " + _sg_b_" << sid << "[0], _sg_p_"
+                     << sid << ", " << (64 * K) << " * sizeof(" << nramElem(t)
+                     << "), NRAM2GDRAM);\n";
+                }
+                os.unindent() << "} else {\n";
+                os.indent();
+                os << "for (unsigned _k = 0; _k < " << K << "; ++_k) {\n";
+                os.indent();
+                emitSingleStore("_sg_b_" + sid + "[_k]",
+                                "_sg_s_" + sid + "[_k]",
+                                "_sg_v_" + sid + "[_k]");
+                os.unindent() << "}\n";
+                os.unindent() << "}\n";
+                os.unindent() << "}\n";
+              }
+              continue;
+            }
+            if (inStreamLoop && st == streamDstStore) {
+              os << "if (_sm_dst_ok) {\n"
+                 << "  __memcpy(_sm_out[_sm_dt], " << srcBuf
+                 << ", 64 * sizeof(float), NRAM2NRAM);\n"
+                 << "} else {\n";
+              os.indent();
+            }
+            emitSingleStore(a.first, a.second, srcBuf);
+            if (inStreamLoop && st == streamDstStore)
+              os.unindent() << "}\n";
+            continue;
+          }
+        }
+        // Vector casts, select, math, binary ops.
+        if (isa<arith::ExtFOp, arith::TruncFOp>(op) &&
+            vecVals.contains(op.getResult(0))) {
+          e.createValueName(op.getResult(0), name(op.getOperand(0)));
+          continue;
+        }
+        if (auto sel = dyn_cast<arith::SelectOp>(op)) {
+          if (vecVals.contains(sel.getResult())) {
+            auto dst = name(sel.getResult());
+            os << "__nram__ float " << dst << "[64];\n"
+               << "if (" << name(sel.getCondition()) << ") ";
+            if (vecVals.contains(sel.getTrueValue()))
+              os << "__memcpy(" << dst << ", " << name(sel.getTrueValue())
+                 << ", 64 * sizeof(float), NRAM2NRAM);\n";
+            else
+              os << "__bang_write_value(" << dst << ", 64, (float)"
+                 << name(sel.getTrueValue()) << ");\n";
+            os << "else ";
+            if (vecVals.contains(sel.getFalseValue()))
+              os << "__memcpy(" << dst << ", " << name(sel.getFalseValue())
+                 << ", 64 * sizeof(float), NRAM2NRAM);\n";
+            else
+              os << "__bang_write_value(" << dst << ", 64, (float)"
+                 << name(sel.getFalseValue()) << ");\n";
+            continue;
+          }
+        }
+        if (auto call = dyn_cast<emitc::CallOp>(op)) {
+          if (call->getNumResults() == 1 && vecVals.contains(call.getResult(0))) {
+            auto dst = name(call.getResult(0));
+            auto src = name(call->getOperand(0));
+            os << "__nram__ float " << dst << "[64];\n";
+            if (call.getCallee() == "-")
+              os << "__bang_mul_scalar(" << dst << ", " << src
+                 << ", -1.0f, 64);\n";
+            else
+              emitBangVecExpF32(os, dst, src, "_uv_t0", "_uv_t1", "_uv_t2",
+                                "_uv_ki", "64");
+            continue;
+          }
+        }
+        if (isa<emitc::AddOp, emitc::SubOp, emitc::MulOp, emitc::DivOp>(op) &&
+            vecVals.contains(op.getResult(0))) {
+          auto dst = name(op.getResult(0));
+          Value a = op.getOperand(0), b = op.getOperand(1);
+          bool aV = vecVals.contains(a), bV = vecVals.contains(b);
+          os << "__nram__ float " << dst << "[64];\n";
+          if (aV && bV) {
+            StringRef fnName = isa<emitc::AddOp>(op)   ? "__bang_add"
+                               : isa<emitc::SubOp>(op) ? "__bang_sub"
+                               : isa<emitc::MulOp>(op) ? "__bang_mul"
+                                                       : "__bang_div";
+            os << fnName << "(" << dst << ", " << name(a) << ", " << name(b)
+               << ", 64);\n";
+          } else if (aV && !bV) {
+            if (isa<emitc::DivOp>(op))
+              os << "__bang_mul_scalar(" << dst << ", " << name(a)
+                 << ", 1.0f / (float)" << name(b) << ", 64);\n";
+            else {
+              StringRef fnName = isa<emitc::AddOp>(op)   ? "__bang_add_scalar"
+                                 : isa<emitc::SubOp>(op) ? "__bang_sub_scalar"
+                                                         : "__bang_mul_scalar";
+              os << fnName << "(" << dst << ", " << name(a) << ", (float)"
+                 << name(b) << ", 64);\n";
+            }
+          } else {
+            if (isa<emitc::AddOp, emitc::MulOp>(op)) {
+              os << (isa<emitc::AddOp>(op) ? "__bang_add_scalar("
+                                           : "__bang_mul_scalar(")
+                 << dst << ", " << name(b) << ", (float)" << name(a)
+                 << ", 64);\n";
+            } else if (isa<emitc::SubOp>(op)) {
+              os << "__bang_sub_scalar(" << dst << ", (float)" << name(a)
+                 << ", " << name(b) << ", 64);\n";
+            } else {
+              os << "__bang_write_value(_uv_t0, 64, (float)" << name(a)
+                 << ");\n__bang_div(" << dst << ", _uv_t0, " << name(b)
+                 << ", 64);\n";
+            }
+          }
+          continue;
+        }
+        // Uniform scalar op.
+        if (failed(e.emitOperation(op, true)))
+          return failure();
+      }
+      return success();
+    };
+    return emitBlk(*vecBody);
+  }
+
+  LogicalResult emitLoop(CppEmitter &e, scf::ForOp loop) {
+    auto &os = e.ostream();
+    auto name = [&](Value v) { return e.getOrCreateName(v); };
+    if (unsignedGuard)
+      os << "if ((uint64_t)" << name(baseVal) << " + 64ULL <= (uint64_t)"
+         << name(limitVal) << ") {\n";
+    else
+      os << "if ((int64_t)" << name(baseVal) << " + 64LL <= (int64_t)"
+         << name(limitVal) << ") {\n";
+    os.indent();
+    {
+      CppEmitter::Scope scope(e);
+      if (failed(emitBody(e, loop)))
+        return failure();
+    }
+    os.unindent() << "} else {\n";
+    os.indent();
+    return success();
+  }
+
+  LogicalResult emitFuseAxis(CppEmitter &e, gpu::GPUFuncOp fn) {
+    auto &os = e.ostream();
+    auto name = [&](Value v) { return e.getOrCreateName(v); };
+    StringRef rowsVar = fuseAxis == "X" ? "rowsX" : "rowsY";
+    StringRef tidVar = fuseAxis == "X" ? "taskIdX" : "taskIdY";
+    os << "if (" << rowsVar << " == 64) {\n";
+    os.indent();
+    {
+      CppEmitter::Scope scope(e);
+      for (Operation *op : preGuardOps) {
+        if (op->getNumResults() == 1 && affineVals.contains(op->getResult(0)))
+          continue;
+        if (failed(e.emitOperation(*op, true)))
+          return failure();
+        for (Value r : op->getResults())
+          os << "(void)" << name(r) << ";\n";
+      }
+      if (unsignedGuard)
+        os << "if ((uint64_t)" << tidVar << " * 64ULL + 64ULL <= (uint64_t)"
+           << name(limitVal) << ") {\n";
+      else
+        os << "if ((int64_t)" << tidVar << " * 64LL + 64LL <= (int64_t)"
+           << name(limitVal) << ") {\n";
+      os.indent();
+      if (failed(emitBody(e, fn)))
+        return failure();
+      os << "return;\n";
+      os.unindent() << "}\n";
+    }
+    os.unindent() << "}\n";
+    return success();
+  }
+};
+
 // CUDA threads lowered to a constant-trip loop with a tail guard. For
 // independent lanes, stage unit-stride operands once per block, leaving
 // gathers and scalar arithmetic in the original IR. Inputs may alias outputs
@@ -8426,6 +11083,20 @@ static LogicalResult printOperation(CppEmitter &emitter, scf::ForOp forOp) {
   if (stridedVersioned && failed(stridedLanes.emit(emitter, forOp)))
     return failure();
 
+  SeparablePlane2DMap sepPlane;
+  if (!versioned && !stridedVersioned && floatOpt &&
+      StringRef(floatOpt) == "1" && !emitter.shouldDeclareVariablesAtTop() &&
+      sepPlane.match(forOp) && failed(sepPlane.emit(emitter, forOp)))
+    return failure();
+
+  UniformLaneVectorize uniformVec;
+  bool uniformVectorized = !versioned && !stridedVersioned && floatOpt &&
+                           StringRef(floatOpt) == "1" &&
+                           !emitter.shouldDeclareVariablesAtTop() &&
+                           uniformVec.matchLoop(forOp);
+  if (uniformVectorized && failed(uniformVec.emitLoop(emitter, forOp)))
+    return failure();
+
   ColumnReduction plan;
   const char *opt = std::getenv("CUDA2BANG_VECTORIZE_REDUCTIONS");
   bool vectorize = opt && StringRef(opt) == "1" &&
@@ -8596,6 +11267,8 @@ static LogicalResult printOperation(CppEmitter &emitter, scf::ForOp forOp) {
   if (vectorize)
     os.unindent() << "\n}";
   if (gathered)
+    os.unindent() << "\n}";
+  if (uniformVectorized)
     os.unindent() << "\n}";
   return success();
 }
@@ -9600,7 +12273,66 @@ struct BlockCache {
     Value buffer, extent, factor, layout;
     bool write;
   };
+  struct LocalEntry {
+    Value buffer, extent;
+    int64_t mul = 1, add = 0;
+    bool read = false, write = false;
+  };
   SmallVector<Entry> entries;
+  SmallVector<LocalEntry> localEntries;
+
+  LogicalResult parseLocal(gpu::GPUFuncOp fn, const char *option) {
+    const char *env = std::getenv(option);
+    if (!env || !*env)
+      return success();
+    bool hasGridId = false;
+    fn.walk([&](Operation *op) {
+      if (isa<npu::BlockIdOp, npu::BlockNumOp>(op))
+        hasGridId = true;
+    });
+    if (hasGridId)
+      return fn.emitOpError("local cache requires a single-block kernel");
+    SmallVector<StringRef> specs;
+    StringRef(env).split(specs, ',');
+    for (auto spec : specs) {
+      SmallVector<StringRef> fields;
+      spec.split(fields, ':');
+      if (fields.size() != 3 || localEntries.size() >= 8)
+        return fn.emitOpError("invalid local cache specification in ") << option;
+      unsigned bufIdx = 0;
+      if (fields[0].getAsInteger(10, bufIdx) || bufIdx >= fn.getNumArguments())
+        return fn.emitOpError("invalid buffer arg in ") << option;
+      StringRef extSpec = fields[1];
+      int64_t mul = 1, add = 0;
+      if (auto pos = extSpec.find('*'); pos != StringRef::npos) {
+        if (extSpec.substr(pos + 1).getAsInteger(10, mul) || mul <= 0)
+          return fn.emitOpError("invalid multiplier in ") << option;
+        extSpec = extSpec.substr(0, pos);
+      } else if (auto pos = extSpec.find('+'); pos != StringRef::npos) {
+        if (extSpec.substr(pos + 1).getAsInteger(10, add) || add < 0)
+          return fn.emitOpError("invalid addend in ") << option;
+        extSpec = extSpec.substr(0, pos);
+      }
+      unsigned extIdx = 0;
+      if (extSpec.getAsInteger(10, extIdx) || extIdx >= fn.getNumArguments())
+        return fn.emitOpError("invalid extent arg in ") << option;
+      LocalEntry entry;
+      entry.buffer = fn.getArgument(bufIdx);
+      entry.extent = fn.getArgument(extIdx);
+      entry.mul = mul;
+      entry.add = add;
+      entry.read = fields[2].contains('r');
+      entry.write = fields[2].contains('w');
+      auto mr = dyn_cast<MemRefType>(entry.buffer.getType());
+      if (!mr || mr.getRank() != 1 || !mr.getLayout().isIdentity() ||
+          !mr.getElementType().isIntOrFloat() ||
+          mr.getElementTypeBitWidth() < 8 || mr.getElementTypeBitWidth() > 64 ||
+          !entry.extent.getType().isIntOrIndex() || (!entry.read && !entry.write))
+        return fn.emitOpError("incompatible local cache entry in ") << option;
+      localEntries.push_back(entry);
+    }
+    return success();
+  }
 
   LogicalResult parse(gpu::GPUFuncOp fn, const char *option, bool rows) {
     const char *env = std::getenv(option);
@@ -9663,15 +12395,40 @@ struct BlockCache {
 
   LogicalResult begin(CppEmitter &e, gpu::GPUFuncOp fn) {
     if (failed(parse(fn, "CUDA2BANG_CACHE_INPUTS", false)) ||
-        failed(parse(fn, "CUDA2BANG_CACHE_ROWS", true)))
+        failed(parse(fn, "CUDA2BANG_CACHE_ROWS", true)) ||
+        failed(parseLocal(fn, "CUDA2BANG_CACHE_LOCAL")))
       return failure();
-    if (entries.empty())
+    if (entries.empty() && localEntries.empty())
       return success();
     if (e.persistentX || e.groupY || !e.dotAxis.empty() ||
         !llvm::hasSingleElement(fn.getBlocks()) ||
         !isa<gpu::ReturnOp>(fn.getBlocks().front().getTerminator()))
       return fn.emitOpError("block cache requires a single return");
     auto &os = e.ostream();
+    if (!localEntries.empty()) {
+      for (auto &a : localEntries) {
+        auto buf = e.getOrCreateName(a.buffer);
+        os << "auto *orig_" << buf << " = " << buf << ";\n"
+           << "const int64_t lext_" << buf << " = (int64_t)"
+           << e.getOrCreateName(a.extent) << ";\n"
+           << "const int64_t lsize_" << buf << " = lext_" << buf << " * "
+           << a.mul << " + " << a.add << ";\n"
+           << "__nram__ ";
+        if (failed(e.emitType(
+                fn.getLoc(),
+                cast<MemRefType>(a.buffer.getType()).getElementType())))
+          return failure();
+        os << " lcache_" << buf << "[4096];\n";
+        e.localCachedBuffers.insert(a.buffer);
+      }
+      os << "const bool _c2b_local_ok = (taskDimX == 1 && taskDimY == 1 && taskDimZ == 1)";
+      for (auto &a : localEntries) {
+        auto buf = e.getOrCreateName(a.buffer);
+        os << " && (lext_" << buf << " >= 0 && lsize_" << buf
+           << " >= 0 && lsize_" << buf << " <= 4096)";
+      }
+      os << ";\n";
+    }
     for (auto &a : entries) {
       auto buf = e.getOrCreateName(a.buffer);
       os << "__nram__ ";
@@ -9711,6 +12468,8 @@ struct BlockCache {
   }
 
   void finish(CppEmitter &e) {
+    if (!localEntries.empty())
+      e.localCachedBuffers.clear();
     for (auto &a : entries) {
       if (!a.write)
         continue;
@@ -9980,6 +12739,7 @@ static LogicalResult printOperation(CppEmitter &emitter,
   os.indent();
   emitter.tileReadCache.clear();
   emitter.tileCacheId = 0;
+  emitter.localCachedBuffers.clear();
   if (emitter.persistentX && !emitter.shouldDeclareVariablesAtTop()) {
     const char *floatOpt = std::getenv("CUDA2BANG_VECTORIZE_FLOAT");
     if (floatOpt && StringRef(floatOpt) == "1") {
@@ -9989,6 +12749,14 @@ static LogicalResult printOperation(CppEmitter &emitter,
     }
   }
   if (emitter.fuseX) {
+    const char *floatOpt = std::getenv("CUDA2BANG_VECTORIZE_FLOAT");
+    if (floatOpt && StringRef(floatOpt) == "1" &&
+        !emitter.shouldDeclareVariablesAtTop()) {
+      UniformLaneVectorize uv;
+      if (uv.matchFuseAxis(functionOp, "X") &&
+          failed(uv.emitFuseAxis(emitter, functionOp)))
+        return failure();
+    }
     os << "const void *_fx_last_ptr = nullptr;\n"
        << "size_t _fx_last_cnt = 0;\n"
        << "(void)_fx_last_ptr; (void)_fx_last_cnt;\n"
@@ -10003,6 +12771,14 @@ static LogicalResult printOperation(CppEmitter &emitter,
   }
   if (emitter.groupY) {
     if (emitter.rowPitches.empty()) {
+      const char *floatOpt = std::getenv("CUDA2BANG_VECTORIZE_FLOAT");
+      if (floatOpt && StringRef(floatOpt) == "1" &&
+          !emitter.shouldDeclareVariablesAtTop()) {
+        UniformLaneVectorize uv;
+        if (uv.matchFuseAxis(functionOp, "Y") &&
+            failed(uv.emitFuseAxis(emitter, functionOp)))
+          return failure();
+      }
       os << "auto runBlock = [&](int64_t logicalY) {\n";
       os.indent();
     } else
@@ -10039,6 +12815,46 @@ static LogicalResult printOperation(CppEmitter &emitter,
   BlockCache cache;
   if (failed(cache.begin(emitter, functionOp)))
     return failure();
+  if (!cache.localEntries.empty()) {
+    os << "if (_c2b_local_ok) {\n";
+    os.indent();
+    {
+      CppEmitter::Scope localScope(emitter);
+      emitter.inLocalCacheFastPath = true;
+      emitter.localOrigName.clear();
+      for (auto &a : cache.localEntries) {
+        std::string origNm = emitter.getOrCreateName(a.buffer).str();
+        if (a.read)
+          os << "if (orig_" << origNm << " != nullptr && lsize_" << origNm
+             << " > 0) __memcpy(lcache_" << origNm << ", orig_" << origNm
+             << ", (uint32_t)lsize_" << origNm << " * sizeof(*orig_" << origNm
+             << "), GDRAM2NRAM);\n";
+        emitter.localOrigName[a.buffer] = "orig_" + origNm;
+        emitter.overrideValueName(a.buffer, "lcache_" + origNm);
+      }
+      for (Operation &op :
+           functionOp.getBlocks().front().without_terminator()) {
+        bool trailingSemicolon =
+            !isa<cf::CondBranchOp, emitc::LiteralOp, emitc::IfOp, scf::ForOp>(
+                op);
+        if (failed(emitter.emitOperation(op, trailingSemicolon)))
+          return failure();
+      }
+      for (auto &a : cache.localEntries) {
+        if (!a.write)
+          continue;
+        std::string origNm = emitter.localOrigName[a.buffer].substr(5);
+        os << "if (orig_" << origNm << " != nullptr && lsize_" << origNm
+           << " > 0) __memcpy(orig_" << origNm << ", lcache_" << origNm
+           << ", (uint32_t)lsize_" << origNm << " * sizeof(*orig_" << origNm
+           << "), NRAM2GDRAM);\n";
+      }
+      os << "return;\n";
+      emitter.inLocalCacheFastPath = false;
+      emitter.localOrigName.clear();
+    }
+    os.unindent() << "}\n";
+  }
   if (!emitter.dotAxis.empty()) {
     if (emitter.dotLoop) {
       os << "__nram__ float dotResults[256];\n";
