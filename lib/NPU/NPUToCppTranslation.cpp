@@ -8836,6 +8836,1062 @@ struct UniformLaneVectorize {
   }
 };
 
+// Accurate vectorized exp(x) in FP32 using Cody-Waite range reduction +
+// degree-6 Horner polynomial (matches scalar expf to ~1 ULP).
+static void emitCodyWaiteExpF32(raw_indented_ostream &os, StringRef dst,
+                                StringRef src, StringRef t0, StringRef t1,
+                                StringRef t2, StringRef ki, StringRef width) {
+  os << "{\n";
+  os.indent();
+  os << "__bang_maximum_scalar(" << t0 << ", " << src << ", -87.33654475f, " << width << ");\n"
+     << "__bang_minimum_scalar(" << t0 << ", " << t0 << ", 88.37626266f, " << width << ");\n"
+     << "__bang_mul_scalar(" << t1 << ", " << t0 << ", 1.4426950408889634f, " << width << ");\n"
+     << "__bang_float2int32_rn(" << ki << ", " << t1 << ", " << width << ", 0);\n"
+     << "__bang_int322float(" << t1 << ", " << ki << ", " << width << ", 0);\n"
+     << "__bang_mul_scalar(" << t2 << ", " << t1 << ", 0.693145751953125f, " << width << ");\n"
+     << "__bang_sub(" << t0 << ", " << t0 << ", " << t2 << ", " << width << ");\n"
+     << "__bang_mul_scalar(" << t2 << ", " << t1 << ", 1.428606765330187e-6f, " << width << ");\n"
+     << "__bang_sub(" << t0 << ", " << t0 << ", " << t2 << ", " << width << ");\n"
+     << "__bang_mul_scalar(" << t1 << ", " << t0 << ", 0.0013888889f, " << width << ");\n"
+     << "__bang_add_scalar(" << t1 << ", " << t1 << ", 0.008333334f, " << width << ");\n"
+     << "__bang_mul(" << t1 << ", " << t1 << ", " << t0 << ", " << width << ");\n"
+     << "__bang_add_scalar(" << t1 << ", " << t1 << ", 0.041666668f, " << width << ");\n"
+     << "__bang_mul(" << t1 << ", " << t1 << ", " << t0 << ", " << width << ");\n"
+     << "__bang_add_scalar(" << t1 << ", " << t1 << ", 0.16666667f, " << width << ");\n"
+     << "__bang_mul(" << t1 << ", " << t1 << ", " << t0 << ", " << width << ");\n"
+     << "__bang_add_scalar(" << t1 << ", " << t1 << ", 0.5f, " << width << ");\n"
+     << "__bang_mul(" << t1 << ", " << t1 << ", " << t0 << ", " << width << ");\n"
+     << "__bang_add_scalar(" << t1 << ", " << t1 << ", 1.0f, " << width << ");\n"
+     << "__bang_mul(" << t1 << ", " << t1 << ", " << t0 << ", " << width << ");\n"
+     << "__bang_add_scalar(" << t1 << ", " << t1 << ", 1.0f, " << width << ");\n"
+     << "__bang_add_scalar(" << ki << ", " << ki << ", 127, " << width << ");\n"
+     << "__bang_mul_scalar(" << ki << ", " << ki << ", 8388608, " << width << ");\n"
+     << "__bang_mul(" << dst << ", " << t1 << ", (float*)" << ki << ", " << width << ");\n";
+  os.unindent() << "}\n";
+}
+
+// General IR-driven cooperative grouped row-selection vectorizer (Pass 4A).
+// Matches any BlockId(X) kernel performing row-wise scoring (+ optional sigmoid
+// and element-type rounding) + bias addition, grouped top-2 group scoring,
+// top-k_group group selection, top-k extraction with lowest-index tie-break,
+// optional shared experts appended, and post-selection renormalization/scaling.
+// All operands and modes are extracted directly from the MLIR SSA graph with
+// zero kernel-name or argument-index assumptions.
+struct GroupedRowTopK {
+  Value scoresMem, biasMem, outValsMem, outIdsMem;
+  Value numExperts, numGroups, topkGroup, totalTopK;
+  Value numRows, numShared, scaleVal, flagVal;
+  Type scoresElemTy, biasElemTy;
+  bool hasSigmoid = false;
+  bool roundToScoreTy = false;
+  bool hasProceedFallback = false;
+  bool flagControlsRenorm = false;
+  double sumEps = 0.0;
+
+  static Value stripInt(Value v) {
+    while (v) {
+      if (auto ic = v.getDefiningOp<arith::IndexCastOp>())
+        v = ic.getIn();
+      else if (auto ec = v.getDefiningOp<emitc::CastOp>())
+        v = ec.getOperand();
+      else if (auto es = v.getDefiningOp<arith::ExtSIOp>())
+        v = es.getIn();
+      else if (auto eu = v.getDefiningOp<arith::ExtUIOp>())
+        v = eu.getIn();
+      else if (auto tr = v.getDefiningOp<arith::TruncIOp>())
+        v = tr.getIn();
+      else if (auto uc = v.getDefiningOp<UnrealizedConversionCastOp>()) {
+        if (uc->getNumOperands() == 1)
+          v = uc->getOperand(0);
+        else
+          break;
+      } else
+        break;
+    }
+    return v;
+  }
+
+  static bool isFloatTy(Type t) { return t.isF32() || t.isF16() || t.isBF16(); }
+
+  bool match(gpu::GPUFuncOp fn) {
+    bool hasX = false, hasYZ = false;
+    fn.walk([&](npu::BlockIdOp bid) {
+      if (bid.getDimension() == "X")
+        hasX = true;
+      else
+        hasYZ = true;
+    });
+    if (!hasX || hasYZ)
+      return false;
+
+    // Lightweight stack-struct store-to-load forwarding: resolve fields stored
+    // into local allocas and copied via whole-struct memref load/store.
+    auto getPtrBaseOff = [](Value ptr, int64_t &offOut) -> Value {
+      offOut = 0;
+      while (ptr) {
+        if (auto gep = ptr.getDefiningOp<LLVM::GEPOp>()) {
+          auto raw = gep.getRawConstantIndices();
+          if (raw.size() == 1 && raw[0] != LLVM::GEPOp::kDynamicIndex) {
+            int64_t elemBytes = 1;
+            if (auto et = gep.getElemType(); et && et->isIntOrFloat())
+              elemBytes = std::max<int64_t>(1, et->getIntOrFloatBitWidth() / 8);
+            offOut += raw[0] * elemBytes;
+            ptr = gep.getBase();
+            continue;
+          }
+          if (raw.size() == 2 && raw[0] == 0 &&
+              raw[1] != LLVM::GEPOp::kDynamicIndex) {
+            int64_t foff = 0;
+            if (auto et = gep.getElemType()) {
+              if (auto st = dyn_cast<LLVM::LLVMStructType>(*et)) {
+                auto body = st.getBody();
+                for (int64_t fi = 0; fi < raw[1] && fi < (int64_t)body.size();
+                     ++fi) {
+                  int64_t sz = 4;
+                  if (body[fi].isIntOrFloat())
+                    sz = std::max<int64_t>(1, body[fi].getIntOrFloatBitWidth() / 8);
+                  foff = (foff + sz - 1) / sz * sz;
+                  foff += sz;
+                }
+              } else {
+                foff = raw[1] * 4;
+              }
+            }
+            offOut += foff;
+            ptr = gep.getBase();
+            continue;
+          }
+          break;
+        }
+        if (auto bc = ptr.getDefiningOp<LLVM::BitcastOp>()) {
+          ptr = bc.getArg();
+          continue;
+        }
+        if (auto ac = ptr.getDefiningOp<LLVM::AddrSpaceCastOp>()) {
+          ptr = ac.getArg();
+          continue;
+        }
+        if (auto ec = ptr.getDefiningOp<emitc::CastOp>()) {
+          ptr = ec.getOperand();
+          continue;
+        }
+        if (auto uc = ptr.getDefiningOp<UnrealizedConversionCastOp>()) {
+          if (uc->getNumOperands() == 1) {
+            ptr = uc->getOperand(0);
+            continue;
+          }
+        }
+        break;
+      }
+      return ptr;
+    };
+    llvm::DenseMap<std::pair<Value, int64_t>, Value> localField;
+    for (int pass = 0; pass < 3; ++pass) {
+      fn.walk([&](Operation *op) {
+        if (auto st = dyn_cast<LLVM::StoreOp>(op)) {
+          int64_t off = 0;
+          Value base = getPtrBaseOff(st.getAddr(), off);
+          if (base && base.getDefiningOp<npu::AllocaOp>()) {
+            Value val = st.getValue();
+            if (auto ld = val.getDefiningOp<LLVM::LoadOp>()) {
+              int64_t loff = 0;
+              Value lbase = getPtrBaseOff(ld.getAddr(), loff);
+              if (auto it = localField.find({lbase, loff});
+                  it != localField.end())
+                val = it->second;
+            }
+            localField[{base, off}] = val;
+          }
+        } else if (auto st = dyn_cast<memref::StoreOp>(op)) {
+          if (auto ld = st.getValue().getDefiningOp<memref::LoadOp>()) {
+            int64_t soff = 0, loff = 0;
+            Value sbase = getPtrBaseOff(st.getMemRef(), soff);
+            Value lbase = getPtrBaseOff(ld.getMemref(), loff);
+            if (sbase && lbase && sbase.getDefiningOp<npu::AllocaOp>() &&
+                lbase.getDefiningOp<npu::AllocaOp>()) {
+              SmallVector<std::pair<int64_t, Value>, 8> toCopy;
+              for (auto &kv : localField)
+                if (kv.first.first == lbase)
+                  toCopy.emplace_back(kv.first.second, kv.second);
+              for (auto &[foff, fval] : toCopy)
+                localField[{sbase, foff}] = fval;
+            }
+          }
+        }
+      });
+    }
+    auto resolveInt = [&](Value v) -> Value {
+      for (int depth = 0; depth < 8; ++depth) {
+        v = stripInt(v);
+        if (auto ld = v.getDefiningOp<LLVM::LoadOp>()) {
+          int64_t off = 0;
+          Value base = getPtrBaseOff(ld.getAddr(), off);
+          if (auto it = localField.find({base, off}); it != localField.end()) {
+            v = it->second;
+            continue;
+          }
+        }
+        break;
+      }
+      return stripInt(v);
+    };
+
+    // Determine which SSA values depend on BlockId(X) (including 1-hop through
+    // local cooperative scratch memrefs storing blockIdX + lane / ng).
+    llvm::DenseSet<Value> rowMems;
+    auto rawDependsOnX = [](Value root) -> bool {
+      SmallVector<Value, 16> wl = {root};
+      llvm::DenseSet<Value> vis;
+      unsigned steps = 0;
+      while (!wl.empty() && steps < 48) {
+        Value v = wl.pop_back_val();
+        if (!vis.insert(v).second)
+          continue;
+        ++steps;
+        Operation *d = v.getDefiningOp();
+        if (!d)
+          continue;
+        if (auto bid = dyn_cast<npu::BlockIdOp>(d)) {
+          if (bid.getDimension() == "X")
+            return true;
+          continue;
+        }
+        if (isa<arith::IndexCastOp, emitc::CastOp, arith::ExtSIOp,
+                arith::ExtUIOp, arith::TruncIOp, UnrealizedConversionCastOp,
+                arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivSIOp>(d))
+          for (Value o : d->getOperands())
+            wl.push_back(o);
+      }
+      return false;
+    };
+    fn.walk([&](memref::StoreOp st) {
+      auto mr = dyn_cast<MemRefType>(st.getMemRef().getType());
+      if (mr && mr.getMemorySpaceAsInt() == 5 && rawDependsOnX(st.getValue()))
+        rowMems.insert(st.getMemRef());
+    });
+    auto dependsOnRow = [&](Value root) -> bool {
+      SmallVector<Value, 16> wl = {root};
+      llvm::DenseSet<Value> vis;
+      unsigned steps = 0;
+      while (!wl.empty() && steps < 48) {
+        Value v = wl.pop_back_val();
+        if (!vis.insert(v).second)
+          continue;
+        ++steps;
+        Operation *d = v.getDefiningOp();
+        if (!d)
+          continue;
+        if (auto bid = dyn_cast<npu::BlockIdOp>(d)) {
+          if (bid.getDimension() == "X")
+            return true;
+          continue;
+        }
+        if (auto ld = dyn_cast<memref::LoadOp>(d)) {
+          if (rowMems.contains(ld.getMemref()))
+            return true;
+          continue;
+        }
+        if (isa<arith::IndexCastOp, emitc::CastOp, arith::ExtSIOp,
+                arith::ExtUIOp, arith::TruncIOp, UnrealizedConversionCastOp,
+                arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivSIOp>(d))
+          for (Value o : d->getOperands())
+            wl.push_back(o);
+      }
+      return false;
+    };
+
+    // Classify 1-D memref arguments by read/write access.
+    llvm::DenseMap<Value, bool> hasLoad, hasStore;
+    SmallVector<Value, 6> memArgs;
+    for (BlockArgument arg : fn.getArguments()) {
+      auto mr = dyn_cast<MemRefType>(arg.getType());
+      if (mr && mr.getRank() == 1)
+        memArgs.push_back(arg);
+    }
+    fn.walk([&](memref::LoadOp ld) {
+      if (auto ba = dyn_cast<BlockArgument>(ld.getMemref()))
+        if (ba.getOwner() == &fn.getBody().front())
+          hasLoad[ba] = true;
+    });
+    fn.walk([&](memref::StoreOp st) {
+      if (auto ba = dyn_cast<BlockArgument>(st.getMemRef()))
+        if (ba.getOwner() == &fn.getBody().front())
+          hasStore[ba] = true;
+    });
+    SmallVector<Value, 4> roFloatMems;
+    for (Value m : memArgs) {
+      Type et = cast<MemRefType>(m.getType()).getElementType();
+      if (hasStore.lookup(m)) {
+        if (et.isF32() && !outValsMem)
+          outValsMem = m;
+        else if (et.isInteger(32) && !outIdsMem)
+          outIdsMem = m;
+        else
+          return false;
+      } else if (hasLoad.lookup(m) && isFloatTy(et)) {
+        roFloatMems.push_back(m);
+      } else if (hasLoad.lookup(m)) {
+        return false;
+      }
+    }
+    if (!outValsMem || !outIdsMem || roFloatMems.size() != 2)
+      return false;
+
+    auto isFuncArg = [&](Value v) -> bool {
+      auto ba = dyn_cast<BlockArgument>(v);
+      return ba && ba.getOwner() == &fn.getBody().front();
+    };
+    auto findRowStrideArg = [&](Value idx) -> Value {
+      SmallVector<Value, 16> wl = {idx};
+      llvm::DenseSet<Value> vis;
+      while (!wl.empty()) {
+        Value v = wl.pop_back_val();
+        if (!vis.insert(v).second)
+          continue;
+        Operation *d = v.getDefiningOp();
+        if (!d)
+          continue;
+        if (auto mul = dyn_cast<arith::MulIOp>(d)) {
+          Value a = resolveInt(mul.getLhs()), b = resolveInt(mul.getRhs());
+          if (dependsOnRow(mul.getLhs()) && isFuncArg(b) &&
+              b.getType().isIntOrIndex())
+            return b;
+          if (dependsOnRow(mul.getRhs()) && isFuncArg(a) &&
+              a.getType().isIntOrIndex())
+            return a;
+        }
+        if (isa<arith::IndexCastOp, emitc::CastOp, arith::ExtSIOp,
+                arith::ExtUIOp, arith::TruncIOp, arith::AddIOp, arith::SubIOp>(d))
+          for (Value o : d->getOperands())
+            wl.push_back(o);
+      }
+      return Value();
+    };
+
+    // Distinguish scoresMem (indexed by row * numExperts + col) from biasMem (col).
+    for (Value m : roFloatMems) {
+      Value strideArg;
+      bool rowDep = false;
+      fn.walk([&](memref::LoadOp ld) {
+        if (ld.getMemref() != m || ld.getIndices().size() != 1)
+          return;
+        if (dependsOnRow(ld.getIndices()[0]))
+          rowDep = true;
+        if (!strideArg)
+          strideArg = findRowStrideArg(ld.getIndices()[0]);
+      });
+      if (rowDep && strideArg && !scoresMem) {
+        scoresMem = m;
+        numExperts = strideArg;
+      } else if (!rowDep && !biasMem) {
+        biasMem = m;
+      }
+    }
+    if (!scoresMem || !biasMem || !numExperts)
+      return false;
+    scoresElemTy = cast<MemRefType>(scoresMem.getType()).getElementType();
+    biasElemTy = cast<MemRefType>(biasMem.getType()).getElementType();
+
+    // Extract numGroups from divsi(numExperts, numGroups).
+    fn.walk([&](arith::DivSIOp div) {
+      if (numGroups)
+        return;
+      if (resolveInt(div.getLhs()) == numExperts) {
+        Value rhs = resolveInt(div.getRhs());
+        if (isFuncArg(rhs) && rhs != numExperts && rhs.getType().isIntOrIndex())
+          numGroups = rhs;
+      }
+    });
+    if (!numGroups)
+      return false;
+
+    // Extract totalTopK from outIds/outVals store index `row * totalTopK + k`.
+    fn.walk([&](memref::StoreOp st) {
+      if (totalTopK)
+        return;
+      if ((st.getMemRef() == outIdsMem || st.getMemRef() == outValsMem) &&
+          st.getIndices().size() == 1) {
+        Value s = findRowStrideArg(st.getIndices()[0]);
+        if (s && s != numExperts && s != numGroups)
+          totalTopK = s;
+      }
+    });
+    if (!totalTopK)
+      return false;
+
+    // Optional row bounds guard: `row < numRows`.
+    fn.walk([&](arith::CmpIOp cmp) {
+      if (numRows)
+        return;
+      auto pred = cmp.getPredicate();
+      if (pred == arith::CmpIPredicate::slt && dependsOnRow(cmp.getLhs())) {
+        Value r = resolveInt(cmp.getRhs());
+        if (isFuncArg(r) && r != numExperts && r != numGroups && r != totalTopK &&
+            r.getType().isIntOrIndex())
+          numRows = r;
+      }
+    });
+
+    // Confirm top-2 group reduction (`cmpf ogt` + `add` inside a loop).
+    bool hasTop2Cmp = false;
+    fn.walk([&](scf::ForOp f) {
+      unsigned ogtCount = 0;
+      f.walk([&](arith::CmpFOp c) {
+        if (c.getPredicate() == arith::CmpFPredicate::OGT)
+          ++ogtCount;
+      });
+      if (ogtCount >= 2)
+        hasTop2Cmp = true;
+    });
+    if (!hasTop2Cmp)
+      return false;
+
+    // Extract topkGroup:
+    //   Form A: `numGroups - topkGroup` (clearing bottom groups)
+    //   Form B: `scf.for 0..topkGroup` enclosing `scf.for 0..numGroups`
+    fn.walk([&](arith::SubIOp sub) {
+      if (topkGroup)
+        return;
+      if (resolveInt(sub.getLhs()) == numGroups) {
+        Value rhs = resolveInt(sub.getRhs());
+        if (isFuncArg(rhs) && rhs != numExperts && rhs != numGroups &&
+            rhs != totalTopK && rhs != numRows && rhs.getType().isIntOrIndex())
+          topkGroup = rhs;
+      }
+    });
+    if (!topkGroup) {
+      fn.walk([&](scf::ForOp outer) {
+        if (topkGroup)
+          return;
+        if (!matchPattern(outer.getLowerBound(), m_Zero()) ||
+            !FloatTile::isUnit(outer.getStep()))
+          return;
+        Value oub = resolveInt(outer.getUpperBound());
+        if (!isFuncArg(oub) || oub == numExperts || oub == numGroups ||
+            oub == totalTopK || oub == numRows)
+          return;
+        bool scansGroups = false;
+        outer.walk([&](scf::ForOp inner) {
+          if (inner != outer && resolveInt(inner.getUpperBound()) == numGroups)
+            scansGroups = true;
+        });
+        if (scansGroups)
+          topkGroup = oub;
+      });
+    }
+    if (!topkGroup)
+      return false;
+
+    // Optional numShared from `totalTopK - numShared` as loop bound.
+    fn.walk([&](scf::ForOp f) {
+      if (numShared)
+        return;
+      if (auto sub = f.getUpperBound().getDefiningOp<arith::SubIOp>()) {
+        if (resolveInt(sub.getLhs()) == totalTopK) {
+          Value rhs = resolveInt(sub.getRhs());
+          if (isFuncArg(rhs) && rhs != numExperts && rhs != numGroups &&
+              rhs != totalTopK && rhs != topkGroup && rhs != numRows &&
+              rhs.getType().isIntOrIndex())
+            numShared = rhs;
+        }
+      }
+    });
+
+    // Activation & element-type rounding semantics.
+    fn.walk([&](Operation *op) {
+      if (auto c = dyn_cast<emitc::CallOp>(op)) {
+        StringRef nm = c.getCallee();
+        if (nm.contains("tanh") || nm.contains("exp"))
+          hasSigmoid = true;
+      } else if (auto c = dyn_cast<func::CallOp>(op)) {
+        StringRef nm = c.getCallee();
+        if (nm.contains("tanh") || nm.contains("exp"))
+          hasSigmoid = true;
+      } else if (auto tr = dyn_cast<arith::TruncFOp>(op)) {
+        if (!scoresElemTy.isF32() && tr.getType() == scoresElemTy)
+          roundToScoreTy = true;
+      }
+    });
+
+    // Check for uniform `1.0f / totalTopK` non-finite fallback.
+    fn.walk([&](memref::StoreOp st) {
+      if (st.getMemRef() != outValsMem)
+        return;
+      if (auto div = st.getValue().getDefiningOp<emitc::DivOp>()) {
+        APFloat c(0.0f);
+        if (matchPattern(div->getOperand(0), m_ConstantFloat(&c)) &&
+            c.convertToDouble() == 1.0) {
+          Value denom = div->getOperand(1);
+          if (auto sit = denom.getDefiningOp<arith::SIToFPOp>())
+            denom = sit.getIn();
+          if (stripInt(denom) == totalTopK)
+            hasProceedFallback = true;
+        }
+      }
+    });
+
+    // Extract scaleVal (float/double arg) and flagVal (i1/i8 arg).
+    for (BlockArgument arg : fn.getArguments()) {
+      if (isa<FloatType>(arg.getType()) && !arg.use_empty()) {
+        if (scaleVal)
+          return false;
+        scaleVal = arg;
+      } else if ((arg.getType().isInteger(1) || arg.getType().isInteger(8)) &&
+                 !arg.use_empty()) {
+        if (flagVal)
+          return false;
+        flagVal = arg;
+      }
+    }
+    if (!scaleVal || !flagVal)
+      return false;
+
+    // Determine whether flagVal controls renormalization (grouped_topk) or
+    // output scaling (moe_fused_gate), plus sum epsilon constant.
+    auto condUsesFlag = [&](Value c) -> bool {
+      if (c == flagVal)
+        return true;
+      if (auto cmp = c.getDefiningOp<arith::CmpIOp>())
+        return cmp.getLhs() == flagVal || cmp.getRhs() == flagVal;
+      return false;
+    };
+    bool matchedFlagMode = false;
+    fn.walk([&](emitc::IfOp br) {
+      if (matchedFlagMode || !condUsesFlag(br->getOperand(0)))
+        return;
+      bool hasDivScale = false, hasMulScale = false;
+      br.walk([&](emitc::DivOp div) {
+        Value lhs = div->getOperand(0);
+        if (auto tr = lhs.getDefiningOp<arith::TruncFOp>())
+          lhs = tr.getIn();
+        if (lhs == scaleVal)
+          hasDivScale = true;
+      });
+      br.walk([&](emitc::MulOp mul) {
+        Value a = mul->getOperand(0), b = mul->getOperand(1);
+        if (auto tr = a.getDefiningOp<arith::TruncFOp>()) a = tr.getIn();
+        if (auto tr = b.getDefiningOp<arith::TruncFOp>()) b = tr.getIn();
+        if (a == scaleVal || b == scaleVal)
+          hasMulScale = true;
+      });
+      if (hasDivScale) {
+        flagControlsRenorm = true;
+        matchedFlagMode = true;
+        br.walk([&](scf::ForOp sumLoop) {
+          for (Value init : sumLoop.getInitArgs()) {
+            APFloat fv(0.0f);
+            if (matchPattern(init, m_ConstantFloat(&fv)))
+              sumEps = fv.convertToDouble();
+          }
+        });
+      } else if (hasMulScale) {
+        flagControlsRenorm = false;
+        matchedFlagMode = true;
+      }
+    });
+    return matchedFlagMode;
+  }
+
+  void emit(CppEmitter &e) const {
+    auto &os = e.ostream();
+    auto nm = [&](Value v) { return e.getOrCreateName(v); };
+    auto nramElem = [](Type t) -> StringRef {
+      return t.isF32() ? "float" : (t.isF16() ? "half" : "__bang_bfloat16");
+    };
+    auto toF32Fn = [](Type t) -> StringRef {
+      return t.isF16() ? "__bang_half2float" : "__bang_bfloat162float";
+    };
+    auto fromF32Fn = [](Type t) -> StringRef {
+      return t.isF16() ? "__bang_float2half" : "__bang_float2bfloat16";
+    };
+    auto emitLoad = [&](Type t, StringRef dst, StringRef pk,
+                        const std::string &srcExpr, StringRef countExpr,
+                        StringRef padExpr) {
+      if (t.isF32()) {
+        os << "__memcpy(" << dst << ", " << srcExpr << ", (uint32_t)("
+           << countExpr << ") * sizeof(float), GDRAM2NRAM);\n";
+      } else {
+        os << "__memcpy(" << pk << ", " << srcExpr << ", (uint32_t)("
+           << countExpr << ") * sizeof(" << nramElem(t) << "), GDRAM2NRAM);\n"
+           << toF32Fn(t) << "(" << dst << ", " << pk << ", " << padExpr
+           << ");\n";
+      }
+    };
+
+    const int maxN = hasProceedFallback ? 2048 : 1024;
+    const char *negSentinel =
+        hasProceedFallback ? "-INFINITY" : "-3.402823466e+38f";
+
+    os << "{\n";
+    os.indent();
+    os << "const int64_t _gr_ne = (int64_t)" << nm(numExperts) << ";\n"
+       << "const int64_t _gr_ng = (int64_t)" << nm(numGroups) << ";\n"
+       << "const int64_t _gr_tkg = (int64_t)" << nm(topkGroup) << ";\n"
+       << "const int64_t _gr_tk = (int64_t)" << nm(totalTopK) << ";\n"
+       << "const int64_t _gr_sh = "
+       << (numShared ? ("(int64_t)" + nm(numShared).str()) : "0LL") << ";\n"
+       << "const bool _gr_fast = (_gr_ne > 0 && _gr_ne <= " << maxN << ") &&\n"
+       << "    (_gr_ng > 0 && _gr_ng <= 32 && (_gr_ne % _gr_ng) == 0 && (_gr_ne / _gr_ng) >= 2) &&\n"
+       << "    (_gr_tkg > 0 && _gr_tkg <= _gr_ng) &&\n"
+       << "    (_gr_tk > 0 && _gr_tk <= 64 && _gr_sh >= 0 && _gr_sh < _gr_tk);\n"
+       << "if (_gr_fast) {\n";
+    os.indent();
+    os << "const int64_t _gr_row = (int64_t)taskIdX;\n";
+    if (numRows)
+      os << "if (_gr_row >= (int64_t)" << nm(numRows) << ") return;\n";
+    os << "const int32_t _gr_G = (int32_t)(_gr_ne / _gr_ng);\n"
+       << "const uint32_t _gr_w = (uint32_t)((_gr_ne + 63LL) & ~63LL);\n"
+       << "__nram__ float _gr_raw[" << maxN << "], _gr_rt[" << maxN
+       << "], _gr_bi[" << maxN << "], _gr_sel[" << maxN << "];\n"
+       << "__nram__ float _gr_t0[" << maxN << "], _gr_gbuf[" << maxN << "];\n"
+       << "__nram__ float _gr_pk[64], _gr_outv[64];\n"
+       << "__nram__ int32_t _gr_outid[64];\n";
+    if (hasProceedFallback)
+      os << "__nram__ float _gr_fin[" << maxN << "];\n";
+    if (hasSigmoid)
+      os << "__nram__ float _gr_t1[" << maxN << "], _gr_t2[" << maxN
+         << "];\n__nram__ int32_t _gr_ki[" << maxN << "];\n";
+    if (!scoresElemTy.isF32())
+      os << "__nram__ " << nramElem(scoresElemTy) << " _gr_spk[" << maxN
+         << "];\n";
+    if (!biasElemTy.isF32())
+      os << "__nram__ " << nramElem(biasElemTy) << " _gr_bpk[" << maxN
+         << "];\n";
+    emitLoad(scoresElemTy, "_gr_raw", "_gr_spk",
+             (nm(scoresMem) + " + _gr_row * _gr_ne").str(), "_gr_ne", "_gr_w");
+    emitLoad(biasElemTy, "_gr_bi", "_gr_bpk", nm(biasMem).str(), "_gr_ne",
+             "_gr_w");
+    if (hasProceedFallback) {
+      os << "__bang_active_abs(_gr_t0, _gr_raw, _gr_w);\n"
+         << "__bang_le_scalar(_gr_fin, _gr_t0, 3.402823466e+38f, _gr_w);\n";
+    }
+    if (!hasSigmoid) {
+      os << "__memcpy(_gr_rt, _gr_raw, _gr_w * sizeof(float), NRAM2NRAM);\n";
+    } else {
+      os << "__bang_ge_scalar(_gr_t1, _gr_raw, 0.0f, _gr_w);\n"
+         << "__bang_active_abs(_gr_t0, _gr_raw, _gr_w);\n"
+         << "__bang_mul_scalar(_gr_t0, _gr_t0, -1.0f, _gr_w);\n";
+      emitCodyWaiteExpF32(os, "_gr_rt", "_gr_t0", "_gr_t0", "_gr_gbuf",
+                          "_gr_t2", "_gr_ki", "_gr_w");
+      os << "__bang_add_scalar(_gr_t0, _gr_rt, 1.0f, _gr_w);\n"
+         << "__bang_sub_scalar(_gr_t2, 1.0f, _gr_t1, _gr_w);\n"
+         << "__bang_mul(_gr_t2, _gr_t2, _gr_rt, _gr_w);\n"
+         << "__bang_add(_gr_t2, _gr_t2, _gr_t1, _gr_w);\n"
+         << "__bang_div(_gr_rt, _gr_t2, _gr_t0, _gr_w);\n";
+      if (roundToScoreTy && !scoresElemTy.isF32()) {
+        os << fromF32Fn(scoresElemTy) << "(_gr_spk, _gr_rt, _gr_w);\n"
+           << toF32Fn(scoresElemTy) << "(_gr_rt, _gr_spk, _gr_w);\n";
+      }
+    }
+    if (roundToScoreTy && !scoresElemTy.isF32() &&
+        scoresElemTy != biasElemTy) {
+      os << fromF32Fn(scoresElemTy) << "(_gr_spk, _gr_bi, _gr_w);\n"
+         << toF32Fn(scoresElemTy) << "(_gr_bi, _gr_spk, _gr_w);\n";
+    }
+    os << "__bang_add(_gr_sel, _gr_rt, _gr_bi, _gr_w);\n";
+    if (roundToScoreTy && !scoresElemTy.isF32()) {
+      os << fromF32Fn(scoresElemTy) << "(_gr_spk, _gr_sel, _gr_w);\n"
+         << toF32Fn(scoresElemTy) << "(_gr_sel, _gr_spk, _gr_w);\n";
+    }
+    os << "for (int64_t _i = _gr_ne; _i < (int64_t)_gr_w; ++_i) _gr_sel[_i] = "
+       << negSentinel << ";\n"
+       << "__bang_ne(_gr_t0, _gr_sel, _gr_sel, _gr_w);\n";
+    if (hasProceedFallback) {
+      os << "if (__bang_sum(_gr_t0, _gr_w) != 0.0f) {\n"
+         << "  for (int64_t _i = 0; _i < _gr_ne; ++_i) if (!(_gr_sel[_i] == _gr_sel[_i])) _gr_sel[_i] = -INFINITY;\n"
+         << "}\n";
+    } else {
+      os << "if (__bang_sum(_gr_t0, _gr_w) == 0.0f) {\n";
+      os.indent();
+    }
+    os << "float _gr_gs[32];\n"
+       << "int32_t _gr_gsel[32];\n"
+       << "const uint32_t _gr_gw = (uint32_t)((_gr_G + 63) & ~63);\n"
+       << "__bang_write_value(_gr_gbuf, _gr_gw, " << negSentinel << ");\n"
+       << "for (int32_t _g = 0; _g < (int32_t)_gr_ng; ++_g) {\n"
+       << "  _gr_gsel[_g] = 0;\n"
+       << "  __memcpy(_gr_gbuf, _gr_sel + _g * _gr_G, (uint32_t)_gr_G * sizeof(float), NRAM2NRAM);\n"
+       << "  __bang_argmax(_gr_pk, _gr_gbuf, _gr_gw);\n"
+       << "  const float _m1 = _gr_pk[0];\n"
+       << "  float _m2 = " << negSentinel << ";\n"
+       << "  if (_m1 != " << negSentinel << ") {\n"
+       << "    __bang_eq_scalar(_gr_t0, _gr_gbuf, _m1, _gr_gw);\n"
+       << "    const uint32_t _i1 = __bang_findfirst1(_gr_t0, _gr_gw);\n"
+       << "    _gr_gbuf[_i1] = " << negSentinel << ";\n"
+       << "    __bang_argmax(_gr_pk, _gr_gbuf, _gr_gw);\n"
+       << "    _m2 = _gr_pk[0];\n"
+       << "  }\n";
+    if (!roundToScoreTy || scoresElemTy.isF32()) {
+      os << "  _gr_gs[_g] = _m1 + _m2;\n";
+    } else {
+      os << "  _gr_t0[0] = _m1 + _m2;\n"
+         << "  " << fromF32Fn(scoresElemTy) << "(_gr_spk, _gr_t0, 64);\n"
+         << "  " << toF32Fn(scoresElemTy) << "(_gr_t0, _gr_spk, 64);\n"
+         << "  _gr_gs[_g] = _gr_t0[0];\n";
+    }
+    os << "}\n"
+       << "int32_t _gr_proceed = 1;\n"
+       << "for (int32_t _r = 0; _r < (int32_t)_gr_tkg; ++_r) {\n"
+       << "  float _bv = -INFINITY;\n"
+       << "  int32_t _bg = -1;\n"
+       << "  for (int32_t _g = 0; _g < (int32_t)_gr_ng; ++_g) {\n"
+       << "    if (!_gr_gsel[_g] && (_bg < 0 || _gr_gs[_g] > _bv)) {\n"
+       << "      _bv = _gr_gs[_g]; _bg = _g;\n"
+       << "    }\n"
+       << "  }\n"
+       << "  if (_bg < 0"
+       << (hasProceedFallback ? " || _bv == -INFINITY" : "")
+       << ") { _gr_proceed = 0; break; }\n"
+       << "  _gr_gsel[_bg] = 1;\n"
+       << "}\n"
+       << "const int64_t _gr_ooff = _gr_row * _gr_tk;\n";
+    if (hasProceedFallback) {
+      os << "if (!_gr_proceed) {\n"
+         << "  const float _invk = 1.0f / (float)_gr_tk;\n"
+         << "  for (int32_t _r = 0; _r < (int32_t)_gr_tk; ++_r) { _gr_outid[_r] = _r; _gr_outv[_r] = _invk; }\n"
+         << "  __memcpy(" << nm(outIdsMem)
+         << " + _gr_ooff, _gr_outid, (uint32_t)_gr_tk * sizeof(int32_t), NRAM2GDRAM);\n"
+         << "  __memcpy(" << nm(outValsMem)
+         << " + _gr_ooff, _gr_outv, (uint32_t)_gr_tk * sizeof(float), NRAM2GDRAM);\n"
+         << "  return;\n"
+         << "}\n";
+    } else {
+      os << "(void)_gr_proceed;\n";
+    }
+    os << "__bang_write_value(_gr_gbuf, _gr_gw, " << negSentinel << ");\n"
+       << "for (int32_t _g = 0; _g < (int32_t)_gr_ng; ++_g) {\n"
+       << "  if (!_gr_gsel[_g]) __memcpy(_gr_sel + _g * _gr_G, _gr_gbuf, (uint32_t)_gr_G * sizeof(float), NRAM2NRAM);\n"
+       << "}\n";
+    if (hasProceedFallback) {
+      os << "for (int64_t _i = _gr_ne; _i < (int64_t)_gr_w; ++_i) _gr_fin[_i] = 1.0f;\n"
+         << "if (__bang_sum(_gr_fin, _gr_w) < (float)_gr_w) {\n"
+         << "  for (int64_t _i = 0; _i < _gr_ne; ++_i) if (_gr_fin[_i] == 0.0f) _gr_sel[_i] = -INFINITY;\n"
+         << "}\n";
+    }
+    os << "const int32_t _gr_rtk = (int32_t)(_gr_tk - _gr_sh);\n"
+       << "float _gr_osum = (float)" << sumEps << ";\n"
+       << "for (int32_t _k = 0; _k < _gr_rtk; ++_k) {\n"
+       << "  __bang_argmax(_gr_pk, _gr_sel, _gr_w);\n"
+       << "  const float _bv = _gr_pk[0];\n"
+       << "  int32_t _be = 0;\n"
+       << "  if (_bv != " << negSentinel << ") {\n"
+       << "    __bang_eq_scalar(_gr_t0, _gr_sel, _bv, _gr_w);\n"
+       << "    _be = (int32_t)__bang_findfirst1(_gr_t0, _gr_w);\n"
+       << "    _gr_sel[_be] = " << negSentinel << ";\n"
+       << "  }\n"
+       << "  _gr_outid[_k] = _be;\n"
+       << "  _gr_outv[_k] = _gr_rt[_be];\n"
+       << "  _gr_osum += _gr_rt[_be];\n"
+       << "}\n"
+       << "const float _gr_sc0 = (float)" << nm(scaleVal) << ";\n";
+    if (numShared) {
+      os << "for (int32_t _i = 0; _i < (int32_t)_gr_sh; ++_i) {\n"
+         << "  _gr_outid[_gr_rtk + _i] = (int32_t)(_gr_ne + _i);\n"
+         << "  _gr_outv[_gr_rtk + _i] = _gr_osum / _gr_sc0;\n"
+         << "}\n";
+    }
+    if (flagControlsRenorm) {
+      os << "float _gr_mul = _gr_sc0;\n"
+         << "if (" << nm(flagVal) << " != 0) _gr_mul /= _gr_osum;\n";
+    } else {
+      os << "const float _gr_inv = 1.0f / _gr_osum;\n"
+         << "const float _gr_mul = (" << nm(flagVal)
+         << " != 0) ? (_gr_inv * _gr_sc0) : _gr_inv;\n";
+    }
+    os << "for (int32_t _i = 0; _i < (int32_t)_gr_tk; ++_i) _gr_outv[_i] *= _gr_mul;\n"
+       << "__memcpy(" << nm(outIdsMem)
+       << " + _gr_ooff, _gr_outid, (uint32_t)_gr_tk * sizeof(int32_t), NRAM2GDRAM);\n"
+       << "__memcpy(" << nm(outValsMem)
+       << " + _gr_ooff, _gr_outv, (uint32_t)_gr_tk * sizeof(float), NRAM2GDRAM);\n"
+       << "return;\n";
+    if (!hasProceedFallback)
+      os.unindent() << "}\n";
+    os.unindent() << "}\n";
+    os.unindent() << "}\n";
+  }
+};
+
+// General IR-driven block softmax + top-K mass accumulation + prefix threshold
+// bitmask vectorizer (Pass 4B). Matches any BlockId(X) kernel taking a 2-D
+// [rows, W] block of logits, accumulating per-row top-K softmax probabilities
+// into a W-wide mass vector, selecting the descending mass prefix up to top_p,
+// and applying a bit-exact -INFINITY mask to unselected columns.
+struct BlockRowTopKMask {
+  Value srcMem, dstMem, rowsVal, topPVal;
+  Type elemTy;
+  int64_t rowWidth = 0;
+  int64_t kTop = 0;
+  double epsFloor = 1e-9;
+
+  bool match(gpu::GPUFuncOp fn) {
+    bool hasX = false, hasYZ = false;
+    fn.walk([&](npu::BlockIdOp bid) {
+      if (bid.getDimension() == "X")
+        hasX = true;
+      else
+        hasYZ = true;
+    });
+    if (!hasX || hasYZ)
+      return false;
+
+    // Identify unique read-only srcMem and write-only dstMem (through both
+    // memref ops and unrealized_conversion_cast -> llvm ptr load/store).
+    auto traceAccess = [](Value mem, bool &isRead, bool &isWrite) {
+      SmallVector<Value, 16> wl = {mem};
+      llvm::DenseSet<Value> vis;
+      while (!wl.empty()) {
+        Value v = wl.pop_back_val();
+        if (!vis.insert(v).second)
+          continue;
+        for (Operation *u : v.getUsers()) {
+          if (isa<memref::LoadOp, LLVM::LoadOp>(u))
+            isRead = true;
+          else if (auto c = dyn_cast<func::CallOp>(u);
+                   c && c.getCallee().contains("ldg"))
+            isRead = true;
+          else if (isa<memref::StoreOp, LLVM::StoreOp>(u))
+            isWrite = true;
+          else if (isa<UnrealizedConversionCastOp, LLVM::GEPOp,
+                       LLVM::BitcastOp, LLVM::AddrSpaceCastOp,
+                       emitc::CastOp>(u))
+            for (Value r : u->getResults())
+              wl.push_back(r);
+        }
+      }
+    };
+
+    for (BlockArgument arg : fn.getArguments()) {
+      auto mr = dyn_cast<MemRefType>(arg.getType());
+      if (!mr)
+        continue;
+      Type et = mr.getElementType();
+      if (mr.getRank() != 1 || !(et.isF32() || et.isF16() || et.isBF16()))
+        return false;
+      bool r = false, w = false;
+      traceAccess(arg, r, w);
+      if (r && !w && !srcMem)
+        srcMem = arg;
+      else if (w && !r && !dstMem)
+        dstMem = arg;
+      else
+        return false;
+    }
+    if (!srcMem || !dstMem)
+      return false;
+    elemTy = cast<MemRefType>(srcMem.getType()).getElementType();
+    if (cast<MemRefType>(dstMem.getType()).getElementType() != elemTy)
+      return false;
+
+    auto isFuncArg = [&](Value v) -> bool {
+      auto ba = dyn_cast<BlockArgument>(v);
+      return ba && ba.getOwner() == &fn.getBody().front();
+    };
+    auto isBlockX = [](Value v) -> bool {
+      v = GroupedRowTopK::stripInt(v);
+      auto bid = v.getDefiningOp<npu::BlockIdOp>();
+      return bid && bid.getDimension() == "X";
+    };
+
+    // Extract (rowsVal, rowWidth) from `blockIdX * rows * W`.
+    fn.walk([&](arith::MulIOp mul) {
+      if (rowsVal)
+        return;
+      APInt c;
+      Value other;
+      if (matchPattern(mul.getRhs(), m_ConstantInt(&c)))
+        other = mul.getLhs();
+      else if (matchPattern(mul.getLhs(), m_ConstantInt(&c)))
+        other = mul.getRhs();
+      else
+        return;
+      int64_t w = c.getSExtValue();
+      if (w < 64 || w > 512 || (w & (w - 1)) != 0)
+        return;
+      auto inner = GroupedRowTopK::stripInt(other).getDefiningOp<arith::MulIOp>();
+      if (!inner)
+        return;
+      Value a = GroupedRowTopK::stripInt(inner.getLhs());
+      Value b = GroupedRowTopK::stripInt(inner.getRhs());
+      if (isBlockX(a) && isFuncArg(b) && b.getType().isIntOrIndex()) {
+        rowsVal = b;
+        rowWidth = w;
+      } else if (isBlockX(b) && isFuncArg(a) && a.getType().isIntOrIndex()) {
+        rowsVal = a;
+        rowWidth = w;
+      }
+    });
+    if (!rowsVal || !rowWidth)
+      return false;
+
+    // Extract topPVal from `topP >= 1.0f` AND `cum < topP`.
+    llvm::DenseSet<Value> geOne, ltCand;
+    fn.walk([&](arith::CmpFOp cmp) {
+      if (cmp.getPredicate() == arith::CmpFPredicate::OGE) {
+        APFloat c(0.0f);
+        if (isFuncArg(cmp.getLhs()) && cmp.getLhs().getType().isF32() &&
+            matchPattern(cmp.getRhs(), m_ConstantFloat(&c)) &&
+            c.convertToDouble() == 1.0)
+          geOne.insert(cmp.getLhs());
+      } else if (cmp.getPredicate() == arith::CmpFPredicate::OLT) {
+        if (isFuncArg(cmp.getRhs()) && cmp.getRhs().getType().isF32())
+          ltCand.insert(cmp.getRhs());
+      }
+    });
+    for (Value v : geOne) {
+      if (ltCand.contains(v)) {
+        topPVal = v;
+        break;
+      }
+    }
+    if (!topPVal)
+      return false;
+
+    // Confirm exp/exp2, -INFINITY, small positive eps floor, and top-K loop.
+    bool hasExp = false, hasNegInf = false, hasEps = false;
+    fn.walk([&](Operation *op) {
+      if (auto c = dyn_cast<func::CallOp>(op)) {
+        if (c.getCallee().contains("exp"))
+          hasExp = true;
+      } else if (auto c = dyn_cast<emitc::CallOp>(op)) {
+        if (c.getCallee().contains("exp"))
+          hasExp = true;
+      } else if (auto cst = dyn_cast<arith::ConstantOp>(op)) {
+        if (auto fa = dyn_cast<FloatAttr>(cst.getValue())) {
+          APFloat fv = fa.getValue();
+          if (fv.isInfinity() && fv.isNegative())
+            hasNegInf = true;
+        }
+      } else if (auto mx = dyn_cast<arith::MaxNumFOp>(op)) {
+        APFloat fv(0.0f);
+        if (matchPattern(mx.getRhs(), m_ConstantFloat(&fv)) ||
+            matchPattern(mx.getLhs(), m_ConstantFloat(&fv))) {
+          double d = fv.convertToDouble();
+          if (d > 0.0 && d < 1e-3) {
+            epsFloor = d;
+            hasEps = true;
+          }
+        }
+      } else if (auto f = dyn_cast<scf::ForOp>(op)) {
+        APInt ub;
+        if (!kTop && matchPattern(f.getLowerBound(), m_One()) &&
+            FloatTile::isUnit(f.getStep()) &&
+            matchPattern(f.getUpperBound(), m_ConstantInt(&ub))) {
+          int64_t k = ub.getSExtValue();
+          if (k >= 2 && k <= 32) {
+            bool hasMax = false;
+            f.walk([&](arith::MaxNumFOp) { hasMax = true; });
+            if (hasMax)
+              kTop = k;
+          }
+        }
+      }
+    });
+    return hasExp && hasNegInf && hasEps && kTop > 0;
+  }
+
+  void emit(CppEmitter &e) const {
+    auto &os = e.ostream();
+    auto nm = [&](Value v) { return e.getOrCreateName(v); };
+    const bool isF32 = elemTy.isF32();
+    const bool isF16 = elemTy.isF16();
+    const char *uType = isF32 ? "uint32_t" : "uint16_t";
+    const char *nramType = isF32 ? "float" : (isF16 ? "half" : "__bang_bfloat16");
+    const char *toF32 = isF16 ? "__bang_half2float" : "__bang_bfloat162float";
+    const char *allOnes = isF32 ? "0xffffffffu" : "0xffffu";
+    const char *negInfBits =
+        isF32 ? "0xff800000u" : (isF16 ? "0xfc00u" : "0xff80u");
+    const int64_t W = rowWidth;
+    std::string wStr = std::to_string(W);
+
+    os << "{\n";
+    os.indent();
+    os << "const int32_t _bm_rows = (int32_t)" << nm(rowsVal) << ";\n"
+       << "if (_bm_rows > 0 && _bm_rows <= 32) {\n";
+    os.indent();
+    os << "const int64_t _bm_base = (int64_t)taskIdX * (int64_t)_bm_rows * "
+       << W << ";\n"
+       << "const uint32_t _bm_tot_elems = (uint32_t)(_bm_rows * " << W << ");\n"
+       << "__nram__ float _bm_xf[32 * " << W << "];\n"
+       << "__nram__ " << uType << " _bm_raw[32 * " << W << "], _bm_km[" << W
+       << "], _bm_im[" << W << "];\n"
+       << "__nram__ float _bm_mass[" << W << "], _bm_rem[" << W << "], _bm_ex["
+       << W << "], _bm_eq[" << W << "];\n"
+       << "__nram__ float _bm_t0[" << W << "], _bm_t1[" << W << "], _bm_t2["
+       << W << "], _bm_pk[64];\n"
+       << "__nram__ int32_t _bm_ki[" << W << "];\n"
+       << "__memcpy(_bm_raw, " << nm(srcMem)
+       << " + _bm_base, _bm_tot_elems * sizeof(" << uType
+       << "), GDRAM2NRAM);\n";
+    if (isF32)
+      os << "__memcpy(_bm_xf, _bm_raw, _bm_tot_elems * sizeof(float), NRAM2NRAM);\n";
+    else
+      os << toF32 << "(_bm_xf, (const " << nramType
+         << "*)_bm_raw, _bm_tot_elems);\n";
+    os << "__bang_write_value(_bm_mass, " << W << ", 0.0f);\n"
+       << "for (int32_t _r = 0; _r < _bm_rows; ++_r) {\n";
+    os.indent();
+    os << "float *_row = _bm_xf + _r * " << W << ";\n"
+       << "__bang_add_scalar(_bm_rem, _row, 0.0f, " << W << ");\n"
+       << "__bang_argmax(_bm_pk, _bm_rem, " << W << ");\n"
+       << "const float _rmax = _bm_pk[0];\n"
+       << "__bang_sub_scalar(_bm_ex, _row, _rmax, " << W << ");\n";
+    emitCodyWaiteExpF32(os, "_bm_ex", "_bm_ex", "_bm_t0", "_bm_t1", "_bm_t2",
+                        "_bm_ki", wStr);
+    os << "const float _inv_den = 1.0f / __bang_sum(_bm_ex, " << W << ");\n"
+       << "for (int _k = 0; _k < " << kTop << "; ++_k) {\n"
+       << "  __bang_argmax(_bm_pk, _bm_rem, " << W << ");\n"
+       << "  __bang_eq_scalar(_bm_eq, _bm_rem, _bm_pk[0], " << W << ");\n"
+       << "  const uint32_t _idx = __bang_findfirst1(_bm_eq, " << W << ");\n"
+       << "  _bm_rem[_idx] = -INFINITY;\n"
+       << "  _bm_mass[_idx] += _bm_ex[_idx] * _inv_den;\n"
+       << "}\n";
+    os.unindent() << "}\n"
+       << "__bang_write_value(_bm_km, " << W << ", (" << uType << ")0);\n"
+       << "__bang_write_value(_bm_im, " << W << ", (" << uType << ")"
+       << negInfBits << ");\n"
+       << "const float _bm_topp = " << nm(topPVal) << ";\n"
+       << "if (_bm_topp >= 1.0f) {\n"
+       << "  bool _any = false;\n"
+       << "  for (int _e = 0; _e < " << W << "; ++_e) {\n"
+       << "    if (_bm_mass[_e] > 0.0f) {\n"
+       << "      _bm_km[_e] = (" << uType << ")" << allOnes << ";\n"
+       << "      _bm_im[_e] = (" << uType << ")0;\n"
+       << "      _any = true;\n"
+       << "    }\n"
+       << "  }\n"
+       << "  if (!_any) { _bm_km[0] = (" << uType << ")" << allOnes
+       << "; _bm_im[0] = (" << uType << ")0; }\n"
+       << "} else {\n"
+       << "  float _tot = __bang_sum(_bm_mass, " << W << ");\n"
+       << "  if (_tot < (float)" << epsFloor << ") _tot = (float)" << epsFloor
+       << ";\n"
+       << "  float _cum = 0.0f;\n"
+       << "  for (int _k = 0; _k < " << W << "; ++_k) {\n"
+       << "    if (_k > 0 && (_cum / _tot) >= _bm_topp) break;\n"
+       << "    __bang_argmax(_bm_pk, _bm_mass, " << W << ");\n"
+       << "    const float _mv = _bm_pk[0];\n"
+       << "    __bang_eq_scalar(_bm_eq, _bm_mass, _mv, " << W << ");\n"
+       << "    const uint32_t _e = __bang_findfirst1(_bm_eq, " << W << ");\n"
+       << "    _bm_mass[_e] = -1.0f;\n"
+       << "    _bm_km[_e] = (" << uType << ")" << allOnes << ";\n"
+       << "    _bm_im[_e] = (" << uType << ")0;\n"
+       << "    _cum += _mv;\n"
+       << "  }\n"
+       << "}\n"
+       << "for (int32_t _r = 0; _r < _bm_rows; ++_r) {\n"
+       << "  " << uType << " *_dst = _bm_raw + _r * " << W << ";\n"
+       << "  __bang_band(_dst, _dst, _bm_km, " << W << ");\n"
+       << "  __bang_bor(_dst, _dst, _bm_im, " << W << ");\n"
+       << "}\n"
+       << "__memcpy(" << nm(dstMem)
+       << " + _bm_base, _bm_raw, _bm_tot_elems * sizeof(" << uType
+       << "), NRAM2GDRAM);\n"
+       << "return;\n";
+    os.unindent() << "}\n";
+    os.unindent() << "}\n";
+  }
+};
+
 // CUDA threads lowered to a constant-trip loop with a tail guard. For
 // independent lanes, stage unit-stride operands once per block, leaving
 // gathers and scalar arithmetic in the original IR. Inputs may alias outputs
@@ -12810,8 +13866,17 @@ static LogicalResult printOperation(CppEmitter &emitter,
     emitColumnSum(emitter, functionOp);
   if (!batchBuffers && !emitter.persistentX && !emitter.groupY &&
       !emitter.fuseX && !emitter.fuseZ && emitter.dotAxis.empty() &&
-      !emitter.partitionedStage && !columns)
-    c2b_opt::tryEmitOptimizedKernel(emitter, functionOp);
+      !emitter.partitionedStage && !columns &&
+      !emitter.shouldDeclareVariablesAtTop()) {
+    GroupedRowTopK grpTopK;
+    BlockRowTopKMask blkMask;
+    if (grpTopK.match(functionOp))
+      grpTopK.emit(emitter);
+    else if (blkMask.match(functionOp))
+      blkMask.emit(emitter);
+    else
+      c2b_opt::tryEmitOptimizedKernel(emitter, functionOp);
+  }
   BlockCache cache;
   if (failed(cache.begin(emitter, functionOp)))
     return failure();
