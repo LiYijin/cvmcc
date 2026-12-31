@@ -105,6 +105,8 @@ struct CppEmitter {
   llvm::DenseSet<Value> localCachedBuffers;
   bool inLocalCacheFastPath = false;
   llvm::DenseMap<Value, std::string> localOrigName;
+  void *activeStateRecurrence = nullptr;
+  llvm::DenseSet<Operation *> preEmittedOps;
   struct CachedTileRead {
     Value mem;
     Value offset;
@@ -9892,6 +9894,2408 @@ struct BlockRowTopKMask {
   }
 };
 
+// ============================================================================
+// Pass 5A: MatrixStateRecurrence
+// General IR-driven NRAM-resident 2-D matrix-state recurrence pass.
+// Recognizes two equivalent forms of gated linear-attention / delta-rule state
+// updates S[Dv, Dk] (D in {64, 128}) directly from MLIR SSA dataflow without
+// hardcoded argument indices or struct byte offsets:
+//   Mode A (multi-token): BlockId(X,Y) with init loop 0..D*D into block-private
+//     workspace -> token loop (q/k load + optional L2 norm, exp(g), beta,
+//     S@k matvec, rank-1 update, S@q output) -> finalize loop 0..D*D.
+//   Mode B (single-token Z-distributed): BlockId(X,Y,Z) where taskDimZ == D
+//     distributes Dv rows across Z; coalesces all D rows onto taskIdZ == 0 in
+//     NRAM for bulk DMA + vectorized matvec / rank-1 update.
+// ============================================================================
+struct MatrixStateRecurrence {
+  bool isModeB = false;
+  int dim = 0;
+  scf::ForOp initLoop, tokenLoop, finLoop;
+
+  // Common extracted SSA values (all live before initLoop, or in pureSlice).
+  Value initMem, initBase, initS2, initS3;
+  Value finMem, finBase, finS2, finS3;
+  Value finS2Cond, finS2Then, finS2Else; // Mode B conditional finS2
+  Value qMem, kMem, vMem, gMem, bMem, outMem;
+  Value scaleVal, normFlag;
+  Type dataTy, gateTy;
+
+  // Mode A: per-token linear address components (baseTerms + t * step)
+  Value tokBegin, tokEnd;
+  SmallVector<Value, 3> qBaseTerms, kBaseTerms, vBaseTerms, gBaseTerms,
+      bBaseTerms, oBaseTerms;
+  Value qStep, kStep, vStep, gStep, bStep, oStep;
+  SmallVector<Operation *, 24> modeAPrepOps;
+
+  // Mode B: single-token bases (defined before initLoop) + g/beta/norm slice
+  SmallVector<Value, 3> qBaseB, kBaseB, vBaseB, oBaseB;
+  Value gIdxB, bIdxB;
+
+  static Value stripI(Value v) { return GroupedRowTopK::stripInt(v); }
+  static Value stripF(Value v) {
+    while (v) {
+      if (auto e = v.getDefiningOp<arith::ExtFOp>())
+        v = e.getIn();
+      else if (auto t = v.getDefiningOp<arith::TruncFOp>())
+        v = t.getIn();
+      else
+        break;
+    }
+    return v;
+  }
+  static bool isCallContaining(Operation *op, StringRef needle) {
+    if (auto c = dyn_cast<func::CallOp>(op))
+      return c.getCallee().contains(needle);
+    if (auto c = dyn_cast<emitc::CallOp>(op))
+      return c.getCallee().contains(needle);
+    return false;
+  }
+  static bool isFloatElem(Type t) {
+    return t.isF32() || t.isF16() || t.isBF16();
+  }
+  static void collectAddTerms(Value v, SmallVectorImpl<Value> &out) {
+    v = stripI(v);
+    if (auto add = v.getDefiningOp<arith::AddIOp>()) {
+      collectAddTerms(add.getLhs(), out);
+      collectAddTerms(add.getRhs(), out);
+    } else {
+      out.push_back(v);
+    }
+  }
+  static bool dependsOnValue(Value root, Value target) {
+    SmallVector<Value, 16> wl = {root};
+    llvm::DenseSet<Value> vis;
+    unsigned n = 0;
+    while (!wl.empty() && n < 32) {
+      Value v = wl.pop_back_val();
+      if (v == target)
+        return true;
+      if (!vis.insert(v).second)
+        continue;
+      ++n;
+      if (Operation *d = v.getDefiningOp()) {
+        if (isa<arith::IndexCastOp, emitc::CastOp, arith::ExtSIOp,
+                arith::ExtUIOp, arith::TruncIOp, UnrealizedConversionCastOp,
+                arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::DivSIOp,
+                arith::RemSIOp, arith::DivUIOp, arith::RemUIOp>(d))
+          for (Value o : d->getOperands())
+            wl.push_back(o);
+      }
+    }
+    return false;
+  }
+  static bool isBlockDim(Value v, StringRef dimName) {
+    v = stripI(v);
+    auto bid = v.getDefiningOp<npu::BlockIdOp>();
+    return bid && bid.getDimension() == dimName;
+  }
+
+  // Decompose `baseTerms + t * step (+ innerIv)` inside a token loop.
+  static bool parseTokenLinear(Value idx, Value tIv, Value innerIv,
+                               SmallVectorImpl<Value> &baseTerms,
+                               Value &stepOut) {
+    SmallVector<Value, 6> terms;
+    collectAddTerms(idx, terms);
+    baseTerms.clear();
+    stepOut = Value();
+    bool sawInner = !innerIv;
+    for (Value tm : terms) {
+      Value s = stripI(tm);
+      if (innerIv && s == innerIv) {
+        sawInner = true;
+        continue;
+      }
+      if (auto mul = s.getDefiningOp<arith::MulIOp>()) {
+        Value a = stripI(mul.getLhs()), b = stripI(mul.getRhs());
+        if (a == tIv && !dependsOnValue(b, tIv)) {
+          stepOut = b;
+          continue;
+        }
+        if (b == tIv && !dependsOnValue(a, tIv)) {
+          stepOut = a;
+          continue;
+        }
+      }
+      if (!dependsOnValue(s, tIv) && (!innerIv || !dependsOnValue(s, innerIv)))
+        baseTerms.push_back(s);
+      else
+        return false;
+    }
+    return stepOut && sawInner && !baseTerms.empty();
+  }
+
+  // Decompose Mode A init/fin index: `base + (iv % D) * s2 + (iv / D) * s3`.
+  static bool parse2DStateIdx(Value idx, Value iv, int D, Value &baseOut,
+                              Value &s2Out, Value &s3Out) {
+    SmallVector<Value, 6> terms;
+    collectAddTerms(idx, terms);
+    baseOut = s2Out = s3Out = Value();
+    for (Value tm : terms) {
+      Value s = stripI(tm);
+      if (auto mul = s.getDefiningOp<arith::MulIOp>()) {
+        auto checkDivRem = [&](Value lhs, Value rhs) -> bool {
+          lhs = stripI(lhs);
+          rhs = stripI(rhs);
+          APInt c;
+          if (isa_and_nonnull<arith::RemSIOp, arith::RemUIOp>(
+                  lhs.getDefiningOp())) {
+            Operation *rem = lhs.getDefiningOp();
+            if (stripI(rem->getOperand(0)) == iv &&
+                matchPattern(rem->getOperand(1), m_ConstantInt(&c)) &&
+                c.getSExtValue() == D) {
+              s2Out = rhs;
+              return true;
+            }
+          }
+          if (isa_and_nonnull<arith::DivSIOp, arith::DivUIOp>(
+                  lhs.getDefiningOp())) {
+            Operation *div = lhs.getDefiningOp();
+            if (stripI(div->getOperand(0)) == iv &&
+                matchPattern(div->getOperand(1), m_ConstantInt(&c)) &&
+                c.getSExtValue() == D) {
+              s3Out = rhs;
+              return true;
+            }
+          }
+          return false;
+        };
+        if (checkDivRem(mul.getLhs(), mul.getRhs()) ||
+            checkDivRem(mul.getRhs(), mul.getLhs()))
+          continue;
+      }
+      if (!dependsOnValue(s, iv) && !baseOut)
+        baseOut = s;
+      else
+        return false;
+    }
+    return baseOut && s2Out && s3Out;
+  }
+
+  bool matchModeA(gpu::GPUFuncOp fn) {
+    Value wsMem;
+    // Find initLoop: `scf.for 0..D*D` storing loaded initMem into f32 wsMem.
+    fn.walk([&](scf::ForOp f) {
+      if (initLoop)
+        return;
+      APInt ub;
+      if (!matchPattern(f.getLowerBound(), m_Zero()) ||
+          !FloatTile::isUnit(f.getStep()) ||
+          !matchPattern(f.getUpperBound(), m_ConstantInt(&ub)))
+        return;
+      int64_t n = ub.getSExtValue();
+      int d = (n == 4096) ? 64 : ((n == 16384) ? 128 : 0);
+      if (!d)
+        return;
+      memref::LoadOp ld;
+      memref::StoreOp st;
+      unsigned lds = 0, sts = 0;
+      f.walk([&](memref::LoadOp op) {
+        ld = op;
+        ++lds;
+      });
+      f.walk([&](memref::StoreOp op) {
+        st = op;
+        ++sts;
+      });
+      if (lds != 1 || sts != 1 || stripF(st.getValue()) != ld)
+        return;
+      auto wsMr = dyn_cast<MemRefType>(st.getMemRef().getType());
+      auto inMr = dyn_cast<MemRefType>(ld.getMemref().getType());
+      if (!wsMr || !wsMr.getElementType().isF32() || !inMr ||
+          !isFloatElem(inMr.getElementType()))
+        return;
+      if (!isa<BlockArgument>(st.getMemRef()) ||
+          !isa<BlockArgument>(ld.getMemref()))
+        return;
+      Value b, s2, s3;
+      if (!parse2DStateIdx(ld.getIndices()[0], f.getInductionVar(), d, b, s2,
+                           s3))
+        return;
+      initLoop = f;
+      dim = d;
+      wsMem = st.getMemRef();
+      initMem = ld.getMemref();
+      initBase = b;
+      initS2 = s2;
+      initS3 = s3;
+      dataTy = inMr.getElementType();
+    });
+    if (!initLoop)
+      return false;
+
+    // Locate sibling tokenLoop and finLoop in the same block after initLoop.
+    Block *blk = initLoop->getBlock();
+    bool pastInit = false;
+    for (Operation &op : blk->without_terminator()) {
+      if (&op == initLoop.getOperation()) {
+        pastInit = true;
+        continue;
+      }
+      if (!pastInit)
+        continue;
+      if (auto f = dyn_cast<scf::ForOp>(op)) {
+        if (!tokenLoop) {
+          if (!FloatTile::isUnit(f.getStep()))
+            return false;
+          tokenLoop = f;
+        } else if (!finLoop) {
+          APInt ub;
+          if (!matchPattern(f.getLowerBound(), m_Zero()) ||
+              !FloatTile::isUnit(f.getStep()) ||
+              !matchPattern(f.getUpperBound(), m_ConstantInt(&ub)) ||
+              ub.getSExtValue() != dim * dim)
+            return false;
+          finLoop = f;
+        }
+      }
+    }
+    if (!tokenLoop || !finLoop)
+      return false;
+
+    // Parse finLoop: loads wsMem, stores finMem[finBase + (iv%D)*finS2 + (iv/D)*finS3].
+    memref::LoadOp fLd;
+    memref::StoreOp fSt;
+    finLoop.walk([&](memref::LoadOp op) { fLd = op; });
+    finLoop.walk([&](memref::StoreOp op) { fSt = op; });
+    if (!fLd || !fSt || fLd.getMemref() != wsMem)
+      return false;
+    if (!parse2DStateIdx(fSt.getIndices()[0], finLoop.getInductionVar(), dim,
+                         finBase, finS2, finS3))
+      return false;
+    finMem = fSt.getMemRef();
+
+    tokBegin = tokenLoop.getLowerBound();
+    tokEnd = tokenLoop.getUpperBound();
+    Value tIv = tokenLoop.getInductionVar();
+
+    // Parse tokenLoop body: q/k load loop, g exp, beta load, normIf, v loop, out loop.
+    SmallVector<scf::ForOp, 8> subLoops;
+    for (Operation &op : tokenLoop.getBody()->without_terminator())
+      if (auto sf = dyn_cast<scf::ForOp>(op))
+        subLoops.push_back(sf);
+    if (subLoops.size() < 5)
+      return false;
+
+    // 1. First 0..D loop with 2 GDRAM loads -> qMem & kMem.
+    scf::ForOp qkLoop = subLoops[0];
+    APInt qkUb;
+    if (!matchPattern(qkLoop.getUpperBound(), m_ConstantInt(&qkUb)) ||
+        qkUb.getSExtValue() != dim)
+      return false;
+    SmallVector<memref::LoadOp, 4> qkLoads;
+    qkLoop.walk([&](memref::LoadOp ld) {
+      if (isa<BlockArgument>(ld.getMemref()))
+        qkLoads.push_back(ld);
+    });
+    if (qkLoads.size() != 2)
+      return false;
+    qMem = qkLoads[0].getMemref();
+    kMem = qkLoads[1].getMemref();
+    if (!parseTokenLinear(qkLoads[0].getIndices()[0], tIv,
+                          qkLoop.getInductionVar(), qBaseTerms, qStep) ||
+        !parseTokenLinear(qkLoads[1].getIndices()[0], tIv,
+                          qkLoop.getInductionVar(), kBaseTerms, kStep))
+      return false;
+
+    // 2. Scalar g (feeding exp) and beta loads in tokenLoop.
+    memref::LoadOp gLd, bLd;
+    for (Operation &op : tokenLoop.getBody()->without_terminator()) {
+      if (isCallContaining(&op, "exp")) {
+        if (auto ld = stripF(op.getOperand(0)).getDefiningOp<memref::LoadOp>())
+          gLd = ld;
+      } else if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+        if (gLd && !bLd && ld != gLd && isa<BlockArgument>(ld.getMemref()))
+          bLd = ld;
+      }
+    }
+    if (!gLd || !bLd)
+      return false;
+    gMem = gLd.getMemref();
+    bMem = bLd.getMemref();
+    gateTy = cast<MemRefType>(gMem.getType()).getElementType();
+    if (!isFloatElem(gateTy) ||
+        cast<MemRefType>(bMem.getType()).getElementType() != gateTy)
+      return false;
+    if (!parseTokenLinear(gLd.getIndices()[0], tIv, Value(), gBaseTerms, gStep) ||
+        !parseTokenLinear(bLd.getIndices()[0], tIv, Value(), bBaseTerms, bStep))
+      return false;
+
+    // 3. normIf & scaleVal (`if (normFlag) { ... rsqrt(...) * scaleVal ... }`).
+    for (Operation &op : tokenLoop.getBody()->without_terminator()) {
+      if (auto br = dyn_cast<emitc::IfOp>(op)) {
+        bool hasRsqrt = false;
+        br.walk([&](Operation *sub) {
+          if (isCallContaining(sub, "rsqrt"))
+            hasRsqrt = true;
+        });
+        if (hasRsqrt && tokenLoop.isDefinedOutsideOfLoop(br->getOperand(0))) {
+          normFlag = br->getOperand(0);
+          br.walk([&](Operation *sub) {
+            if (isa<emitc::MulOp, arith::MulFOp>(sub)) {
+              if (tokenLoop.isDefinedOutsideOfLoop(sub->getOperand(1)))
+                scaleVal = sub->getOperand(1);
+              else if (tokenLoop.isDefinedOutsideOfLoop(sub->getOperand(0)))
+                scaleVal = sub->getOperand(0);
+            }
+          });
+          break;
+        }
+      }
+    }
+    if (!normFlag || !scaleVal)
+      return false;
+
+    // 4. vLoop (0..D loading vMem) and outLoop (0..D storing outMem).
+    for (scf::ForOp sf : subLoops) {
+      if (sf == qkLoop)
+        continue;
+      sf.walk([&](memref::LoadOp ld) {
+        if (!vMem && isa<BlockArgument>(ld.getMemref()) &&
+            ld.getMemref() != wsMem && ld.getMemref() != qMem &&
+            ld.getMemref() != kMem) {
+          SmallVector<Value, 3> bt;
+          Value stp;
+          if (parseTokenLinear(ld.getIndices()[0], tIv, sf.getInductionVar(),
+                               bt, stp)) {
+            vMem = ld.getMemref();
+            vBaseTerms = bt;
+            vStep = stp;
+          }
+        }
+      });
+      sf.walk([&](memref::StoreOp st) {
+        if (!outMem && isa<BlockArgument>(st.getMemRef()) &&
+            st.getMemRef() != wsMem) {
+          SmallVector<Value, 3> bt;
+          Value stp;
+          if (parseTokenLinear(st.getIndices()[0], tIv, sf.getInductionVar(),
+                               bt, stp)) {
+            outMem = st.getMemRef();
+            oBaseTerms = bt;
+            oStep = stp;
+          }
+        }
+      });
+    }
+    if (!vMem || !outMem)
+      return false;
+
+    // Collect pure scalar prep ops in `blk` between initLoop and tokenLoop,
+    // plus the pure backward slice in `blk` of finS2/finS3 (after tokenLoop).
+    modeAPrepOps.clear();
+    bool between = false;
+    for (Operation &op : blk->without_terminator()) {
+      if (&op == initLoop.getOperation()) {
+        between = true;
+        continue;
+      }
+      if (&op == tokenLoop.getOperation())
+        break;
+      if (between) {
+        if (op.getNumRegions() > 0 ||
+            isa<memref::LoadOp, memref::StoreOp, LLVM::StoreOp>(op))
+          return false;
+        modeAPrepOps.push_back(&op);
+      }
+    }
+    // Add pure ops after tokenLoop before finLoop that feed finS2 / finS3.
+    llvm::DenseSet<Operation *> finSlice;
+    SmallVector<Value, 8> wl = {finS2, finS3};
+    while (!wl.empty()) {
+      Value v = wl.pop_back_val();
+      Operation *d = v.getDefiningOp();
+      if (!d || d->getBlock() != blk || !tokenLoop->isBeforeInBlock(d))
+        continue;
+      if (!finSlice.insert(d).second)
+        continue;
+      if (d->getNumRegions() > 0 ||
+          isa<memref::LoadOp, memref::StoreOp, LLVM::StoreOp>(d))
+        return false;
+      for (Value o : d->getOperands())
+        wl.push_back(o);
+    }
+    for (Operation &op : blk->without_terminator())
+      if (finSlice.contains(&op))
+        modeAPrepOps.push_back(&op);
+
+    isModeB = false;
+    return true;
+  }
+
+  bool matchModeB(gpu::GPUFuncOp fn) {
+    // Mode B: single-token Z-distributed decode (BlockId X, Y, Z).
+    // Find initLoop (0..D) loading initMem[initZBase + dk * initS3] into local.
+    Value localState;
+    fn.walk([&](scf::ForOp f) {
+      if (initLoop)
+        return;
+      APInt ub;
+      if (!matchPattern(f.getLowerBound(), m_Zero()) ||
+          !FloatTile::isUnit(f.getStep()) ||
+          !matchPattern(f.getUpperBound(), m_ConstantInt(&ub)))
+        return;
+      int64_t d = ub.getSExtValue();
+      if (d != 64 && d != 128)
+        return;
+      memref::LoadOp ld;
+      memref::StoreOp st;
+      unsigned lds = 0, sts = 0;
+      f.walk([&](memref::LoadOp op) {
+        if (isa<BlockArgument>(op.getMemref())) {
+          ld = op;
+          ++lds;
+        }
+      });
+      f.walk([&](memref::StoreOp op) {
+        if (!isa<BlockArgument>(op.getMemRef())) {
+          st = op;
+          ++sts;
+        }
+      });
+      if (lds != 1 || sts != 1)
+        return;
+      auto inMr = dyn_cast<MemRefType>(ld.getMemref().getType());
+      if (!inMr || !isFloatElem(inMr.getElementType()))
+        return;
+      // Decompose ld index: `initZBase + iv * initS3` (keep initZBase intact).
+      auto topAdd = stripI(ld.getIndices()[0]).getDefiningOp<arith::AddIOp>();
+      if (!topAdd)
+        return;
+      Value s3, zBase;
+      auto matchIvMul = [&](Value cand, Value other) -> bool {
+        if (auto mul = stripI(cand).getDefiningOp<arith::MulIOp>()) {
+          if (stripI(mul.getLhs()) == f.getInductionVar()) {
+            s3 = stripI(mul.getRhs());
+            zBase = stripI(other);
+            return true;
+          }
+          if (stripI(mul.getRhs()) == f.getInductionVar()) {
+            s3 = stripI(mul.getLhs());
+            zBase = stripI(other);
+            return true;
+          }
+        }
+        return false;
+      };
+      if (!matchIvMul(topAdd.getLhs(), topAdd.getRhs()) &&
+          !matchIvMul(topAdd.getRhs(), topAdd.getLhs()))
+        return;
+      if (!s3 || !zBase || dependsOnValue(zBase, f.getInductionVar()))
+        return;
+      // Extract initS2 from zBase = ... + z * initS2.
+      SmallVector<Value, 6> zTerms;
+      collectAddTerms(zBase, zTerms);
+      Value s2;
+      for (Value zt : zTerms) {
+        if (auto mul = stripI(zt).getDefiningOp<arith::MulIOp>()) {
+          if (isBlockDim(mul.getLhs(), "Z"))
+            s2 = stripI(mul.getRhs());
+          else if (isBlockDim(mul.getRhs(), "Z"))
+            s2 = stripI(mul.getLhs());
+        }
+      }
+      if (!s2)
+        return;
+      initLoop = f;
+      dim = (int)d;
+      initMem = ld.getMemref();
+      initBase = zBase;
+      initS2 = s2;
+      initS3 = s3;
+      localState = st.getMemRef();
+      dataTy = inMr.getElementType();
+    });
+    if (!initLoop)
+      return false;
+
+    Block *blk = initLoop->getBlock();
+    // Next sibling 0..D loop loading qMem and kMem.
+    scf::ForOp qkLoop;
+    Value sharedMem;
+    bool pastInit = false;
+    for (Operation &op : blk->without_terminator()) {
+      if (&op == initLoop.getOperation()) {
+        pastInit = true;
+        continue;
+      }
+      if (!pastInit)
+        continue;
+      if (auto sf = dyn_cast<scf::ForOp>(op)) {
+        if (!qkLoop) {
+          APInt ub;
+          if (matchPattern(sf.getUpperBound(), m_ConstantInt(&ub)) &&
+              ub.getSExtValue() == dim && sf.getNumResults() == 2) {
+            qkLoop = sf;
+            sf.walk([&](memref::StoreOp st) {
+              if (!sharedMem && !isa<BlockArgument>(st.getMemRef()))
+                sharedMem = st.getMemRef();
+            });
+          }
+        }
+        // Track last 0..D loop storing to GDRAM as finLoop.
+        APInt ub;
+        if (matchPattern(sf.getUpperBound(), m_ConstantInt(&ub)) &&
+            ub.getSExtValue() == dim) {
+          bool readsLocal = false, writesGdram = false;
+          sf.walk([&](memref::LoadOp ld) {
+            if (ld.getMemref() == localState)
+              readsLocal = true;
+          });
+          sf.walk([&](memref::StoreOp st) {
+            if (st.getMemRef() != localState && st.getMemRef() != sharedMem)
+              writesGdram = true;
+          });
+          if (readsLocal && writesGdram)
+            finLoop = sf;
+        }
+      }
+    }
+    if (!qkLoop || !finLoop)
+      return false;
+
+    // Extract qMem, kMem and their base terms (strip iv).
+    SmallVector<memref::LoadOp, 4> qkLoads;
+    qkLoop.walk([&](memref::LoadOp ld) {
+      if (isa<BlockArgument>(ld.getMemref()))
+        qkLoads.push_back(ld);
+    });
+    if (qkLoads.size() != 2)
+      return false;
+    auto stripIvBase = [&](Value idx, Value iv,
+                           SmallVectorImpl<Value> &out) -> bool {
+      SmallVector<Value, 6> terms;
+      collectAddTerms(idx, terms);
+      out.clear();
+      bool saw = false;
+      for (Value tm : terms) {
+        if (stripI(tm) == iv) {
+          saw = true;
+          continue;
+        }
+        if (dependsOnValue(tm, iv))
+          return false;
+        out.push_back(stripI(tm));
+      }
+      return saw && !out.empty();
+    };
+    qMem = qkLoads[0].getMemref();
+    kMem = qkLoads[1].getMemref();
+    if (!stripIvBase(qkLoads[0].getIndices()[0], qkLoop.getInductionVar(),
+                     qBaseB) ||
+        !stripIvBase(qkLoads[1].getIndices()[0], qkLoop.getInductionVar(),
+                     kBaseB))
+      return false;
+
+    // Extract normFlag and scaleVal (`v286 = v280 * v115`).
+    emitc::IfOp normIfB;
+    for (Operation &op : blk->without_terminator()) {
+      if (auto br = dyn_cast<emitc::IfOp>(op)) {
+        if (initLoop->isBeforeInBlock(br)) {
+          bool hasRsqrt = false;
+          br.walk([&](Operation *sub) {
+            if (isCallContaining(sub, "rsqrt"))
+              hasRsqrt = true;
+          });
+          if (hasRsqrt) {
+            normIfB = br;
+            normFlag = br->getOperand(0);
+            break;
+          }
+        }
+      }
+    }
+    if (normIfB) {
+      // Find first mul right after normIfB using a variable assigned inside normIfB.
+      llvm::DenseSet<Value> normVars;
+      normIfB.walk([&](emitc::AssignOp asg) { normVars.insert(asg.getVar()); });
+      for (Operation *cur = normIfB->getNextNode(); cur && !scaleVal;
+           cur = cur->getNextNode()) {
+        if (isa<emitc::MulOp, arith::MulFOp>(cur)) {
+          if (normVars.contains(cur->getOperand(0)))
+            scaleVal = cur->getOperand(1);
+          else if (normVars.contains(cur->getOperand(1)))
+            scaleVal = cur->getOperand(0);
+        }
+      }
+    }
+    if (!scaleVal) {
+      fn.walk([&](Operation *sub) {
+        if (!scaleVal && isCallContaining(sub, "rsqrt")) {
+          APFloat fv(0.0f);
+          if (matchPattern(sub->getOperand(0), m_ConstantFloat(&fv)) &&
+              fv.convertToDouble() == (double)dim)
+            scaleVal = sub->getResult(0);
+        }
+      });
+    }
+    if (!normFlag || !scaleVal)
+      return false;
+
+    // Extract gMem[gIdxB] (feeding exp) and bMem[bIdxB] right after it.
+    memref::LoadOp gLd, bLd;
+    for (Operation &op : blk->without_terminator()) {
+      if (!initLoop->isBeforeInBlock(&op))
+        continue;
+      if (isCallContaining(&op, "exp")) {
+        if (auto ld = stripF(op.getOperand(0)).getDefiningOp<memref::LoadOp>())
+          gLd = ld;
+      } else if (auto ld = dyn_cast<memref::LoadOp>(op)) {
+        if (gLd && !bLd && ld != gLd && ld.getMemref() != localState &&
+            ld.getMemref() != sharedMem)
+          bLd = ld;
+      }
+    }
+    if (!gLd || !bLd)
+      return false;
+    gMem = gLd.getMemref();
+    gIdxB = gLd.getIndices()[0];
+    bMem = bLd.getMemref();
+    bIdxB = bLd.getIndices()[0];
+    gateTy = cast<MemRefType>(gMem.getType()).getElementType();
+    if (!isFloatElem(gateTy) ||
+        cast<MemRefType>(bMem.getType()).getElementType() != gateTy)
+      return false;
+
+    // Extract vMem[vBaseB + z] and outMem[oBaseB + z] from z-guarded if block.
+    for (Operation &op : blk->without_terminator()) {
+      auto br = dyn_cast<emitc::IfOp>(op);
+      if (!br || !initLoop->isBeforeInBlock(br))
+        continue;
+      memref::LoadOp vLd;
+      memref::StoreOp oSt;
+      br.walk([&](memref::LoadOp ld) {
+        if (isa<BlockArgument>(ld.getMemref()))
+          vLd = ld;
+      });
+      br.walk([&](memref::StoreOp st) {
+        if (isa<BlockArgument>(st.getMemRef()))
+          oSt = st;
+      });
+      if (vLd && oSt) {
+        auto stripZBase = [&](Value idx, SmallVectorImpl<Value> &out) -> bool {
+          SmallVector<Value, 6> terms;
+          collectAddTerms(idx, terms);
+          out.clear();
+          bool sawZ = false;
+          for (Value tm : terms) {
+            if (isBlockDim(tm, "Z")) {
+              sawZ = true;
+              continue;
+            }
+            out.push_back(stripI(tm));
+          }
+          return sawZ && !out.empty();
+        };
+        if (stripZBase(vLd.getIndices()[0], vBaseB) &&
+            stripZBase(oSt.getIndices()[0], oBaseB)) {
+          vMem = vLd.getMemref();
+          outMem = oSt.getMemRef();
+          break;
+        }
+      }
+    }
+    if (!vMem || !outMem)
+      return false;
+
+    // Extract finMem, finBase, finS3, and conditional finS2 from finLoop.
+    memref::StoreOp fSt;
+    finLoop.walk([&](memref::StoreOp st) {
+      if (st.getMemRef() != localState && st.getMemRef() != sharedMem)
+        fSt = st;
+    });
+    if (!fSt)
+      return false;
+    finMem = fSt.getMemRef();
+    SmallVector<Value, 6> fTerms;
+    collectAddTerms(fSt.getIndices()[0], fTerms);
+    for (Value tm : fTerms) {
+      Value s = stripI(tm);
+      if (auto mul = s.getDefiningOp<arith::MulIOp>()) {
+        if (stripI(mul.getLhs()) == finLoop.getInductionVar()) {
+          finS3 = stripI(mul.getRhs());
+          continue;
+        }
+        if (stripI(mul.getRhs()) == finLoop.getInductionVar()) {
+          finS3 = stripI(mul.getLhs());
+          continue;
+        }
+      }
+      if (!dependsOnValue(s, finLoop.getInductionVar()) && !finBase)
+        finBase = s;
+    }
+    if (!finBase || !finS3)
+      return false;
+
+    // Find finS2 from the emitc.if producing/assigning finBase = ... + z * finS2.
+    auto findZMul = [&](Value root) -> Value {
+      SmallVector<Value, 6> ts;
+      collectAddTerms(root, ts);
+      for (Value t : ts) {
+        if (auto m = stripI(t).getDefiningOp<arith::MulIOp>()) {
+          if (isBlockDim(m.getLhs(), "Z"))
+            return stripI(m.getRhs());
+          if (isBlockDim(m.getRhs(), "Z"))
+            return stripI(m.getLhs());
+        }
+      }
+      return Value();
+    };
+    if (auto br = finBase.getDefiningOp<scf::IfOp>()) {
+      if (!br.getThenRegion().empty() && !br.getElseRegion().empty()) {
+        auto ty = br.getThenRegion().front().getTerminator();
+        auto ey = br.getElseRegion().front().getTerminator();
+        unsigned idx = cast<OpResult>(finBase).getResultNumber();
+        if (idx < ty->getNumOperands() && idx < ey->getNumOperands()) {
+          finS2Cond = br.getCondition();
+          finS2Then = findZMul(ty->getOperand(idx));
+          finS2Else = findZMul(ey->getOperand(idx));
+        }
+      }
+    } else if (finBase.getDefiningOp<emitc::VariableOp>()) {
+      for (Operation &op : blk->without_terminator()) {
+        auto br = dyn_cast<emitc::IfOp>(op);
+        if (!br || !op.isBeforeInBlock(initLoop))
+          continue;
+        Value tv, ev;
+        if (!br.getThenRegion().empty())
+          for (Operation &in : br.getThenRegion().front().without_terminator())
+            if (auto asg = dyn_cast<emitc::AssignOp>(in))
+              if (asg.getVar() == finBase)
+                tv = asg.getValue();
+        if (!br.getElseRegion().empty())
+          for (Operation &in : br.getElseRegion().front().without_terminator())
+            if (auto asg = dyn_cast<emitc::AssignOp>(in))
+              if (asg.getVar() == finBase)
+                ev = asg.getValue();
+        if (tv && ev) {
+          finS2Cond = br->getOperand(0);
+          finS2Then = findZMul(tv);
+          finS2Else = findZMul(ev);
+          break;
+        }
+      }
+    }
+    if (!finS2Cond || !finS2Then || !finS2Else)
+      return false;
+    isModeB = true;
+    return true;
+  }
+
+  bool match(gpu::GPUFuncOp fn) {
+    bool hasX = false, hasY = false, hasZ = false;
+    fn.walk([&](npu::BlockIdOp bid) {
+      if (bid.getDimension() == "X")
+        hasX = true;
+      else if (bid.getDimension() == "Y")
+        hasY = true;
+      else if (bid.getDimension() == "Z")
+        hasZ = true;
+    });
+    if (!hasX || !hasY)
+      return false;
+    return hasZ ? matchModeB(fn) : matchModeA(fn);
+  }
+
+  LogicalResult emitAtInitLoop(CppEmitter &e) const {
+    auto &os = e.ostream();
+    auto nm = [&](Value v) { return e.getOrCreateName(v); };
+    auto nramElem = [](Type t) -> StringRef {
+      return t.isF32() ? "float" : (t.isF16() ? "half" : "__bang_bfloat16");
+    };
+    auto toF32Fn = [](Type t) -> StringRef {
+      return t.isF16() ? "__bang_half2float" : "__bang_bfloat162float";
+    };
+    auto fromF32Fn = [](Type t) -> StringRef {
+      return t.isF16() ? "__bang_float2half" : "__bang_float2bfloat16";
+    };
+    auto emitLoad = [&](StringRef dst, StringRef pk, const std::string &srcExpr,
+                        int count) {
+      if (dataTy.isF32()) {
+        os << "__memcpy(" << dst << ", " << srcExpr << ", " << count
+           << " * sizeof(float), GDRAM2NRAM);\n";
+      } else {
+        os << "__memcpy(" << pk << ", " << srcExpr << ", " << count
+           << " * sizeof(" << nramElem(dataTy) << "), GDRAM2NRAM);\n"
+           << toF32Fn(dataTy) << "(" << dst << ", " << pk << ", " << count
+           << ");\n";
+      }
+    };
+    auto emitStore = [&](const std::string &dstExpr, StringRef src,
+                         StringRef pk, int count) {
+      if (dataTy.isF32()) {
+        os << "__memcpy(" << dstExpr << ", " << src << ", " << count
+           << " * sizeof(float), NRAM2GDRAM);\n";
+      } else {
+        os << fromF32Fn(dataTy) << "(" << pk << ", " << src << ", " << count
+           << ");\n"
+           << "__memcpy(" << dstExpr << ", " << pk << ", " << count
+           << " * sizeof(" << nramElem(dataTy) << "), NRAM2GDRAM);\n";
+      }
+    };
+    auto sumExpr = [&](ArrayRef<Value> terms) {
+      std::string s = "(int64_t)" + nm(terms[0]).str();
+      for (size_t i = 1; i < terms.size(); ++i)
+        s += " + (int64_t)" + nm(terms[i]).str();
+      return "(" + s + ")";
+    };
+
+    const int D = dim;
+    const int DD = D * D;
+
+    if (!isModeB) {
+      // Pre-emit pure scalar prep ops (shared with fallback if !fast).
+      for (Operation *op : modeAPrepOps) {
+        if (!e.preEmittedOps.contains(op)) {
+          if (failed(e.emitOperation(*op, true)))
+            return failure();
+          e.preEmittedOps.insert(op);
+        }
+      }
+      os << "if ((int64_t)" << nm(initS3) << " == 1 && (int64_t)" << nm(initS2)
+         << " == " << D << " && (int64_t)" << nm(finS3) << " == 1 && (int64_t)"
+         << nm(finS2) << " == " << D << ") {\n";
+      os.indent();
+      os << "__nram__ float _ms_S[" << DD << "], _ms_tmpM[" << DD << "];\n"
+         << "__nram__ float _ms_qv[" << D << "], _ms_kv[" << D << "], _ms_vv["
+         << D << "], _ms_proj[" << D << "], _ms_vnew[" << D << "], _ms_outv["
+         << D << "], _ms_tmp[" << D << "];\n";
+      if (!dataTy.isF32())
+        os << "__nram__ " << nramElem(dataTy) << " _ms_pk[" << DD << "];\n";
+      emitLoad("_ms_S", "_ms_pk",
+               (nm(initMem) + " + (int64_t)" + nm(initBase)).str(), DD);
+      os << "const float _ms_scale = " << nm(scaleVal) << ";\n"
+         << "for (int64_t _t = (int64_t)" << nm(tokBegin) << "; _t < (int64_t)"
+         << nm(tokEnd) << "; ++_t) {\n";
+      os.indent();
+      os << "const int64_t _qb = " << sumExpr(qBaseTerms) << " + _t * (int64_t)"
+         << nm(qStep) << ";\n"
+         << "const int64_t _kb = " << sumExpr(kBaseTerms) << " + _t * (int64_t)"
+         << nm(kStep) << ";\n"
+         << "const int64_t _vb = " << sumExpr(vBaseTerms) << " + _t * (int64_t)"
+         << nm(vStep) << ";\n"
+         << "const int64_t _gb = " << sumExpr(gBaseTerms) << " + _t * (int64_t)"
+         << nm(gStep) << ";\n"
+         << "const int64_t _bb = " << sumExpr(bBaseTerms) << " + _t * (int64_t)"
+         << nm(bStep) << ";\n"
+         << "const int64_t _ob = " << sumExpr(oBaseTerms) << " + _t * (int64_t)"
+         << nm(oStep) << ";\n";
+      emitLoad("_ms_qv", "_ms_pk", (nm(qMem) + " + _qb").str(), D);
+      emitLoad("_ms_kv", "_ms_pk", (nm(kMem) + " + _kb").str(), D);
+      emitLoad("_ms_vv", "_ms_pk", (nm(vMem) + " + _vb").str(), D);
+      os << "const float _decay = __cn_scalar_exp_f32((float)" << nm(gMem)
+         << "[_gb]);\n"
+         << "const float _beta_t = (float)" << nm(bMem) << "[_bb];\n"
+         << "float _qscale = _ms_scale, _kscale = 1.0f;\n"
+         << "if (" << nm(normFlag) << ") {\n"
+         << "  __bang_mul(_ms_tmp, _ms_qv, _ms_qv, " << D << ");\n"
+         << "  _qscale = __cn_scalar_rsqrt_f32(__bang_sum(_ms_tmp, " << D
+         << ") + 1.0e-6f) * _ms_scale;\n"
+         << "  __bang_mul(_ms_tmp, _ms_kv, _ms_kv, " << D << ");\n"
+         << "  _kscale = __cn_scalar_rsqrt_f32(__bang_sum(_ms_tmp, " << D
+         << ") + 1.0e-6f);\n"
+         << "}\n"
+         << "__bang_mul_scalar(_ms_qv, _ms_qv, _qscale, " << D << ");\n"
+         << "__bang_mul_scalar(_ms_kv, _ms_kv, _kscale, " << D << ");\n"
+         << "__bang_cycle_mul(_ms_tmpM, _ms_S, _ms_kv, " << DD << ", " << D
+         << ");\n"
+         << "#if __BANG_ARCH__ >= 613\n"
+         << "__bang_sum(_ms_proj, _ms_tmpM, " << D << ", " << D << ");\n"
+         << "#else\n"
+         << "for (int _r = 0; _r < " << D
+         << "; ++_r) _ms_proj[_r] = __bang_sum(_ms_tmpM + _r * " << D << ", "
+         << D << ");\n"
+         << "#endif\n"
+         << "__bang_mul_scalar(_ms_proj, _ms_proj, _decay, " << D << ");\n"
+         << "__bang_sub(_ms_vnew, _ms_vv, _ms_proj, " << D << ");\n"
+         << "__bang_mul_scalar(_ms_vnew, _ms_vnew, _beta_t, " << D << ");\n"
+         << "__bang_mul_scalar(_ms_S, _ms_S, _decay, " << DD << ");\n"
+         << "for (int _r = 0; _r < " << D << "; ++_r) {\n"
+         << "  __bang_mul_scalar(_ms_tmp, _ms_kv, _ms_vnew[_r], " << D << ");\n"
+         << "  __bang_add(_ms_S + _r * " << D << ", _ms_S + _r * " << D
+         << ", _ms_tmp, " << D << ");\n"
+         << "}\n"
+         << "__bang_cycle_mul(_ms_tmpM, _ms_S, _ms_qv, " << DD << ", " << D
+         << ");\n"
+         << "#if __BANG_ARCH__ >= 613\n"
+         << "__bang_sum(_ms_outv, _ms_tmpM, " << D << ", " << D << ");\n"
+         << "#else\n"
+         << "for (int _r = 0; _r < " << D
+         << "; ++_r) _ms_outv[_r] = __bang_sum(_ms_tmpM + _r * " << D << ", "
+         << D << ");\n"
+         << "#endif\n";
+      emitStore((nm(outMem) + " + _ob").str(), "_ms_outv", "_ms_pk", D);
+      os.unindent() << "}\n";
+      emitStore((nm(finMem) + " + (int64_t)" + nm(finBase)).str(), "_ms_S",
+                "_ms_pk", DD);
+      os << "return;\n";
+      os.unindent() << "}\n";
+      return success();
+    }
+
+    // Mode B: single-token Z-distributed decode.
+    std::string finS2Expr = "(" + nm(finS2Cond).str() + " ? (int64_t)" +
+                            nm(finS2Then).str() + " : (int64_t)" +
+                            nm(finS2Else).str() + ")";
+    os << "if ((int64_t)taskDimZ == " << D << " && (int64_t)" << nm(initS3)
+       << " == 1 && (int64_t)" << nm(initS2) << " == " << D << " && (int64_t)"
+       << nm(finS3) << " == 1 && " << finS2Expr << " == " << D << ") {\n";
+    os.indent();
+    os << "if (taskIdZ != 0) return;\n";
+    {
+      CppEmitter::Scope msScope(e);
+      // Emit the pure backward slice in initLoop->getBlock() for
+      // {gMem, gIdxB, bMem, bIdxB, normFlag} that isn't already in scope.
+      Block *blk = initLoop->getBlock();
+      llvm::DenseSet<Operation *> sliceOps;
+      SmallVector<Value, 16> wl = {gMem, gIdxB, bMem, bIdxB, normFlag};
+      while (!wl.empty()) {
+        Value v = wl.pop_back_val();
+        if (e.hasValueInScope(v))
+          continue;
+        Operation *d = v.getDefiningOp();
+        if (!d || d->getBlock() != blk)
+          continue;
+        if (!sliceOps.insert(d).second)
+          continue;
+        for (Value o : d->getOperands())
+          wl.push_back(o);
+      }
+      for (Operation &op : blk->without_terminator())
+        if (sliceOps.contains(&op))
+          if (failed(e.emitOperation(op, true)))
+            return failure();
+
+      os << "const float _ms_scale = " << nm(scaleVal) << ";\n"
+         << "__nram__ float _ms_S[" << DD << "], _ms_tmpM[" << DD << "];\n"
+         << "__nram__ float _ms_qv[" << D << "], _ms_kv[" << D << "], _ms_vv["
+         << D << "], _ms_proj[" << D << "], _ms_delta[" << D << "], _ms_outv["
+         << D << "], _ms_tmp[" << D << "];\n";
+      if (!dataTy.isF32())
+        os << "__nram__ " << nramElem(dataTy) << " _ms_pk[" << DD << "];\n";
+      emitLoad("_ms_S", "_ms_pk",
+               (nm(initMem) + " + (int64_t)" + nm(initBase)).str(), DD);
+      emitLoad("_ms_qv", "_ms_pk",
+               (nm(qMem) + " + " + sumExpr(qBaseB)).str(), D);
+      emitLoad("_ms_kv", "_ms_pk",
+               (nm(kMem) + " + " + sumExpr(kBaseB)).str(), D);
+      emitLoad("_ms_vv", "_ms_pk",
+               (nm(vMem) + " + " + sumExpr(vBaseB)).str(), D);
+      os << "const float _decay = __cn_scalar_exp_f32((float)" << nm(gMem)
+         << "[" << nm(gIdxB) << "]);\n"
+         << "const float _beta_t = (float)" << nm(bMem) << "[" << nm(bIdxB)
+         << "];\n"
+         << "float _qscale = _ms_scale, _kscale = 1.0f;\n"
+         << "if (" << nm(normFlag) << ") {\n"
+         << "  __bang_mul(_ms_tmp, _ms_qv, _ms_qv, " << D << ");\n"
+         << "  _qscale = __cn_scalar_rsqrt_f32(__bang_sum(_ms_tmp, " << D
+         << ") + 1.0e-6f) * _ms_scale;\n"
+         << "  __bang_mul(_ms_tmp, _ms_kv, _ms_kv, " << D << ");\n"
+         << "  _kscale = __cn_scalar_rsqrt_f32(__bang_sum(_ms_tmp, " << D
+         << ") + 1.0e-6f);\n"
+         << "}\n"
+         << "__bang_mul_scalar(_ms_qv, _ms_qv, _qscale, " << D << ");\n"
+         << "__bang_mul_scalar(_ms_kv, _ms_kv, _kscale, " << D << ");\n"
+         << "__bang_mul_scalar(_ms_S, _ms_S, _decay, " << DD << ");\n"
+         << "__bang_cycle_mul(_ms_tmpM, _ms_S, _ms_kv, " << DD << ", " << D
+         << ");\n"
+         << "#if __BANG_ARCH__ >= 613\n"
+         << "__bang_sum(_ms_proj, _ms_tmpM, " << D << ", " << D << ");\n"
+         << "#else\n"
+         << "for (int _r = 0; _r < " << D
+         << "; ++_r) _ms_proj[_r] = __bang_sum(_ms_tmpM + _r * " << D << ", "
+         << D << ");\n"
+         << "#endif\n"
+         << "__bang_sub(_ms_delta, _ms_vv, _ms_proj, " << D << ");\n"
+         << "__bang_mul_scalar(_ms_delta, _ms_delta, _beta_t, " << D << ");\n"
+         << "for (int _r = 0; _r < " << D << "; ++_r) {\n"
+         << "  __bang_mul_scalar(_ms_tmp, _ms_kv, _ms_delta[_r], " << D << ");\n"
+         << "  __bang_add(_ms_S + _r * " << D << ", _ms_S + _r * " << D
+         << ", _ms_tmp, " << D << ");\n"
+         << "}\n"
+         << "__bang_cycle_mul(_ms_tmpM, _ms_S, _ms_qv, " << DD << ", " << D
+         << ");\n"
+         << "#if __BANG_ARCH__ >= 613\n"
+         << "__bang_sum(_ms_outv, _ms_tmpM, " << D << ", " << D << ");\n"
+         << "#else\n"
+         << "for (int _r = 0; _r < " << D
+         << "; ++_r) _ms_outv[_r] = __bang_sum(_ms_tmpM + _r * " << D << ", "
+         << D << ");\n"
+         << "#endif\n";
+      emitStore((nm(outMem) + " + " + sumExpr(oBaseB)).str(), "_ms_outv",
+                "_ms_pk", D);
+      emitStore((nm(finMem) + " + (int64_t)" + nm(finBase)).str(), "_ms_S",
+                "_ms_pk", DD);
+      os << "return;\n";
+    }
+    os.unindent() << "}\n";
+    return success();
+  }
+};
+
+// ============================================================================
+// Pass 5B: OnlineSoftmaxPagedAttention
+// General IR-driven 3-pass paged-KV softmax attention recognizer -> double-
+// buffered async-DMA + WRAM __bang_matmul online-softmax FlashAttention pass.
+// Extracts all tensor buffers, strides, page size, head counts, scale, alibi
+// slopes, and sequence lookup buffers directly from the 3-loop SSA graph.
+// ============================================================================
+struct OnlineSoftmaxPagedAttention {
+  Value outMem, qMem, kMem, vMem;
+  Value blockTables, totalKvLens, cuSeqlensQ, alibiSlopes;
+  Value numHeads, numKvHeads, scaleVal, pageBlockSize;
+  Value btBatchStride, qStride, qHeadStride;
+  Value kBatchStride, kRowStride, kHeadStride;
+  Value vBatchStride, vRowStride, vHeadStride;
+  Value oStride, oHeadStride, numSeqs, headSize, lenStride;
+  Type elemTy;
+
+  static Value stripI(Value v) { return GroupedRowTopK::stripInt(v); }
+  static bool isBlockDim(Value v, StringRef d) {
+    auto bid = stripI(v).getDefiningOp<npu::BlockIdOp>();
+    return bid && bid.getDimension() == d;
+  }
+
+  bool match(gpu::GPUFuncOp fn) {
+    bool hasX = false, hasY = false, hasZ = false;
+    fn.walk([&](npu::BlockIdOp bid) {
+      if (bid.getDimension() == "X")
+        hasX = true;
+      else if (bid.getDimension() == "Y")
+        hasY = true;
+      else if (bid.getDimension() == "Z")
+        hasZ = true;
+    });
+    if (!hasX || !hasY || hasZ)
+      return false;
+
+    auto isFuncArg = [&](Value v) -> bool {
+      auto ba = dyn_cast<BlockArgument>(v);
+      return ba && ba.getOwner() == &fn.getBody().front();
+    };
+
+    // Find 3 sibling 0..limit scf.for loops (score, exp, pv) + store loop in same block.
+    scf::ForOp scoreLoop, expLoop, pvLoop, storeLoop;
+    fn.walk([&](scf::ForOp f1) {
+      if (scoreLoop)
+        return;
+      if (!matchPattern(f1.getLowerBound(), m_Zero()) ||
+          !FloatTile::isUnit(f1.getStep()))
+        return;
+      Value lim = f1.getUpperBound();
+      SmallVector<scf::ForOp, 6> sibs;
+      for (Operation &op : f1->getBlock()->without_terminator())
+        if (auto sf = dyn_cast<scf::ForOp>(op))
+          sibs.push_back(sf);
+      SmallVector<scf::ForOp, 4> sameLim;
+      for (scf::ForOp sf : sibs)
+        if (sf.getUpperBound() == lim &&
+            matchPattern(sf.getLowerBound(), m_Zero()) &&
+            FloatTile::isUnit(sf.getStep()))
+          sameLim.push_back(sf);
+      if (sameLim.size() != 3)
+        return;
+      bool hasExpIn2 = false;
+      sameLim[1].walk([&](emitc::CallOp c) {
+        if (c.getCallee().contains("exp"))
+          hasExpIn2 = true;
+      });
+      if (!hasExpIn2)
+        return;
+      // Find trailing store loop after sameLim[2].
+      for (scf::ForOp sf : sibs) {
+        if (sameLim[2]->isBeforeInBlock(sf) &&
+            matchPattern(sf.getLowerBound(), m_Zero()) &&
+            FloatTile::isUnit(sf.getStep())) {
+          storeLoop = sf;
+          break;
+        }
+      }
+      if (!storeLoop)
+        return;
+      scoreLoop = sameLim[0];
+      expLoop = sameLim[1];
+      pvLoop = sameLim[2];
+    });
+    if (!scoreLoop || !expLoop || !pvLoop || !storeLoop)
+      return false;
+
+    auto findMulPartner = [&](Value idx,
+                              llvm::function_ref<bool(Value)> pred) -> Value {
+      SmallVector<Value, 8> terms;
+      MatrixStateRecurrence::collectAddTerms(idx, terms);
+      for (Value tm : terms) {
+        if (auto mul = stripI(tm).getDefiningOp<arith::MulIOp>()) {
+          Value a = stripI(mul.getLhs()), b = stripI(mul.getRhs());
+          if (pred(a) && isFuncArg(b))
+            return b;
+          if (pred(b) && isFuncArg(a))
+            return a;
+        }
+      }
+      return Value();
+    };
+
+    // 1. Parse storeLoop -> outMem, oStride, oHeadStride, headSize.
+    headSize = stripI(storeLoop.getUpperBound());
+    if (!isFuncArg(headSize))
+      return false;
+    storeLoop.walk([&](memref::StoreOp st) {
+      if (!outMem && isFuncArg(st.getMemRef())) {
+        outMem = st.getMemRef();
+        oStride = findMulPartner(st.getIndices()[0],
+                                 [](Value v) { return isBlockDim(v, "X"); });
+        oHeadStride = findMulPartner(st.getIndices()[0],
+                                     [](Value v) { return isBlockDim(v, "Y"); });
+      }
+    });
+    if (!outMem || !oStride || !oHeadStride)
+      return false;
+    elemTy = cast<MemRefType>(outMem.getType()).getElementType();
+    if (!MatrixStateRecurrence::isFloatElem(elemTy))
+      return false;
+
+    // 2. Parse scoreLoop -> pageBlockSize, blockTables, btBatchStride, q/k + strides, scale.
+    Value tIv = scoreLoop.getInductionVar();
+    Value pageVal, offVal, physVal, kvHeadVal;
+    scoreLoop.walk([&](Operation *op) {
+      if (auto div = dyn_cast<arith::DivUIOp>(op)) {
+        if (stripI(div.getLhs()) == tIv && isFuncArg(stripI(div.getRhs()))) {
+          pageVal = div.getResult();
+          pageBlockSize = stripI(div.getRhs());
+        }
+      } else if (auto div = dyn_cast<arith::DivSIOp>(op)) {
+        if (stripI(div.getLhs()) == tIv && isFuncArg(stripI(div.getRhs()))) {
+          pageVal = div.getResult();
+          pageBlockSize = stripI(div.getRhs());
+        }
+      }
+    });
+    if (!pageVal || !pageBlockSize)
+      return false;
+    scoreLoop.walk([&](arith::SubIOp sub) {
+      if (!offVal && stripI(sub.getLhs()) == tIv &&
+          MatrixStateRecurrence::dependsOnValue(sub.getRhs(), pageVal))
+        offVal = sub.getResult();
+    });
+    scoreLoop.walk([&](memref::LoadOp ld) {
+      if (!blockTables && isFuncArg(ld.getMemref())) {
+        Type et = ld.getType();
+        if ((et.isInteger(32) || et.isInteger(64)) &&
+            MatrixStateRecurrence::dependsOnValue(ld.getIndices()[0], pageVal)) {
+          blockTables = ld.getMemref();
+          physVal = ld.getResult();
+          btBatchStride = findMulPartner(ld.getIndices()[0], [&](Value v) {
+            return !MatrixStateRecurrence::dependsOnValue(v, pageVal);
+          });
+        }
+      }
+    });
+    if (!blockTables || !physVal || !btBatchStride || !offVal)
+      return false;
+
+    // Inner dot loop in scoreLoop -> qMem, kMem, strides, kvHeadVal.
+    scf::ForOp dotLoop;
+    scoreLoop.walk([&](scf::ForOp sf) {
+      if (sf != scoreLoop && stripI(sf.getUpperBound()) == headSize)
+        dotLoop = sf;
+    });
+    if (!dotLoop)
+      return false;
+    dotLoop.walk([&](memref::LoadOp ld) {
+      if (!isFuncArg(ld.getMemref()))
+        return;
+      Value idx = ld.getIndices()[0];
+      if (!kMem && MatrixStateRecurrence::dependsOnValue(idx, physVal)) {
+        kMem = ld.getMemref();
+        kBatchStride = findMulPartner(idx, [&](Value v) {
+          return MatrixStateRecurrence::dependsOnValue(v, physVal);
+        });
+        kRowStride = findMulPartner(idx, [&](Value v) {
+          return MatrixStateRecurrence::dependsOnValue(v, offVal);
+        });
+        SmallVector<Value, 8> ts;
+        MatrixStateRecurrence::collectAddTerms(idx, ts);
+        for (Value tm : ts) {
+          if (auto m = stripI(tm).getDefiningOp<arith::MulIOp>()) {
+            Value a = stripI(m.getLhs()), b = stripI(m.getRhs());
+            if (isFuncArg(b) && b != kBatchStride && b != kRowStride &&
+                !MatrixStateRecurrence::dependsOnValue(a, tIv)) {
+              kvHeadVal = a;
+              kHeadStride = b;
+            } else if (isFuncArg(a) && a != kBatchStride && a != kRowStride &&
+                       !MatrixStateRecurrence::dependsOnValue(b, tIv)) {
+              kvHeadVal = b;
+              kHeadStride = a;
+            }
+          }
+        }
+      } else if (!qMem && ld.getMemref() != kMem) {
+        qMem = ld.getMemref();
+        qStride = findMulPartner(idx,
+                                 [](Value v) { return isBlockDim(v, "X"); });
+        qHeadStride = findMulPartner(idx,
+                                     [](Value v) { return isBlockDim(v, "Y"); });
+      }
+    });
+    if (!qMem || !kMem || !qStride || !qHeadStride || !kBatchStride ||
+        !kRowStride || !kHeadStride || !kvHeadVal)
+      return false;
+
+    // Extract numHeads, numKvHeads from `kvHead = taskIdY / (numHeads / numKvHeads)`.
+    auto parseGqaDiv = [&](Value v) {
+      Operation *d = stripI(v).getDefiningOp();
+      if (!d || !isa<arith::DivUIOp, arith::DivSIOp>(d))
+        return;
+      Value denom = stripI(d->getOperand(1));
+      if (Operation *d2 = denom.getDefiningOp();
+          d2 && isa<arith::DivUIOp, arith::DivSIOp>(d2)) {
+        Value a = stripI(d2->getOperand(0)), b = stripI(d2->getOperand(1));
+        if (isFuncArg(a) && isFuncArg(b)) {
+          numHeads = a;
+          numKvHeads = b;
+        }
+      }
+    };
+    parseGqaDiv(kvHeadVal);
+    if (!numHeads || !numKvHeads)
+      return false;
+
+    // Extract scaleVal (f32 arg multiplying dotLoop result).
+    scoreLoop.walk([&](emitc::MulOp mul) {
+      if (scaleVal)
+        return;
+      Value a = mul->getOperand(0), b = mul->getOperand(1);
+      if (isFuncArg(a) && a.getType().isF32())
+        scaleVal = a;
+      else if (isFuncArg(b) && b.getType().isF32())
+        scaleVal = b;
+    });
+    if (!scaleVal)
+      return false;
+
+    // 3. Parse pvLoop -> vMem, vBatchStride, vRowStride, vHeadStride.
+    Value pvT = pvLoop.getInductionVar();
+    Value pvPage, pvOff, pvPhys;
+    pvLoop.walk([&](Operation *op) {
+      if (auto div = dyn_cast<arith::DivUIOp>(op)) {
+        if (stripI(div.getLhs()) == pvT &&
+            stripI(div.getRhs()) == pageBlockSize)
+          pvPage = div.getResult();
+      } else if (auto div = dyn_cast<arith::DivSIOp>(op)) {
+        if (stripI(div.getLhs()) == pvT &&
+            stripI(div.getRhs()) == pageBlockSize)
+          pvPage = div.getResult();
+      }
+    });
+    pvLoop.walk([&](arith::SubIOp sub) {
+      if (!pvOff && pvPage && stripI(sub.getLhs()) == pvT &&
+          MatrixStateRecurrence::dependsOnValue(sub.getRhs(), pvPage))
+        pvOff = sub.getResult();
+    });
+    pvLoop.walk([&](memref::LoadOp ld) {
+      if (!pvPhys && ld.getMemref() == blockTables)
+        pvPhys = ld.getResult();
+    });
+    pvLoop.walk([&](memref::LoadOp ld) {
+      if (!vMem && isFuncArg(ld.getMemref()) && ld.getMemref() != qMem &&
+          ld.getMemref() != kMem && ld.getMemref() != blockTables &&
+          cast<MemRefType>(ld.getMemref().getType()).getElementType() ==
+              elemTy) {
+        Value idx = ld.getIndices()[0];
+        vMem = ld.getMemref();
+        vBatchStride = findMulPartner(idx, [&](Value v) {
+          return pvPhys && MatrixStateRecurrence::dependsOnValue(v, pvPhys);
+        });
+        vRowStride = findMulPartner(idx, [&](Value v) {
+          return pvOff && MatrixStateRecurrence::dependsOnValue(v, pvOff);
+        });
+        vHeadStride = findMulPartner(idx, [&](Value v) {
+          return MatrixStateRecurrence::dependsOnValue(v, kvHeadVal);
+        });
+      }
+    });
+    if (!vMem || !vBatchStride || !vRowStride || !vHeadStride)
+      return false;
+
+    // 4. Extract cuSeqlensQ, numSeqs, totalKvLens, lenStride, alibiSlopes.
+    fn.walk([&](scf::WhileOp wh) {
+      if (cuSeqlensQ)
+        return;
+      wh.walk([&](memref::LoadOp ld) {
+        if (!cuSeqlensQ && isFuncArg(ld.getMemref()) &&
+            ld.getMemref() != blockTables) {
+          Type et = ld.getType();
+          if (et.isInteger(32) || et.isInteger(64))
+            cuSeqlensQ = ld.getMemref();
+        }
+      });
+    });
+    fn.walk([&](memref::LoadOp ld) {
+      if (!isFuncArg(ld.getMemref()))
+        return;
+      Type et = ld.getType();
+      if (!totalKvLens && (et.isInteger(32) || et.isInteger(64)) &&
+          ld.getMemref() != blockTables && ld.getMemref() != cuSeqlensQ) {
+        totalKvLens = ld.getMemref();
+        lenStride = findMulPartner(ld.getIndices()[0],
+                                   [](Value) { return true; });
+      }
+      if (!alibiSlopes && et.isF32() && ld.getMemref() != qMem &&
+          ld.getMemref() != kMem && ld.getMemref() != vMem &&
+          ld.getMemref() != outMem && isBlockDim(ld.getIndices()[0], "Y")) {
+        alibiSlopes = ld.getMemref();
+      }
+    });
+    // numSeqs: integer arg compared with 0 right before binary search (and added with -1).
+    fn.walk([&](arith::AddIOp add) {
+      if (numSeqs)
+        return;
+      APInt c;
+      if (matchPattern(add.getRhs(), m_ConstantInt(&c)) && c.isAllOnes() &&
+          isFuncArg(stripI(add.getLhs())))
+        numSeqs = stripI(add.getLhs());
+    });
+    return cuSeqlensQ && totalKvLens && lenStride && numSeqs && alibiSlopes;
+  }
+
+  void emit(CppEmitter &e) const {
+    auto &os = e.ostream();
+    auto nm = [&](Value v) { return e.getOrCreateName(v); };
+    const bool isF32 = elemTy.isF32();
+    const bool isF16 = elemTy.isF16();
+    const char *cType = isF32 ? "float" : (isF16 ? "__half" : "__bang_bfloat16");
+    const char *nramType = isF32 ? "float" : (isF16 ? "half" : "__bang_bfloat16");
+    const char *toF32 = isF16 ? "__bang_half2float" : "__bang_bfloat162float";
+    const char *fromF32 = isF16 ? "__bang_float2half" : "__bang_float2bfloat16";
+
+    os << "{\n";
+    os.indent();
+    os << "const size_t _pa_H = (size_t)" << nm(headSize) << ";\n"
+       << "const size_t _pa_pbs = (size_t)" << nm(pageBlockSize) << ";\n"
+       << "const bool _pa_fast = (_pa_H > 0 && _pa_H <= 256 && ((_pa_H & 63) == 0)) &&\n"
+       << "    (_pa_pbs > 0 && _pa_pbs <= 64) &&\n"
+       << "    (" << nm(kRowStride) << " == (int64_t)_pa_H && "
+       << nm(vRowStride) << " == (int64_t)_pa_H) &&\n"
+       << "    (" << nm(numHeads) << " > 0 && " << nm(numKvHeads) << " > 0);\n"
+       << "if (_pa_fast) {\n";
+    os.indent();
+    os << "const size_t _pa_gtok0 = (size_t)taskIdX;\n"
+       << "const size_t _pa_nh = (size_t)" << nm(numHeads) << ";\n"
+       << "const size_t _pa_nkv = (size_t)" << nm(numKvHeads) << ";\n"
+       << "const size_t _pa_gqa = _pa_nh / _pa_nkv;\n"
+       << "const bool _pa_seq_direct = (" << nm(cuSeqlensQ)
+       << " != nullptr) && ((size_t)taskDimX == (size_t)" << nm(numSeqs) << ");\n"
+       << "const size_t _pa_hpt = (_pa_seq_direct && (size_t)taskDimY < _pa_nh && (_pa_nh % (size_t)taskDimY == 0)) ? (_pa_nh / (size_t)taskDimY) : 1UL;\n"
+       << "const size_t _pa_hbase = (size_t)taskIdY * _pa_hpt;\n"
+       << "if (_pa_hbase >= _pa_nh) return;\n"
+       << "size_t _pa_grp = 1;\n"
+       << "if (!_pa_seq_direct && (size_t)taskDimY >= _pa_nh && _pa_gqa > 1 && (_pa_nh % _pa_gqa == 0)) {\n"
+       << "  const size_t _pa_kv_tasks = (size_t)taskDimX * _pa_nkv;\n"
+       << "  if (_pa_kv_tasks >= 16) _pa_grp = _pa_gqa;\n"
+       << "  else if (_pa_kv_tasks * 2 >= 16 && (_pa_gqa % 2 == 0)) _pa_grp = _pa_gqa / 2;\n"
+       << "  else if (_pa_kv_tasks * 4 >= 16 && (_pa_gqa % 4 == 0)) _pa_grp = _pa_gqa / 4;\n"
+       << "  if (_pa_grp > 8 || (_pa_grp * _pa_H > 1024)) _pa_grp = 1;\n"
+       << "}\n"
+       << "if ((_pa_hbase % _pa_grp) != 0) return;\n"
+       << "size_t _pa_seq = _pa_gtok0, _pa_qtok_begin = 0, _pa_qtok_end = 1, _pa_qlen = 1, _pa_seq_tok0 = _pa_gtok0;\n"
+       << "if (" << nm(cuSeqlensQ) << " != nullptr) {\n"
+       << "  if (_pa_seq_direct) {\n"
+       << "    _pa_seq = _pa_gtok0;\n"
+       << "    _pa_seq_tok0 = (size_t)" << nm(cuSeqlensQ) << "[_pa_seq];\n"
+       << "    _pa_qlen = (size_t)(" << nm(cuSeqlensQ) << "[_pa_seq + 1] - "
+       << nm(cuSeqlensQ) << "[_pa_seq]);\n"
+       << "    _pa_qtok_begin = 0;\n"
+       << "    _pa_qtok_end = _pa_qlen;\n"
+       << "  } else {\n"
+       << "    size_t _lo = 0, _hi = (" << nm(numSeqs)
+       << " == 0) ? 0 : (size_t)(" << nm(numSeqs) << " - 1);\n"
+       << "    _pa_seq = 0;\n"
+       << "    while (_lo <= _hi) {\n"
+       << "      size_t _mid = (_lo + _hi) >> 1;\n"
+       << "      size_t _st = (size_t)" << nm(cuSeqlensQ) << "[_mid];\n"
+       << "      size_t _en = (size_t)" << nm(cuSeqlensQ) << "[_mid + 1];\n"
+       << "      if (_pa_gtok0 >= _st && _pa_gtok0 < _en) { _pa_seq = _mid; break; }\n"
+       << "      else if (_pa_gtok0 < _st) { if (_mid == 0) break; _hi = _mid - 1; }\n"
+       << "      else { _lo = _mid + 1; }\n"
+       << "    }\n"
+       << "    _pa_seq_tok0 = (size_t)" << nm(cuSeqlensQ) << "[_pa_seq];\n"
+       << "    _pa_qtok_begin = _pa_gtok0 - _pa_seq_tok0;\n"
+       << "    _pa_qlen = (size_t)(" << nm(cuSeqlensQ) << "[_pa_seq + 1] - "
+       << nm(cuSeqlensQ) << "[_pa_seq]);\n"
+       << "    _pa_qtok_end = _pa_qtok_begin + 1;\n"
+       << "  }\n"
+       << "}\n"
+       << "const bool _pa_qmode = _pa_seq_direct || ((" << nm(cuSeqlensQ)
+       << " != nullptr) && (_pa_grp == 1) && ((size_t)taskDimX > 1) && (_pa_qlen > 1));\n"
+       << "const size_t _pa_qgrp = (_pa_H <= 128) ? 16UL : 4UL;\n"
+       << "if (_pa_qmode && !_pa_seq_direct) {\n"
+       << "  if ((_pa_qtok_begin % _pa_qgrp) != 0) return;\n"
+       << "  _pa_qtok_end = _pa_qtok_begin + _pa_qgrp;\n"
+       << "  if (_pa_qtok_end > _pa_qlen) _pa_qtok_end = _pa_qlen;\n"
+       << "}\n"
+       << "const size_t _pa_tot_kv = (size_t)" << nm(totalKvLens)
+       << "[_pa_seq * (size_t)" << nm(lenStride) << "];\n"
+       << "const auto *_pa_bt = " << nm(blockTables) << " + (int64_t)_pa_seq * "
+       << nm(btBatchStride) << ";\n"
+       << "__nram__ float _pa_qf[2048], _pa_acc[2048];\n"
+       << "__nram__ float _pa_sc[16 * 128], _pa_pr[16 * 128], _pa_pk64[64];\n"
+       << "__nram__ float _pa_neg[128], _pa_zero[128];\n"
+       << "__wram__ float _pa_wb[123904];\n"
+       << "float _pa_rmax[16], _pa_rsum[16], _pa_alibi[16];\n";
+    if (isF32)
+      os << "__nram__ float _pa_kbuf[2][8192], _pa_vbuf[2][8192], _pa_vt[8192];\n";
+    else
+      os << "__nram__ float _pa_kvf[16384];\n__nram__ " << nramType
+         << " _pa_kbuf[2][16384], _pa_vbuf[2][16384];\n";
+    os << "__bang_write_value(_pa_neg, 128, -3.4e38f);\n"
+       << "__bang_write_value(_pa_zero, 128, 0.0f);\n"
+       << "for (size_t _pa_hi = 0; _pa_hi < _pa_hpt; ++_pa_hi) {\n";
+    os.indent();
+    os << "const size_t _pa_head0 = _pa_hbase + _pa_hi;\n"
+       << "const size_t _pa_kv_head = _pa_head0 / _pa_gqa;\n"
+       << "const int64_t _pa_kh_off = (int64_t)_pa_kv_head * " << nm(kHeadStride)
+       << ";\n"
+       << "const int64_t _pa_vh_off = (int64_t)_pa_kv_head * " << nm(vHeadStride)
+       << ";\n"
+       << "for (size_t _pa_qtok = _pa_qtok_begin; _pa_qtok < _pa_qtok_end; _pa_qtok += _pa_qgrp) {\n";
+    os.indent();
+    os << "const size_t _pa_gtok = _pa_seq_tok0 + _pa_qtok;\n"
+       << "size_t _pa_M = _pa_grp;\n"
+       << "if (_pa_qmode) {\n"
+       << "  _pa_M = _pa_qtok_end - _pa_qtok;\n"
+       << "  if (_pa_M > _pa_qgrp) _pa_M = _pa_qgrp;\n"
+       << "}\n"
+       << "const size_t _pa_causal = (_pa_tot_kv - _pa_qlen) + _pa_qtok;\n"
+       << "const size_t _pa_total_t = _pa_causal + (_pa_qmode ? _pa_M : 1UL);\n"
+       << "const float _pa_ah0 = (" << nm(alibiSlopes) << " == nullptr) ? 0.0f : "
+       << nm(alibiSlopes) << "[_pa_head0];\n"
+       << "for (size_t _g = 0; _g < _pa_M; ++_g) {\n"
+       << "  _pa_alibi[_g] = _pa_qmode ? _pa_ah0 : ((" << nm(alibiSlopes)
+       << " == nullptr) ? 0.0f : " << nm(alibiSlopes) << "[_pa_head0 + _g]);\n"
+       << "  _pa_rmax[_g] = -INFINITY;\n"
+       << "  _pa_rsum[_g] = 0.0f;\n"
+       << "}\n"
+       << "if (_pa_qmode && _pa_M > 1 && " << nm(qStride) << " > 0 && "
+       << nm(qStride) << " * (int64_t)sizeof(" << nramType
+       << ") <= 0x1fffffff) {\n"
+       << "  const " << cType << " *_q0 = " << nm(qMem)
+       << " + (int64_t)_pa_gtok * " << nm(qStride) << " + (int64_t)_pa_head0 * "
+       << nm(qHeadStride) << ";\n";
+    if (isF32)
+      os << "  __memcpy(_pa_qf, _q0, (uint32_t)(_pa_H * sizeof(float)), GDRAM2NRAM, (uint32_t)(_pa_H * sizeof(float)), (int32_t)("
+         << nm(qStride) << " * (int64_t)sizeof(float)), (uint32_t)(_pa_M - 1));\n";
+    else
+      os << "  __memcpy(_pa_kbuf[0], _q0, (uint32_t)(_pa_H * sizeof(" << nramType
+         << ")), GDRAM2NRAM, (uint32_t)(_pa_H * sizeof(" << nramType
+         << ")), (int32_t)(" << nm(qStride) << " * (int64_t)sizeof(" << nramType
+         << ")), (uint32_t)(_pa_M - 1));\n  " << toF32
+         << "(_pa_qf, _pa_kbuf[0], (uint32_t)(_pa_M * _pa_H));\n";
+    os << "} else {\n"
+       << "  for (size_t _g = 0; _g < _pa_M; ++_g) {\n"
+       << "    const size_t _tok_g = _pa_qmode ? (_pa_gtok + _g) : _pa_gtok;\n"
+       << "    const size_t _hd = _pa_qmode ? _pa_head0 : (_pa_head0 + _g);\n"
+       << "    const " << cType << " *_qv = " << nm(qMem)
+       << " + (int64_t)_tok_g * " << nm(qStride) << " + (int64_t)_hd * "
+       << nm(qHeadStride) << ";\n";
+    if (isF32)
+      os << "    __memcpy(_pa_qf + _g * _pa_H, _qv, _pa_H * sizeof(float), GDRAM2NRAM);\n";
+    else
+      os << "    __memcpy(_pa_kbuf[0], _qv, _pa_H * sizeof(" << nramType
+         << "), GDRAM2NRAM);\n    " << toF32
+         << "(_pa_qf + _g * _pa_H, _pa_kbuf[0], (uint32_t)_pa_H);\n";
+    os << "  }\n"
+       << "}\n"
+       << "__bang_mul_scalar(_pa_qf, _pa_qf, " << nm(scaleVal)
+       << ", (uint32_t)(_pa_M * _pa_H));\n"
+       << "__bang_write_value(_pa_acc, (uint32_t)(_pa_M * _pa_H), 0.0f);\n"
+       << "size_t _pa_max_toks = "
+       << (isF32 ? "(_pa_H <= 128) ? 64UL : 32UL" : "(_pa_H <= 128) ? 128UL : 64UL")
+       << ";\n"
+       << "if (_pa_H <= 128 && _pa_total_t <= 64 && _pa_max_toks > 64) _pa_max_toks = 64UL;\n"
+       << "size_t _pa_max_pages = _pa_max_toks / _pa_pbs;\n"
+       << "if (_pa_max_pages == 0) _pa_max_pages = 1;\n"
+       << "const size_t _pa_num_pages = (_pa_total_t + _pa_pbs - 1) / _pa_pbs;\n"
+       << "size_t _pa_cur_toks = 0;\n"
+       << "if (_pa_num_pages > 0) {\n"
+       << "  size_t _p1_0 = _pa_max_pages; if (_p1_0 > _pa_num_pages) _p1_0 = _pa_num_pages;\n"
+       << "  for (size_t _p = 0; _p < _p1_0; ++_p) {\n"
+       << "    const int64_t _phys = (int64_t)_pa_bt[_p];\n"
+       << "    size_t _ntok = _pa_total_t - _p * _pa_pbs; if (_ntok > _pa_pbs) _ntok = _pa_pbs;\n"
+       << "    const size_t _bytes = _ntok * _pa_H * sizeof(" << nramType << ");\n"
+       << "    __memcpy_async(_pa_kbuf[0] + _pa_cur_toks * _pa_H, " << nm(kMem)
+       << " + _phys * " << nm(kBatchStride)
+       << " + _pa_kh_off, (uint32_t)_bytes, GDRAM2NRAM);\n"
+       << "    __memcpy_async(_pa_vbuf[0] + _pa_cur_toks * _pa_H, " << nm(vMem)
+       << " + _phys * " << nm(vBatchStride)
+       << " + _pa_vh_off, (uint32_t)_bytes, GDRAM2NRAM);\n"
+       << "    _pa_cur_toks += _ntok;\n"
+       << "  }\n"
+       << "}\n"
+       << "int _pa_slot = 0;\n"
+       << "for (size_t _p0 = 0; _p0 < _pa_num_pages; _p0 += _pa_max_pages) {\n";
+    os.indent();
+    os << "const size_t _p1 = (_p0 + _pa_max_pages < _pa_num_pages) ? (_p0 + _pa_max_pages) : _pa_num_pages;\n"
+       << "const size_t _chunk_t0 = _p0 * _pa_pbs;\n"
+       << "const size_t _tok_off = _pa_cur_toks;\n"
+       << "__sync_io();\n"
+       << "size_t _pa_nxt_toks = 0;\n"
+       << "if (_p1 < _pa_num_pages) {\n"
+       << "  const int _nxt = _pa_slot ^ 1;\n"
+       << "  size_t _p2 = _p1 + _pa_max_pages; if (_p2 > _pa_num_pages) _p2 = _pa_num_pages;\n"
+       << "  __sync_compute();\n"
+       << "  for (size_t _p = _p1; _p < _p2; ++_p) {\n"
+       << "    const int64_t _phys = (int64_t)_pa_bt[_p];\n"
+       << "    size_t _ntok = _pa_total_t - _p * _pa_pbs; if (_ntok > _pa_pbs) _ntok = _pa_pbs;\n"
+       << "    const size_t _bytes = _ntok * _pa_H * sizeof(" << nramType << ");\n"
+       << "    __memcpy_async(_pa_kbuf[_nxt] + _pa_nxt_toks * _pa_H, " << nm(kMem)
+       << " + _phys * " << nm(kBatchStride)
+       << " + _pa_kh_off, (uint32_t)_bytes, GDRAM2NRAM);\n"
+       << "    __memcpy_async(_pa_vbuf[_nxt] + _pa_nxt_toks * _pa_H, " << nm(vMem)
+       << " + _phys * " << nm(vBatchStride)
+       << " + _pa_vh_off, (uint32_t)_bytes, GDRAM2NRAM);\n"
+       << "    _pa_nxt_toks += _ntok;\n"
+       << "  }\n"
+       << "}\n";
+    if (isF32) {
+      os << "float *_pa_kf_cur = _pa_kbuf[_pa_slot];\n"
+         << "float *_pa_vf_cur = _pa_vbuf[_pa_slot];\n"
+         << "if (_tok_off < _pa_max_toks) {\n"
+         << "  __bang_write_value(_pa_kf_cur + _tok_off * _pa_H, (uint32_t)((_pa_max_toks - _tok_off) * _pa_H), 0.0f);\n"
+         << "  __bang_write_value(_pa_vf_cur + _tok_off * _pa_H, (uint32_t)((_pa_max_toks - _tok_off) * _pa_H), 0.0f);\n"
+         << "}\n"
+         << "__bang_reshape_filter(_pa_wb, _pa_kf_cur, (uint32_t)_pa_max_toks, 1, 1, (uint32_t)_pa_H, NRAM2WRAM);\n"
+         << "__sync_move();\n"
+         << "__bang_matmul(_pa_sc, _pa_qf, _pa_wb, (uint32_t)_pa_M, (uint32_t)_pa_H, (uint32_t)_pa_max_toks);\n";
+    } else {
+      os << toF32
+         << "(_pa_kvf, _pa_kbuf[_pa_slot], (uint32_t)(_tok_off * _pa_H));\n"
+         << "if (_tok_off < _pa_max_toks) {\n"
+         << "  __bang_write_value(_pa_kvf + _tok_off * _pa_H, (uint32_t)((_pa_max_toks - _tok_off) * _pa_H), 0.0f);\n"
+         << "}\n"
+         << "__bang_reshape_filter(_pa_wb, _pa_kvf, (uint32_t)_pa_max_toks, 1, 1, (uint32_t)_pa_H, NRAM2WRAM);\n"
+         << "__sync_move();\n"
+         << "__bang_matmul(_pa_sc, _pa_qf, _pa_wb, (uint32_t)_pa_M, (uint32_t)_pa_H, (uint32_t)_pa_max_toks);\n";
+    }
+    os << "for (size_t _g = 0; _g < _pa_M; ++_g) {\n";
+    os.indent();
+    os << "float *_scg = _pa_sc + _g * _pa_max_toks;\n"
+       << "float *_prg = _pa_pr + _g * _pa_max_toks;\n"
+       << "float *_accg = _pa_acc + _g * _pa_H;\n"
+       << "const size_t _pa_causal_g = _pa_causal + (_pa_qmode ? _g : 0UL);\n"
+       << "if (_chunk_t0 > _pa_causal_g) {\n"
+       << "  __bang_write_value(_prg, (uint32_t)_pa_max_toks, 0.0f);\n"
+       << "  continue;\n"
+       << "}\n"
+       << "size_t _valid_g = _pa_causal_g - _chunk_t0 + 1;\n"
+       << "if (_valid_g > _tok_off) _valid_g = _tok_off;\n"
+       << "if (_pa_alibi[_g] != 0.0f) {\n"
+       << "  const float _sl = _pa_alibi[_g];\n"
+       << "  for (size_t _i = 0; _i < _valid_g; ++_i) _scg[_i] += _sl * -(float)(_pa_causal_g - (_chunk_t0 + _i));\n"
+       << "}\n"
+       << "if (_valid_g < _pa_max_toks) __memcpy(_scg + _valid_g, _pa_neg, (_pa_max_toks - _valid_g) * sizeof(float), NRAM2NRAM);\n"
+       << "__bang_argmax(_pa_pk64, _scg, (uint32_t)_pa_max_toks);\n"
+       << "const float _cmax = _pa_pk64[0];\n"
+       << "const float _nmax = (_cmax > _pa_rmax[_g]) ? _cmax : _pa_rmax[_g];\n"
+       << "const float _rescale = (_pa_rmax[_g] == -INFINITY) ? 0.0f : __cn_scalar_exp_f32(_pa_rmax[_g] - _nmax);\n"
+       << "__bang_sub_scalar(_scg, _scg, _nmax, (uint32_t)_pa_max_toks);\n"
+       << "__bang_maximum_scalar(_scg, _scg, -80.0f, (uint32_t)_pa_max_toks);\n"
+       << "__bang_active_exp_less_0(_prg, _scg, (uint32_t)_pa_max_toks);\n"
+       << "if (_valid_g < _pa_max_toks) __memcpy(_prg + _valid_g, _pa_zero, (_pa_max_toks - _valid_g) * sizeof(float), NRAM2NRAM);\n"
+       << "const float _csum = __bang_sum(_prg, (uint32_t)_pa_max_toks);\n"
+       << "_pa_rsum[_g] = _pa_rsum[_g] * _rescale + _csum;\n"
+       << "_pa_rmax[_g] = _nmax;\n"
+       << "if (_rescale != 1.0f && _rescale != 0.0f) __bang_mul_scalar(_accg, _accg, _rescale, (uint32_t)_pa_H);\n";
+    os.unindent() << "}\n";
+    if (isF32) {
+      os << "__bang_transpose(_pa_vt, _pa_vf_cur, (uint32_t)_pa_max_toks, (uint32_t)_pa_H);\n"
+         << "__bang_reshape_filter(_pa_wb, _pa_vt, (uint32_t)_pa_H, 1, 1, (uint32_t)_pa_max_toks, NRAM2WRAM);\n"
+         << "__sync_move();\n"
+         << "__bang_matmul(_pa_vt, _pa_pr, _pa_wb, (uint32_t)_pa_M, (uint32_t)_pa_max_toks, (uint32_t)_pa_H);\n"
+         << "__bang_add(_pa_acc, _pa_acc, _pa_vt, (uint32_t)(_pa_M * _pa_H));\n";
+    } else {
+      os << "if (_tok_off < _pa_max_toks) {\n"
+         << "  __bang_write_value((uint16_t*)_pa_vbuf[_pa_slot] + _tok_off * _pa_H, (uint32_t)((_pa_max_toks - _tok_off) * _pa_H), (uint16_t)0);\n"
+         << "}\n"
+         << "__bang_transpose(_pa_kbuf[_pa_slot], _pa_vbuf[_pa_slot], (uint32_t)_pa_max_toks, (uint32_t)_pa_H);\n"
+         << toF32
+         << "(_pa_kvf, _pa_kbuf[_pa_slot], (uint32_t)(_pa_max_toks * _pa_H));\n"
+         << "__bang_reshape_filter(_pa_wb, _pa_kvf, (uint32_t)_pa_H, 1, 1, (uint32_t)_pa_max_toks, NRAM2WRAM);\n"
+         << "__sync_move();\n"
+         << "__bang_matmul(_pa_kvf, _pa_pr, _pa_wb, (uint32_t)_pa_M, (uint32_t)_pa_max_toks, (uint32_t)_pa_H);\n"
+         << "__bang_add(_pa_acc, _pa_acc, _pa_kvf, (uint32_t)(_pa_M * _pa_H));\n";
+    }
+    os << "_pa_cur_toks = _pa_nxt_toks;\n"
+       << "_pa_slot ^= 1;\n";
+    os.unindent() << "}\n"
+       << "for (size_t _g = 0; _g < _pa_M; ++_g) {\n"
+       << "  const float _inv = 1.0f / (_pa_rsum[_g] + 1.0e-6f);\n"
+       << "  __bang_mul_scalar(_pa_acc + _g * _pa_H, _pa_acc + _g * _pa_H, _inv, (uint32_t)_pa_H);\n"
+       << "}\n"
+       << "if (_pa_qmode && _pa_M > 1 && " << nm(oStride) << " > 0 && "
+       << nm(oStride) << " * (int64_t)sizeof(" << nramType
+       << ") <= 0x1fffffff) {\n"
+       << "  " << cType << " *_o0 = " << nm(outMem) << " + (int64_t)_pa_gtok * "
+       << nm(oStride) << " + (int64_t)_pa_head0 * " << nm(oHeadStride) << ";\n";
+    if (isF32)
+      os << "  __memcpy(_o0, _pa_acc, (uint32_t)(_pa_H * sizeof(float)), NRAM2GDRAM, (uint32_t)("
+         << nm(oStride)
+         << " * (int64_t)sizeof(float)), (uint32_t)(_pa_H * sizeof(float)), (uint32_t)(_pa_M - 1));\n";
+    else
+      os << "  " << fromF32
+         << "(_pa_kbuf[0], _pa_acc, (uint32_t)(_pa_M * _pa_H));\n"
+         << "  __memcpy(_o0, _pa_kbuf[0], (uint32_t)(_pa_H * sizeof(" << nramType
+         << ")), NRAM2GDRAM, (uint32_t)(" << nm(oStride)
+         << " * (int64_t)sizeof(" << nramType << ")), (uint32_t)(_pa_H * sizeof("
+         << nramType << ")), (uint32_t)(_pa_M - 1));\n";
+    os << "} else {\n"
+       << "  for (size_t _g = 0; _g < _pa_M; ++_g) {\n"
+       << "    const size_t _tok_g = _pa_qmode ? (_pa_gtok + _g) : _pa_gtok;\n"
+       << "    const size_t _hd = _pa_qmode ? _pa_head0 : (_pa_head0 + _g);\n"
+       << "    " << cType << " *_outp = " << nm(outMem)
+       << " + (int64_t)_tok_g * " << nm(oStride) << " + (int64_t)_hd * "
+       << nm(oHeadStride) << ";\n";
+    if (isF32)
+      os << "    __memcpy(_outp, _pa_acc + _g * _pa_H, _pa_H * sizeof(float), NRAM2GDRAM);\n";
+    else
+      os << "    " << fromF32
+         << "(_pa_kbuf[0], _pa_acc + _g * _pa_H, (uint32_t)_pa_H);\n"
+         << "    __memcpy(_outp, _pa_kbuf[0], _pa_H * sizeof(" << nramType
+         << "), NRAM2GDRAM);\n";
+    os << "  }\n"
+       << "}\n";
+    os.unindent() << "}\n";
+    os.unindent() << "}\n"
+       << "return;\n";
+    os.unindent() << "}\n";
+    os.unindent() << "}\n";
+  }
+};
+
+// ============================================================================
+// Pass 5C: BlockLocalAttentionMatmul
+// General IR-driven 3-D block local+history attention matmul pass.
+// Recognizes BlockId(X,Y,Z) kernels performing L2-normalized Q/K, dual
+// dot-products Q@State^T and Q@K^T, row softmax with log(valid_bs/ref_bs)
+// history bucket, and W@V value matmul via WRAM __bang_matmul.
+// Extracts all memrefs, strides, sizes, and per-head scalar buffers purely
+// from the MLIR SSA graph.
+// ============================================================================
+struct BlockLocalAttentionMatmul {
+  Value qMem, kMem, vMem, stateMem, indicesMem, validMem, outMem;
+  Value lsMem, hbMem, hcMem;
+  Value lsDtype, hbDtype, hcDtype;
+  Value qStrideT, qStrideH, qStrideK;
+  Value kStrideT, kStrideH, kStrideK;
+  Value vStrideT, vStrideH, vStrideV;
+  Value stSlotStride, stHStride, stVStride, stKStride;
+  Value outStrideT, outStrideH, outStrideV;
+  Value scaleVal, refBsVal, blockSize, numSlots;
+  Value numQHeads, numKHeads, numVHeads;
+  Type elemTy;
+
+  static Value stripI(Value v) { return GroupedRowTopK::stripInt(v); }
+  static bool isBlockDim(Value v, StringRef d) {
+    auto bid = stripI(v).getDefiningOp<npu::BlockIdOp>();
+    return bid && bid.getDimension() == d;
+  }
+
+  bool match(gpu::GPUFuncOp fn) {
+    bool hasX = false, hasY = false, hasZ = false;
+    fn.walk([&](npu::BlockIdOp bid) {
+      if (bid.getDimension() == "X")
+        hasX = true;
+      else if (bid.getDimension() == "Y")
+        hasY = true;
+      else if (bid.getDimension() == "Z")
+        hasZ = true;
+    });
+    if (!hasX || !hasY || !hasZ)
+      return false;
+
+    auto isFuncArg = [&](Value v) -> bool {
+      auto ba = dyn_cast<BlockArgument>(v);
+      return ba && ba.getOwner() == &fn.getBody().front();
+    };
+
+    // Classify memref args by element type and load/store usage.
+    llvm::DenseMap<Value, bool> hasMemLoad, hasMemStore;
+    fn.walk([&](memref::LoadOp ld) {
+      if (isFuncArg(ld.getMemref()))
+        hasMemLoad[ld.getMemref()] = true;
+    });
+    fn.walk([&](memref::StoreOp st) {
+      if (isFuncArg(st.getMemRef()))
+        hasMemStore[st.getMemRef()] = true;
+    });
+
+    SmallVector<Value, 6> roFloatMems, bytePtrArgs;
+    for (BlockArgument arg : fn.getArguments()) {
+      auto mr = dyn_cast<MemRefType>(arg.getType());
+      if (!mr || mr.getRank() != 1)
+        continue;
+      Type et = mr.getElementType();
+      if (hasMemStore.lookup(arg)) {
+        if (!MatrixStateRecurrence::isFloatElem(et) || outMem)
+          return false;
+        outMem = arg;
+      } else if (et.isInteger(32) || et.isInteger(64)) {
+        if (indicesMem)
+          return false;
+        indicesMem = arg;
+      } else if (et.isInteger(8)) {
+        if (hasMemLoad.lookup(arg)) {
+          if (validMem)
+            return false;
+          validMem = arg;
+        } else {
+          bytePtrArgs.push_back(arg);
+        }
+      } else if (MatrixStateRecurrence::isFloatElem(et) &&
+                 hasMemLoad.lookup(arg)) {
+        roFloatMems.push_back(arg);
+      }
+    }
+    if (!outMem || !indicesMem || !validMem || bytePtrArgs.size() != 3 ||
+        roFloatMems.size() != 4)
+      return false;
+    elemTy = cast<MemRefType>(outMem.getType()).getElementType();
+
+    // Extract indicesLoad (slot), numSlots (slot < numSlots), blockSize (req * blockSize).
+    Value slotVal, reqVal;
+    fn.walk([&](memref::LoadOp ld) {
+      if (!slotVal && ld.getMemref() == indicesMem) {
+        slotVal = ld.getResult();
+        reqVal = stripI(ld.getIndices()[0]);
+      }
+    });
+    if (!slotVal || !reqVal)
+      return false;
+    fn.walk([&](arith::CmpIOp cmp) {
+      if (!numSlots && cmp.getPredicate() == arith::CmpIPredicate::slt &&
+          stripI(cmp.getLhs()) == slotVal && isFuncArg(stripI(cmp.getRhs())))
+        numSlots = stripI(cmp.getRhs());
+    });
+    Value rowBaseVal;
+    fn.walk([&](arith::MulIOp mul) {
+      if (blockSize)
+        return;
+      Value a = stripI(mul.getLhs()), b = stripI(mul.getRhs());
+      if (a == reqVal && isFuncArg(b) && b != numSlots) {
+        blockSize = b;
+        rowBaseVal = mul.getResult();
+      } else if (b == reqVal && isFuncArg(a) && a != numSlots) {
+        blockSize = a;
+        rowBaseVal = mul.getResult();
+      }
+    });
+    if (!numSlots || !blockSize || !rowBaseVal)
+      return false;
+
+    auto findMulArg = [&](Value idx,
+                          llvm::function_ref<bool(Value)> pred) -> Value {
+      SmallVector<Value, 12> terms;
+      MatrixStateRecurrence::collectAddTerms(idx, terms);
+      for (Value tm : terms) {
+        if (auto m = stripI(tm).getDefiningOp<arith::MulIOp>()) {
+          Value a = stripI(m.getLhs()), b = stripI(m.getRhs());
+          if (pred(a) && isFuncArg(b))
+            return b;
+          if (pred(b) && isFuncArg(a))
+            return a;
+        }
+      }
+      return Value();
+    };
+
+    // Extract outMem strides from the inactive-request zero-store loop!
+    fn.walk([&](memref::StoreOp st) {
+      if (outStrideT || st.getMemRef() != outMem)
+        return;
+      Value idx = st.getIndices()[0];
+      outStrideH = findMulArg(idx, [](Value v) { return isBlockDim(v, "Z"); });
+      outStrideT = findMulArg(idx, [&](Value v) {
+        return v == rowBaseVal ||
+               MatrixStateRecurrence::dependsOnValue(v, rowBaseVal);
+      });
+      outStrideV = findMulArg(idx, [](Value v) {
+        return MatrixStateRecurrence::dependsOnValue(v, Value()) ||
+               !isBlockDim(v, "Z");
+      });
+      // Refine outStrideV: the multiplier of `(v0 + ...)` depending on BlockId(X).
+      outStrideV = findMulArg(idx, [&](Value v) {
+        SmallVector<Value, 8> wl = {v};
+        llvm::DenseSet<Value> vis;
+        while (!wl.empty()) {
+          Value x = wl.pop_back_val();
+          if (!vis.insert(x).second)
+            continue;
+          if (isBlockDim(x, "X"))
+            return true;
+          if (Operation *d = x.getDefiningOp())
+            if (isa<arith::AddIOp, arith::MulIOp, arith::IndexCastOp,
+                    emitc::CastOp, arith::ExtSIOp>(d))
+              for (Value o : d->getOperands())
+                wl.push_back(o);
+        }
+        return false;
+      });
+    });
+    if (!outStrideT || !outStrideH || !outStrideV)
+      return false;
+
+    // Collect slotVal and any reload of slotVal from a local NRAM cache memref.
+    SmallVector<Value, 4> slotVals = {slotVal};
+    llvm::DenseSet<Value> slotCaches;
+    fn.walk([&](memref::StoreOp st) {
+      if (st.getValue() == slotVal && !isFuncArg(st.getMemRef()))
+        slotCaches.insert(st.getMemRef());
+    });
+    fn.walk([&](memref::LoadOp ld) {
+      if (slotCaches.contains(ld.getMemref()))
+        slotVals.push_back(ld.getResult());
+    });
+    auto dependsOnSlot = [&](Value v) {
+      for (Value sv : slotVals)
+        if (v == sv || MatrixStateRecurrence::dependsOnValue(v, sv))
+          return true;
+      return false;
+    };
+
+    // Identify stateMem (the float memref indexed by slotVal) and its 4 strides.
+    for (Value m : roFloatMems) {
+      fn.walk([&](memref::LoadOp ld) {
+        if (stateMem || ld.getMemref() != m)
+          return;
+        Value idx = ld.getIndices()[0];
+        if (dependsOnSlot(idx)) {
+          stateMem = m;
+          stSlotStride = findMulArg(idx, dependsOnSlot);
+          stHStride =
+              findMulArg(idx, [](Value v) { return isBlockDim(v, "Z"); });
+          stVStride = findMulArg(idx, [](Value v) {
+            SmallVector<Value, 8> wl = {v};
+            llvm::DenseSet<Value> vis;
+            while (!wl.empty()) {
+              Value x = wl.pop_back_val();
+              if (!vis.insert(x).second)
+                continue;
+              if (isBlockDim(x, "X"))
+                return true;
+              if (Operation *d = x.getDefiningOp())
+                if (isa<arith::AddIOp, arith::MulIOp, arith::IndexCastOp,
+                        emitc::CastOp, arith::ExtSIOp>(d))
+                  for (Value o : d->getOperands())
+                    wl.push_back(o);
+            }
+            return false;
+          });
+          // stKStride: the remaining func-arg multiplier in idx.
+          SmallVector<Value, 12> ts;
+          MatrixStateRecurrence::collectAddTerms(idx, ts);
+          for (Value tm : ts) {
+            if (auto mul = stripI(tm).getDefiningOp<arith::MulIOp>()) {
+              Value a = stripI(mul.getLhs()), b = stripI(mul.getRhs());
+              for (Value cand : {a, b}) {
+                if (isFuncArg(cand) && cand != stSlotStride &&
+                    cand != stHStride && cand != stVStride)
+                  stKStride = cand;
+              }
+            }
+          }
+        }
+      });
+    }
+    if (!stateMem || !stSlotStride || !stHStride || !stVStride || !stKStride)
+      return false;
+
+    // Identify qMem, kMem (in RowNorm 0..4 square-sum loops) and vMem (remaining).
+    auto extractHeadDiv = [&](Value idx, Value hStride, Value &numVH,
+                              Value &numXH) {
+      SmallVector<Value, 12> ts;
+      MatrixStateRecurrence::collectAddTerms(idx, ts);
+      for (Value tm : ts) {
+        if (auto mul = stripI(tm).getDefiningOp<arith::MulIOp>()) {
+          Value a = stripI(mul.getLhs()), b = stripI(mul.getRhs());
+          Value hVal = (b == hStride) ? a : ((a == hStride) ? b : Value());
+          if (!hVal)
+            continue;
+          if (auto d1 = stripI(hVal).getDefiningOp<arith::DivSIOp>()) {
+            if (isBlockDim(d1.getLhs(), "Z")) {
+              if (auto d2 = stripI(d1.getRhs()).getDefiningOp<arith::DivSIOp>()) {
+                if (isFuncArg(stripI(d2.getLhs())) &&
+                    isFuncArg(stripI(d2.getRhs()))) {
+                  numVH = stripI(d2.getLhs());
+                  numXH = stripI(d2.getRhs());
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+
+    for (Value m : roFloatMems) {
+      if (m == stateMem)
+        continue;
+      if (cast<MemRefType>(m.getType()).getElementType() != elemTy)
+        return false;
+      bool inNormLoop = false;
+      memref::LoadOp normLd;
+      fn.walk([&](memref::LoadOp ld) {
+        if (ld.getMemref() != m || normLd)
+          return;
+        if (auto sf = ld->getParentOfType<scf::ForOp>()) {
+          APInt ub;
+          if (matchPattern(sf.getUpperBound(), m_ConstantInt(&ub)) &&
+              ub.getSExtValue() == 4) {
+            bool hasSq = false;
+            sf.walk([&](Operation *sub) {
+              if (isa<emitc::MulOp, arith::MulFOp>(sub) &&
+                  sub->getOperand(0) == sub->getOperand(1))
+                hasSq = true;
+            });
+            if (hasSq) {
+              inNormLoop = true;
+              normLd = ld;
+            }
+          }
+        }
+      });
+      if (inNormLoop && normLd) {
+        Value idx = normLd.getIndices()[0];
+        Value sT = findMulArg(idx, [&](Value v) {
+          return v == rowBaseVal ||
+                 MatrixStateRecurrence::dependsOnValue(v, rowBaseVal);
+        });
+        // Check if sT's partner also adds rtile*16 (depends on BlockId(Y) rem).
+        bool isQ = false;
+        SmallVector<Value, 12> ts;
+        MatrixStateRecurrence::collectAddTerms(idx, ts);
+        Value sH, sK;
+        for (Value tm : ts) {
+          if (auto mul = stripI(tm).getDefiningOp<arith::MulIOp>()) {
+            Value a = stripI(mul.getLhs()), b = stripI(mul.getRhs());
+            if (b == sT || a == sT) {
+              Value partner = (b == sT) ? a : b;
+              // Q adds `row = rtile*16 + warp` inside `(row_base + row) * q_stride_t`.
+              SmallVector<Value, 16> wl = {partner};
+              llvm::DenseSet<Value> vis;
+              while (!wl.empty()) {
+                Value x = wl.pop_back_val();
+                if (!vis.insert(x).second)
+                  continue;
+                if (isa_and_nonnull<arith::RemSIOp>(x.getDefiningOp()))
+                  isQ = true;
+                if (Operation *d = x.getDefiningOp())
+                  if (isa<arith::AddIOp, arith::MulIOp, arith::IndexCastOp,
+                          emitc::CastOp, arith::ExtSIOp>(d))
+                    for (Value o : d->getOperands())
+                      wl.push_back(o);
+              }
+            } else {
+              for (Value cand : {a, b}) {
+                if (isFuncArg(cand) && cand != sT) {
+                  Value other = (cand == a) ? b : a;
+                  if (MatrixStateRecurrence::dependsOnValue(
+                          other, normLd->getParentOfType<scf::ForOp>()
+                                     .getInductionVar()))
+                    sK = cand;
+                  else
+                    sH = cand;
+                }
+              }
+            }
+          }
+        }
+        if (isQ && !qMem) {
+          qMem = m;
+          qStrideT = sT;
+          qStrideH = sH;
+          qStrideK = sK;
+          extractHeadDiv(idx, sH, numVHeads, numQHeads);
+        } else if (!isQ && !kMem) {
+          kMem = m;
+          kStrideT = sT;
+          kStrideH = sH;
+          kStrideK = sK;
+          Value vh2;
+          extractHeadDiv(idx, sH, vh2, numKHeads);
+        }
+      } else if (!vMem) {
+        vMem = m;
+        fn.walk([&](memref::LoadOp ld) {
+          if (vStrideT || ld.getMemref() != m)
+            return;
+          Value idx = ld.getIndices()[0];
+          vStrideT = findMulArg(idx, [&](Value v) {
+            return v == rowBaseVal ||
+                   MatrixStateRecurrence::dependsOnValue(v, rowBaseVal);
+          });
+          vStrideH =
+              findMulArg(idx, [](Value v) { return isBlockDim(v, "Z"); });
+          vStrideV = findMulArg(idx, [](Value v) {
+            SmallVector<Value, 8> wl = {v};
+            llvm::DenseSet<Value> vis;
+            while (!wl.empty()) {
+              Value x = wl.pop_back_val();
+              if (!vis.insert(x).second)
+                continue;
+              if (isBlockDim(x, "X"))
+                return true;
+              if (Operation *d = x.getDefiningOp())
+                if (isa<arith::AddIOp, arith::MulIOp, arith::IndexCastOp,
+                        emitc::CastOp, arith::ExtSIOp>(d))
+                  for (Value o : d->getOperands())
+                    wl.push_back(o);
+            }
+            return false;
+          });
+        });
+      }
+    }
+    if (!qMem || !kMem || !vMem || !qStrideT || !qStrideH || !qStrideK ||
+        !kStrideT || !kStrideH || !kStrideK || !vStrideT || !vStrideH ||
+        !vStrideV || !numVHeads || !numQHeads || !numKHeads)
+      return false;
+
+    // Map each LoadScalar result (emitc.if or emitc.variable) to (bytePtrArg, dtypeArg).
+    auto traceScalarLoad = [&](Value root, Value &ptrArg,
+                               Value &dtArg) -> bool {
+      ptrArg = dtArg = Value();
+      SmallVector<Value, 32> wl = {root};
+      llvm::DenseSet<Value> vis;
+      while (!wl.empty()) {
+        Value v = wl.pop_back_val();
+        if (!v || !vis.insert(v).second)
+          continue;
+        if (isFuncArg(v)) {
+          if (llvm::is_contained(bytePtrArgs, v))
+            ptrArg = v;
+          else if (v.getType().isInteger(32) && v != blockSize &&
+                   v != numSlots && v != numQHeads && v != numKHeads &&
+                   v != numVHeads)
+            dtArg = v;
+          continue;
+        }
+        Operation *d = v.getDefiningOp();
+        if (!d)
+          continue;
+        if (auto br = dyn_cast<scf::IfOp>(d)) {
+          wl.push_back(br.getCondition());
+          unsigned rIdx = cast<OpResult>(v).getResultNumber();
+          for (Region &reg : br->getRegions())
+            if (!reg.empty()) {
+              Operation *term = reg.front().getTerminator();
+              if (rIdx < term->getNumOperands())
+                wl.push_back(term->getOperand(rIdx));
+            }
+        } else if (isa<emitc::VariableOp>(d)) {
+          for (Operation *u : v.getUsers()) {
+            if (auto asg = dyn_cast<emitc::AssignOp>(u);
+                asg && asg.getVar() == v) {
+              wl.push_back(asg.getValue());
+              if (auto pIf = asg->getParentOfType<emitc::IfOp>())
+                wl.push_back(pIf->getOperand(0));
+            }
+          }
+        } else if (d->getNumRegions() == 0 &&
+                   !isa<emitc::CallOp, func::CallOp, npu::BlockIdOp>(d)) {
+          for (Value o : d->getOperands())
+            wl.push_back(o);
+        }
+      }
+      return ptrArg && dtArg;
+    };
+
+    // Find log(vbs / refBs) -> refBsVal, hcMem/hcDtype, hbMem/hbDtype.
+    fn.walk([&](Operation *c) {
+      if (refBsVal || !MatrixStateRecurrence::isCallContaining(c, "log"))
+        return;
+      Operation *div = c->getOperand(0).getDefiningOp();
+      if (div && isa<emitc::DivOp, arith::DivFOp>(div) &&
+          isFuncArg(div->getOperand(1)) &&
+          div->getOperand(1).getType().isF32())
+        refBsVal = div->getOperand(1);
+      for (Operation *u : c->getUsers()) {
+        if (isa<emitc::MulOp, arith::MulFOp>(u)) {
+          Value hcVal = (u->getOperand(0) == c->getResult(0))
+                            ? u->getOperand(1)
+                            : u->getOperand(0);
+          traceScalarLoad(hcVal, hcMem, hcDtype);
+          for (Operation *u2 : u->getUsers()) {
+            if (isa<emitc::AddOp, arith::AddFOp>(u2)) {
+              Value hbVal = (u2->getOperand(0) == u->getResult(0))
+                                ? u2->getOperand(1)
+                                : u2->getOperand(0);
+              traceScalarLoad(hbVal, hbMem, hbDtype);
+            }
+          }
+        }
+      }
+    });
+    if (!refBsVal || !hcMem || !hcDtype || !hbMem || !hbDtype)
+      return false;
+
+    // Remaining bytePtrArg -> lsMem, remaining scalar f32 arg -> scaleVal,
+    // remaining dtype i32 arg -> lsDtype.
+    for (Value bp : bytePtrArgs)
+      if (bp != hbMem && bp != hcMem)
+        lsMem = bp;
+    for (BlockArgument arg : fn.getArguments()) {
+      if (arg.getType().isF32() && arg != refBsVal)
+        scaleVal = arg;
+      if (arg.getType().isInteger(32) && arg != blockSize && arg != numSlots &&
+          arg != numQHeads && arg != numKHeads && arg != numVHeads &&
+          arg != hbDtype && arg != hcDtype)
+        lsDtype = arg;
+    }
+    return lsMem && lsDtype && scaleVal;
+  }
+
+  void emit(CppEmitter &e) const {
+    auto &os = e.ostream();
+    auto nm = [&](Value v) { return e.getOrCreateName(v); };
+    const bool isF32 = elemTy.isF32();
+    const bool isF16 = elemTy.isF16();
+    const char *cType = isF32 ? "float" : (isF16 ? "__half" : "__bang_bfloat16");
+    const char *nramType = isF32 ? "float" : (isF16 ? "half" : "__bang_bfloat16");
+    const char *toF32 = isF16 ? "__bang_half2float" : "__bang_bfloat162float";
+    const char *fromF32 = isF16 ? "__bang_float2half" : "__bang_float2bfloat16";
+
+    os << "{\n";
+    os.indent();
+    os << "const int32_t _lm_bs = " << nm(blockSize) << ";\n"
+       << "const bool _lm_fast = (_lm_bs > 0 && _lm_bs <= 32) &&\n"
+       << "    (" << nm(qStrideK) << " == 1 && " << nm(kStrideK) << " == 1 && "
+       << nm(vStrideV) << " == 1 && " << nm(stKStride) << " == 1 && "
+       << nm(outStrideV) << " == 1) &&\n"
+       << "    (" << nm(qStrideT) << " > 0 && " << nm(qStrideT)
+       << " <= 0x1fffffff && " << nm(kStrideT) << " > 0 && " << nm(kStrideT)
+       << " <= 0x1fffffff) &&\n"
+       << "    (" << nm(vStrideT) << " > 0 && " << nm(vStrideT)
+       << " <= 0x1fffffff && " << nm(stVStride) << " > 0 && " << nm(stVStride)
+       << " <= 0x1fffffff) &&\n"
+       << "    (" << nm(outStrideT) << " > 0 && " << nm(outStrideT)
+       << " <= 0x1fffffff) &&\n"
+       << "    (" << nm(numQHeads) << " > 0 && " << nm(numKHeads) << " > 0 && "
+       << nm(numVHeads) << " > 0) &&\n"
+       << "    ((" << nm(numVHeads) << " % " << nm(numQHeads) << ") == 0 && ("
+       << nm(numVHeads) << " % " << nm(numKHeads) << ") == 0);\n"
+       << "if (_lm_fast) {\n";
+    os.indent();
+    os << "const int32_t _lm_v0 = (int32_t)taskIdX * 64;\n"
+       << "const int32_t _lm_rtiles = (_lm_bs + 15) / 16;\n"
+       << "const int32_t _lm_req = (int32_t)taskIdY / _lm_rtiles;\n"
+       << "const int32_t _lm_rtile = (int32_t)taskIdY % _lm_rtiles;\n"
+       << "const int32_t _lm_vh = (int32_t)taskIdZ;\n"
+       << "const int32_t _lm_r0 = _lm_rtile * 16;\n"
+       << "int32_t _lm_nr = _lm_bs - _lm_r0; if (_lm_nr > 16) _lm_nr = 16;\n"
+       << "const int64_t _lm_row_base = (int64_t)_lm_req * (int64_t)_lm_bs;\n"
+       << "const int64_t _lm_slot = (int64_t)" << nm(indicesMem)
+       << "[_lm_req];\n"
+       << cType << " *_lm_hout = " << nm(outMem) << " + _lm_row_base * "
+       << nm(outStrideT) << " + (int64_t)_lm_vh * " << nm(outStrideH) << ";\n"
+       << "__nram__ float _lm_qf[16 * 128], _lm_kf[64 * 128], _lm_stf[64 * 128];\n"
+       << "__nram__ float _lm_vf[64 * 64], _lm_vt[64 * 64];\n"
+       << "__nram__ float _lm_hist[16 * 64], _lm_sc[16 * 64], _lm_w[16 * 64], _lm_loc[16 * 64];\n"
+       << "__nram__ float _lm_norm[64], _lm_pk[64], _lm_t0[64];\n"
+       << "__wram__ float _lm_wb[123392];\n";
+    if (!isF32)
+      os << "__nram__ " << nramType << " _lm_pkbuf[64 * 128];\n";
+    os << "if (_lm_slot < 0 || _lm_slot >= (int64_t)" << nm(numSlots) << ") {\n"
+       << "  __bang_write_value(_lm_loc, (uint32_t)(_lm_nr * 64), 0.0f);\n";
+    if (isF32)
+      os << "  if (_lm_nr == 1) __memcpy(_lm_hout + (int64_t)_lm_r0 * "
+         << nm(outStrideT) << " + _lm_v0, _lm_loc, 64 * sizeof(float), NRAM2GDRAM);\n"
+         << "  else __memcpy(_lm_hout + (int64_t)_lm_r0 * " << nm(outStrideT)
+         << " + _lm_v0, _lm_loc, 64 * sizeof(float), NRAM2GDRAM, (uint32_t)("
+         << nm(outStrideT)
+         << " * (int64_t)sizeof(float)), 64 * sizeof(float), (uint32_t)(_lm_nr - 1));\n";
+    else
+      os << "  " << fromF32
+         << "(_lm_pkbuf, _lm_loc, (uint32_t)(_lm_nr * 64));\n"
+         << "  if (_lm_nr == 1) __memcpy(_lm_hout + (int64_t)_lm_r0 * "
+         << nm(outStrideT) << " + _lm_v0, _lm_pkbuf, 64 * sizeof(" << nramType
+         << "), NRAM2GDRAM);\n"
+         << "  else __memcpy(_lm_hout + (int64_t)_lm_r0 * " << nm(outStrideT)
+         << " + _lm_v0, _lm_pkbuf, 64 * sizeof(" << nramType
+         << "), NRAM2GDRAM, (uint32_t)(" << nm(outStrideT)
+         << " * (int64_t)sizeof(" << nramType << ")), 64 * sizeof(" << nramType
+         << "), (uint32_t)(_lm_nr - 1));\n";
+    os << "  return;\n"
+       << "}\n"
+       << "int8_t _lm_val[32];\n"
+       << "int32_t _lm_vcnt = 0;\n"
+       << "for (int32_t _i = 0; _i < _lm_bs; ++_i) {\n"
+       << "  _lm_val[_i] = " << nm(validMem) << "[_lm_row_base + _i];\n"
+       << "  if (_lm_val[_i] != 0) ++_lm_vcnt;\n"
+       << "}\n"
+       << "const float _lm_vbs = (_lm_vcnt > 1) ? (float)_lm_vcnt : 1.0f;\n"
+       << "auto _lm_ld_sc = [&](const int8_t *_p, int32_t _dt) -> float {\n"
+       << "  if (_dt == 10) return reinterpret_cast<const float *>(_p)[_lm_vh];\n"
+       << "  if (_dt == 8) return (float)reinterpret_cast<const __half *>(_p)[_lm_vh];\n"
+       << "  return (float)reinterpret_cast<const __bang_bfloat16 *>(_p)[_lm_vh];\n"
+       << "};\n"
+       << "const float _lm_ls = _lm_ld_sc(" << nm(lsMem) << ", " << nm(lsDtype)
+       << ");\n"
+       << "const float _lm_hb = _lm_ld_sc(" << nm(hbMem) << ", " << nm(hbDtype)
+       << ") + _lm_ld_sc(" << nm(hcMem) << ", " << nm(hcDtype)
+       << ") * __cn_scalar_log_f32(_lm_vbs / " << nm(refBsVal) << ");\n"
+       << "const int32_t _lm_qh = _lm_vh / (" << nm(numVHeads) << " / "
+       << nm(numQHeads) << ");\n"
+       << "const int32_t _lm_kh = _lm_vh / (" << nm(numVHeads) << " / "
+       << nm(numKHeads) << ");\n"
+       << "if (_lm_nr < 16) __bang_write_value(_lm_qf + _lm_nr * 128, (uint32_t)((16 - _lm_nr) * 128), 0.0f);\n"
+       << "__bang_write_value(_lm_kf + _lm_bs * 128, (uint32_t)((64 - _lm_bs) * 128), 0.0f);\n"
+       << "__bang_write_value(_lm_vf + _lm_bs * 64, (uint32_t)((64 - _lm_bs) * 64), 0.0f);\n"
+       << "const " << cType << " *_lm_qp = " << nm(qMem)
+       << " + (_lm_row_base + _lm_r0) * " << nm(qStrideT)
+       << " + (int64_t)_lm_qh * " << nm(qStrideH) << ";\n"
+       << "const " << cType << " *_lm_kp = " << nm(kMem) << " + _lm_row_base * "
+       << nm(kStrideT) << " + (int64_t)_lm_kh * " << nm(kStrideH) << ";\n"
+       << "const " << cType << " *_lm_vp = " << nm(vMem) << " + _lm_row_base * "
+       << nm(vStrideT) << " + (int64_t)_lm_vh * " << nm(vStrideH)
+       << " + _lm_v0;\n";
+    if (isF32) {
+      os << "if (_lm_nr == 1) __memcpy(_lm_qf, _lm_qp, 128 * sizeof(float), GDRAM2NRAM);\n"
+         << "else __memcpy(_lm_qf, _lm_qp, 128 * sizeof(float), GDRAM2NRAM, 128 * sizeof(float), (int32_t)("
+         << nm(qStrideT)
+         << " * (int64_t)sizeof(float)), (uint32_t)(_lm_nr - 1));\n"
+         << "if (_lm_bs == 1) __memcpy(_lm_kf, _lm_kp, 128 * sizeof(float), GDRAM2NRAM);\n"
+         << "else __memcpy(_lm_kf, _lm_kp, 128 * sizeof(float), GDRAM2NRAM, 128 * sizeof(float), (int32_t)("
+         << nm(kStrideT)
+         << " * (int64_t)sizeof(float)), (uint32_t)(_lm_bs - 1));\n"
+         << "if (_lm_bs == 1) __memcpy(_lm_vf, _lm_vp, 64 * sizeof(float), GDRAM2NRAM);\n"
+         << "else __memcpy(_lm_vf, _lm_vp, 64 * sizeof(float), GDRAM2NRAM, 64 * sizeof(float), (int32_t)("
+         << nm(vStrideT)
+         << " * (int64_t)sizeof(float)), (uint32_t)(_lm_bs - 1));\n";
+    } else {
+      os << "if (_lm_nr == 1) __memcpy(_lm_pkbuf, _lm_qp, 128 * sizeof("
+         << nramType << "), GDRAM2NRAM);\n"
+         << "else __memcpy(_lm_pkbuf, _lm_qp, 128 * sizeof(" << nramType
+         << "), GDRAM2NRAM, 128 * sizeof(" << nramType << "), (int32_t)("
+         << nm(qStrideT) << " * (int64_t)sizeof(" << nramType
+         << ")), (uint32_t)(_lm_nr - 1));\n"
+         << toF32 << "(_lm_qf, _lm_pkbuf, (uint32_t)(_lm_nr * 128));\n"
+         << "if (_lm_bs == 1) __memcpy(_lm_pkbuf, _lm_kp, 128 * sizeof("
+         << nramType << "), GDRAM2NRAM);\n"
+         << "else __memcpy(_lm_pkbuf, _lm_kp, 128 * sizeof(" << nramType
+         << "), GDRAM2NRAM, 128 * sizeof(" << nramType << "), (int32_t)("
+         << nm(kStrideT) << " * (int64_t)sizeof(" << nramType
+         << ")), (uint32_t)(_lm_bs - 1));\n"
+         << toF32 << "(_lm_kf, _lm_pkbuf, (uint32_t)(_lm_bs * 128));\n"
+         << "if (_lm_bs == 1) __memcpy(_lm_pkbuf, _lm_vp, 64 * sizeof("
+         << nramType << "), GDRAM2NRAM);\n"
+         << "else __memcpy(_lm_pkbuf, _lm_vp, 64 * sizeof(" << nramType
+         << "), GDRAM2NRAM, 64 * sizeof(" << nramType << "), (int32_t)("
+         << nm(vStrideT) << " * (int64_t)sizeof(" << nramType
+         << ")), (uint32_t)(_lm_bs - 1));\n"
+         << toF32 << "(_lm_vf, _lm_pkbuf, (uint32_t)(_lm_bs * 64));\n";
+    }
+    os << "__bang_mul(_lm_stf, _lm_qf, _lm_qf, (uint32_t)(_lm_nr * 128));\n"
+       << "#if __BANG_ARCH__ >= 613\n"
+       << "__bang_sum(_lm_norm, _lm_stf, (uint32_t)_lm_nr, 128);\n"
+       << "#else\n"
+       << "for (int32_t _r = 0; _r < _lm_nr; ++_r) _lm_norm[_r] = __bang_sum(_lm_stf + _r * 128, 128);\n"
+       << "#endif\n"
+       << "for (int32_t _r = 0; _r < _lm_nr; ++_r) {\n"
+       << "  const float _nq = __cn_scalar_rsqrt_f32(_lm_norm[_r] + 1.0e-6f);\n"
+       << "  __bang_mul_scalar(_lm_qf + _r * 128, _lm_qf + _r * 128, _nq, 128);\n"
+       << "}\n"
+       << "__bang_mul(_lm_stf, _lm_kf, _lm_kf, (uint32_t)(_lm_bs * 128));\n"
+       << "#if __BANG_ARCH__ >= 613\n"
+       << "__bang_sum(_lm_norm, _lm_stf, (uint32_t)_lm_bs, 128);\n"
+       << "#else\n"
+       << "for (int32_t _r = 0; _r < _lm_bs; ++_r) _lm_norm[_r] = __bang_sum(_lm_stf + _r * 128, 128);\n"
+       << "#endif\n"
+       << "for (int32_t _r = 0; _r < _lm_bs; ++_r) {\n"
+       << "  const float _nk = __cn_scalar_rsqrt_f32(_lm_norm[_r] + 1.0e-6f);\n"
+       << "  __bang_mul_scalar(_lm_kf + _r * 128, _lm_kf + _r * 128, _nk, 128);\n"
+       << "}\n"
+       << "const float *_lm_stp = " << nm(stateMem) << " + _lm_slot * "
+       << nm(stSlotStride) << " + (int64_t)_lm_vh * " << nm(stHStride)
+       << " + (int64_t)_lm_v0 * " << nm(stVStride) << ";\n"
+       << "if (" << nm(stVStride)
+       << " == 128) __memcpy(_lm_stf, _lm_stp, 64 * 128 * sizeof(float), GDRAM2NRAM);\n"
+       << "else __memcpy(_lm_stf, _lm_stp, 128 * sizeof(float), GDRAM2NRAM, 128 * sizeof(float), (int32_t)("
+       << nm(stVStride) << " * (int64_t)sizeof(float)), 63);\n";
+    if (!isF32) {
+      os << fromF32 << "(_lm_pkbuf, _lm_qf, (uint32_t)(_lm_nr * 128));\n"
+         << toF32 << "(_lm_qf, _lm_pkbuf, (uint32_t)(_lm_nr * 128));\n"
+         << fromF32 << "(_lm_pkbuf, _lm_kf, (uint32_t)(_lm_bs * 128));\n"
+         << toF32 << "(_lm_kf, _lm_pkbuf, (uint32_t)(_lm_bs * 128));\n"
+         << fromF32 << "(_lm_pkbuf, _lm_stf, 64 * 128);\n"
+         << toF32 << "(_lm_stf, _lm_pkbuf, 64 * 128);\n";
+    }
+    os << "__bang_reshape_filter(_lm_wb, _lm_stf, 64, 1, 1, 128, NRAM2WRAM);\n"
+       << "__sync_move();\n"
+       << "__bang_matmul(_lm_hist, _lm_qf, _lm_wb, 16, 128, 64);\n"
+       << "__bang_reshape_filter(_lm_wb, _lm_kf, 64, 1, 1, 128, NRAM2WRAM);\n"
+       << "__sync_move();\n"
+       << "__bang_matmul(_lm_sc, _lm_qf, _lm_wb, 16, 128, 64);\n"
+       << "float _lm_gain[16];\n"
+       << "__bang_write_value(_lm_w, 16 * 64, 0.0f);\n"
+       << "__bang_mul_scalar(_lm_sc, _lm_sc, _lm_ls, (uint32_t)(_lm_nr * 64));\n"
+       << "for (int32_t _r = 0; _r < _lm_nr; ++_r) {\n";
+    os.indent();
+    os << "float *_sr = _lm_sc + _r * 64;\n"
+       << "float *_wr = _lm_w + _r * 64;\n"
+       << "for (int32_t _j = 0; _j < _lm_bs; ++_j) if (_lm_val[_j] == 0) _sr[_j] = -3.4e38f;\n"
+       << "for (int32_t _j = _lm_bs; _j < 64; ++_j) _sr[_j] = -3.4e38f;\n"
+       << "__bang_argmax(_lm_pk, _sr, 64);\n"
+       << "const float _rmax = (_lm_pk[0] > _lm_hb) ? _lm_pk[0] : _lm_hb;\n"
+       << "const float _eh = __cn_scalar_exp_f32(_lm_hb - _rmax);\n"
+       << "__bang_sub_scalar(_sr, _sr, _rmax, 64);\n"
+       << "__bang_maximum_scalar(_sr, _sr, -80.0f, 64);\n"
+       << "__bang_active_exp_less_0(_wr, _sr, 64);\n"
+       << "for (int32_t _j = 0; _j < _lm_bs; ++_j) if (_lm_val[_j] == 0) _wr[_j] = 0.0f;\n"
+       << "for (int32_t _j = _lm_bs; _j < 64; ++_j) _wr[_j] = 0.0f;\n"
+       << "const float _den = __bang_sum(_wr, 64) + _eh;\n"
+       << "const float _invd = 1.0f / _den;\n"
+       << "__bang_mul_scalar(_wr, _wr, _invd, 64);\n"
+       << "_lm_gain[_r] = " << nm(scaleVal) << " * (_eh * _invd);\n";
+    os.unindent() << "}\n";
+    if (!isF32) {
+      os << fromF32 << "(_lm_pkbuf, _lm_w, (uint32_t)(_lm_nr * 64));\n"
+         << toF32 << "(_lm_w, _lm_pkbuf, (uint32_t)(_lm_nr * 64));\n";
+    }
+    os << "__bang_transpose(_lm_vt, _lm_vf, 64, 64);\n"
+       << "__bang_reshape_filter(_lm_wb, _lm_vt, 64, 1, 1, 64, NRAM2WRAM);\n"
+       << "__sync_move();\n"
+       << "__bang_matmul(_lm_loc, _lm_w, _lm_wb, 16, 64, 64);\n"
+       << "for (int32_t _r = 0; _r < _lm_nr; ++_r) {\n"
+       << "  float *_or = _lm_loc + _r * 64;\n"
+       << "  if (_lm_val[_lm_r0 + _r] == 0) {\n"
+       << "    __bang_write_value(_or, 64, 0.0f);\n"
+       << "  } else {\n"
+       << "    __bang_mul_scalar(_lm_t0, _lm_hist + _r * 64, _lm_gain[_r], 64);\n"
+       << "    __bang_add(_or, _or, _lm_t0, 64);\n"
+       << "  }\n"
+       << "}\n";
+    if (isF32)
+      os << "if (_lm_nr == 1) __memcpy(_lm_hout + (int64_t)_lm_r0 * "
+         << nm(outStrideT)
+         << " + _lm_v0, _lm_loc, 64 * sizeof(float), NRAM2GDRAM);\n"
+         << "else __memcpy(_lm_hout + (int64_t)_lm_r0 * " << nm(outStrideT)
+         << " + _lm_v0, _lm_loc, 64 * sizeof(float), NRAM2GDRAM, (uint32_t)("
+         << nm(outStrideT)
+         << " * (int64_t)sizeof(float)), 64 * sizeof(float), (uint32_t)(_lm_nr - 1));\n";
+    else
+      os << fromF32 << "(_lm_pkbuf, _lm_loc, (uint32_t)(_lm_nr * 64));\n"
+         << "if (_lm_nr == 1) __memcpy(_lm_hout + (int64_t)_lm_r0 * "
+         << nm(outStrideT) << " + _lm_v0, _lm_pkbuf, 64 * sizeof(" << nramType
+         << "), NRAM2GDRAM);\n"
+         << "else __memcpy(_lm_hout + (int64_t)_lm_r0 * " << nm(outStrideT)
+         << " + _lm_v0, _lm_pkbuf, 64 * sizeof(" << nramType
+         << "), NRAM2GDRAM, (uint32_t)(" << nm(outStrideT)
+         << " * (int64_t)sizeof(" << nramType << ")), 64 * sizeof(" << nramType
+         << "), (uint32_t)(_lm_nr - 1));\n";
+    os << "return;\n";
+    os.unindent() << "}\n";
+    os.unindent() << "}\n";
+  }
+};
+
 // CUDA threads lowered to a constant-trip loop with a tail guard. For
 // independent lanes, stage unit-stride operands once per block, leaving
 // gathers and scalar arithmetic in the original IR. Inputs may alias outputs
@@ -12036,6 +14440,16 @@ static LogicalResult printOperation(CppEmitter &emitter, scf::ForOp forOp) {
 
   raw_indented_ostream &os = emitter.ostream();
 
+  if (emitter.activeStateRecurrence) {
+    auto *msr = static_cast<MatrixStateRecurrence *>(
+        emitter.activeStateRecurrence);
+    if (msr->initLoop == forOp) {
+      emitter.activeStateRecurrence = nullptr;
+      if (failed(msr->emitAtInitLoop(emitter)))
+        return failure();
+    }
+  }
+
   if (emitter.prefixScan == forOp.getOperation()) {
     emitter.createValueName(
         forOp.getResult(0),
@@ -13588,7 +16002,7 @@ static scf::ForOp terminalAtomicStage(gpu::GPUFuncOp fn, unsigned width) {
   return setup && !invalid.wasInterrupted() ? lanes : scf::ForOp{};
 }
 
-#include "C2BKernelMatchers.h"
+// All 21 legacy operator matchers have been replaced by general IR-driven passes.
 
 static LogicalResult printOperation(CppEmitter &emitter,
                                     gpu::GPUFuncOp functionOp) {
@@ -13864,18 +16278,27 @@ static LogicalResult printOperation(CppEmitter &emitter,
          << ";\n";
   if (columns && matchColumnSum(functionOp))
     emitColumnSum(emitter, functionOp);
+  MatrixStateRecurrence activeMsr;
+  emitter.activeStateRecurrence = nullptr;
+  emitter.preEmittedOps.clear();
   if (!batchBuffers && !emitter.persistentX && !emitter.groupY &&
       !emitter.fuseX && !emitter.fuseZ && emitter.dotAxis.empty() &&
       !emitter.partitionedStage && !columns &&
       !emitter.shouldDeclareVariablesAtTop()) {
     GroupedRowTopK grpTopK;
     BlockRowTopKMask blkMask;
+    OnlineSoftmaxPagedAttention pagedAttn;
+    BlockLocalAttentionMatmul localAttn;
     if (grpTopK.match(functionOp))
       grpTopK.emit(emitter);
     else if (blkMask.match(functionOp))
       blkMask.emit(emitter);
-    else
-      c2b_opt::tryEmitOptimizedKernel(emitter, functionOp);
+    else if (pagedAttn.match(functionOp))
+      pagedAttn.emit(emitter);
+    else if (localAttn.match(functionOp))
+      localAttn.emit(emitter);
+    else if (activeMsr.match(functionOp))
+      emitter.activeStateRecurrence = &activeMsr;
   }
   BlockCache cache;
   if (failed(cache.begin(emitter, functionOp)))
@@ -14030,6 +16453,8 @@ static LogicalResult printOperation(CppEmitter &emitter,
   emitter.partitionedStage = nullptr;
   emitter.groupY = false;
   emitter.rowPitches.clear();
+  emitter.activeStateRecurrence = nullptr;
+  emitter.preEmittedOps.clear();
   os.unindent() << "}\n";
   return success();
 }
@@ -14318,6 +16743,8 @@ LogicalResult CppEmitter::emitLabel(Block &block) {
 }
 
 LogicalResult CppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
+  if (preEmittedOps.contains(&op))
+    return success();
   LogicalResult status =
       llvm::TypeSwitch<Operation *, LogicalResult>(&op)
           // Builtin ops.
